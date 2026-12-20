@@ -5122,6 +5122,104 @@ impl ToolType {
         )
     }
 
+    /// Whether this tool travels MINIMAL in the native `tools` array (lote
+    /// 262): a one-line description and an open parameter schema, with the
+    /// full definition one `tool_search select:<name>` away. The list is
+    /// [`DEFERRED_TOOLS`], chosen with data — rare in the local sessions and
+    /// heavy in definition weight — and the dailies never defer.
+    pub fn is_deferred(&self) -> bool {
+        DEFERRED_TOOLS.contains(self)
+    }
+
+    /// The one line a deferred tool travels with in the native array: what it
+    /// does, and the way to read its full description and parameters before
+    /// calling it. The swarm and sub-agent families also name the skill the
+    /// design asks the model to load for coordinating.
+    ///
+    /// Keep the `swarm-coordinator` name in sync with
+    /// `SWARM_COORDINATOR_SKILL_NAME` in `blazer-core/src/tools/skills.rs`.
+    pub fn deferred_description(&self) -> String {
+        let what = match self {
+            Self::NotebookEdit => {
+                "Replace, insert or delete one cell of a Jupyter notebook (.ipynb)."
+            }
+            Self::SubAgent => "Delegate a task to a sub-agent that works on its own and reports back.",
+            Self::SubAgentInject => "Send a message into a running sub-agent to steer it.",
+            Self::SubAgentResume => "Relaunch a closed sub-agent session with its history.",
+            Self::SwarmSpawn => "Spawn a team of swarm members for a coordinated job.",
+            Self::SwarmAdd => "Add a member to the running swarm.",
+            Self::SwarmMessage => "Send a message to a swarm member or to the coordinator.",
+            Self::SwarmClose => "Close a swarm member once its job is delivered.",
+            Self::SwarmList => "List the swarm's members and their state.",
+            Self::SwarmAskCoordinator => "Ask the coordinator a question (swarm members only).",
+            Self::SwarmReply => "Answer a member's question (coordinator only).",
+            Self::SwarmPause => "Pause a swarm member.",
+            Self::SwarmMove => "Move a member's work to another member.",
+            Self::SwarmMerge => "Merge a member's branch back.",
+            Self::YoutubeSearch => "Search YouTube videos (titles, URLs, channels, durations).",
+            Self::YoutubeInspect => "Inspect a YouTube video: metadata, chapters and transcript.",
+            Self::YoutubeFrames => "Grab frames of a YouTube video at given timestamps.",
+            Self::StorageRead => "Read from the connected storage / NAS.",
+            Self::StorageWrite => "Write to the connected storage / NAS.",
+            Self::ContactsRead => "Read the person's contacts.",
+            Self::ContactsWrite => "Save or import contacts.",
+            Self::GithubRead => "Read GitHub: issues, PRs, diffs, actions.",
+            Self::GithubWrite => "Write to GitHub: create issues, PRs, comments.",
+            Self::FigmaInspect => "Inspect a Figma design (frames, components, tokens).",
+            Self::FigmaExport => "Export a Figma frame to PNG or SVG.",
+            Self::MailRead => "Read the person's mail.",
+            Self::MailWrite => "Write and send mail.",
+            Self::GenerateImage => "Generate an image with a paid model (always asks first).",
+            Self::GenerateVideo => "Generate a video with a paid model (always asks first).",
+            Self::FindGenerationModels => "Search the generation model catalog with prices.",
+            Self::ProposeGenerationModel => "Propose adding a generation model to the catalog.",
+            Self::MemoryIndex => "Index or search the memory notes.",
+            Self::MemoryRead => "Read a memory note.",
+            Self::MemorySave => "Save a note to memory.",
+            Self::SkillWrite => "Create or overwrite a skill.",
+            Self::SkillRefine => "Refine an existing skill.",
+            Self::SkillDelete => "Delete a skill.",
+            Self::SkillProposals => "List or save skill proposals.",
+            Self::KnowledgeSearch => "Search the project knowledge base.",
+            Self::KnowledgeRead => "Read a knowledge base document.",
+            Self::WorkspaceManage => {
+                "List, attach, clone or reset the session's runner workspace."
+            }
+            Self::WorkspaceGuide => "Read or edit the workspace's own guide (WORKSPACE.md).",
+            Self::ReadAttachmentPages => "Read a page window of an uploaded PDF as Markdown.",
+            Self::RenderPdfPages => "Render PDF pages to PNG images for a vision model.",
+            Self::ImageAnalysis => "Analyze an image with a vision model.",
+            Self::SendMessage => "Send a message to another session.",
+            Self::OracleCall => "Consult the oracle (an external teacher model) when stuck.",
+            Self::ActivateGoal => "Activate a goal for this session.",
+            Self::SwitchMode => "Switch the session's permission mode.",
+            Self::EnvRequest => "Request an environment variable into the jail.",
+            Self::SetConfig => "Change a server setting (always asks first).",
+            Self::ProposeProvider => "Propose adding or changing an AI provider.",
+            Self::ProbeProvider => "Probe a provider to check it works.",
+            // Not deferred: the full description is the honest answer if this
+            // is ever called for one.
+            _ => return self.description().to_string(),
+        };
+        let suffix = match self {
+            Self::SwarmSpawn
+            | Self::SwarmAdd
+            | Self::SwarmMessage
+            | Self::SwarmClose
+            | Self::SwarmList
+            | Self::SwarmAskCoordinator
+            | Self::SwarmReply
+            | Self::SwarmPause
+            | Self::SwarmMove
+            | Self::SwarmMerge => " Use tool_search to read its full description and parameters before calling it, and load the `swarm-coordinator` skill before coordinating a team.",
+            Self::SubAgent | Self::SubAgentInject | Self::SubAgentResume => {
+                " Use tool_search to read its full description and parameters before calling it, and load the corresponding skill to coordinate the work."
+            }
+            _ => " Use tool_search to read its full description and parameters before calling it.",
+        };
+        format!("{what}{suffix}")
+    }
+
     /// The family a tool belongs to, which is the word `tool_search` is asked
     /// with when the model does not know the tool's name yet: `tool_search(
     /// "browser")` names every browser tool and its parameters.
@@ -5756,6 +5854,197 @@ pub fn tool_writes_outside(tool: &ToolType) -> bool {
             | ToolType::GenerateImage
             | ToolType::GenerateVideo
     )
+}
+
+/// The tools that travel MINIMAL in the native `tools` array (lote 262): a
+/// one-line description and an open schema, the full definition one
+/// `tool_search select:<name>` away. This constant is the single place the
+/// list lives; move a tool in or out here.
+///
+/// Chosen with data over the local sessions (~170 conversations): tools with
+/// few calls and heavy definitions. What never defers, even when the data
+/// would put it here:
+/// - the dailies (`is_daily`): the file tools, bash, git, the todos, the
+///   plans, ask_user, tool_search, host_capabilities, run_script, the
+///   super_shell bus and the background-task pair;
+/// - the web chat's daily drivers (workspace_exec, the artifacts, canvas,
+///   web_fetch, web_search), which the TUI data cannot see;
+/// - the agent designer's seven tools: its manifest carries no tool_search,
+///   so a deferred tool there would have no door to its own schema;
+/// - the skill-loading path (skill_index, skill_read): the swarm line sends
+///   the model to load a skill, and loading cannot depend on tool_search;
+/// - the switch-gated families (browser, computer-use): daily in the session
+///   that opens the door.
+pub const DEFERRED_TOOLS: &[ToolType] = &[
+    // Swarm: the design's special case — the line also names the skill.
+    ToolType::SwarmSpawn,
+    ToolType::SwarmAdd,
+    ToolType::SwarmMessage,
+    ToolType::SwarmClose,
+    ToolType::SwarmList,
+    ToolType::SwarmAskCoordinator,
+    ToolType::SwarmReply,
+    ToolType::SwarmPause,
+    ToolType::SwarmMove,
+    ToolType::SwarmMerge,
+    // Delegation: same special case.
+    ToolType::SubAgent,
+    ToolType::SubAgentInject,
+    ToolType::SubAgentResume,
+    // Connectors: server-side integrations, unused in the local data.
+    ToolType::YoutubeSearch,
+    ToolType::YoutubeInspect,
+    ToolType::YoutubeFrames,
+    ToolType::StorageRead,
+    ToolType::StorageWrite,
+    ToolType::ContactsRead,
+    ToolType::ContactsWrite,
+    ToolType::GithubRead,
+    ToolType::GithubWrite,
+    ToolType::FigmaInspect,
+    ToolType::FigmaExport,
+    ToolType::MailRead,
+    ToolType::MailWrite,
+    // Paid generation and its catalog.
+    ToolType::GenerateImage,
+    ToolType::GenerateVideo,
+    ToolType::FindGenerationModels,
+    ToolType::ProposeGenerationModel,
+    // Memory notes.
+    ToolType::MemoryIndex,
+    ToolType::MemoryRead,
+    ToolType::MemorySave,
+    // Skill authoring (loading stays full: skill_index, skill_read).
+    ToolType::SkillWrite,
+    ToolType::SkillRefine,
+    ToolType::SkillDelete,
+    ToolType::SkillProposals,
+    // Project knowledge.
+    ToolType::KnowledgeSearch,
+    ToolType::KnowledgeRead,
+    // Runner-workspace management (workspace_exec itself stays full).
+    ToolType::WorkspaceManage,
+    ToolType::WorkspaceGuide,
+    // Uploaded-PDF helpers.
+    ToolType::ReadAttachmentPages,
+    ToolType::RenderPdfPages,
+    // Rare and heavy singles.
+    ToolType::NotebookEdit,
+    ToolType::ImageAnalysis,
+    ToolType::SendMessage,
+    ToolType::OracleCall,
+    ToolType::ActivateGoal,
+    ToolType::SwitchMode,
+    ToolType::EnvRequest,
+    ToolType::SetConfig,
+    ToolType::ProposeProvider,
+    ToolType::ProbeProvider,
+];
+
+/// The open parameter schema a deferred tool travels with: any object fits,
+/// nothing is required up front. Blazer validates the call against the full
+/// schema when it arrives, so the model is never left without an answer.
+pub fn deferred_parameters_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": true,
+    })
+}
+
+/// Validate `args` against a tool's full parameter `schema` (lote 262): the
+/// check a deferred tool's call gets before it runs, because the array only
+/// carried an open schema. Answers `Err` with the problem in words — the
+/// caller adds the schema itself — and `Ok` when the arguments fit.
+///
+/// What is checked: the arguments are an object, every `required` key is
+/// present, each declared property has its declared JSON type, and each
+/// `enum` is respected. A root `anyOf`/`oneOf` passes when ANY branch does.
+/// Undeclared extra arguments are left alone: the tools own their argument
+/// lists, this only catches what the schema declares.
+pub fn validate_arguments_against_schema(
+    schema: &serde_json::Value,
+    args: &serde_json::Value,
+) -> Result<(), String> {
+    fn type_name(value: &serde_json::Value) -> &'static str {
+        match value {
+            serde_json::Value::Null => "null",
+            serde_json::Value::Bool(_) => "boolean",
+            serde_json::Value::Number(_) => "number",
+            serde_json::Value::String(_) => "string",
+            serde_json::Value::Array(_) => "array",
+            serde_json::Value::Object(_) => "object",
+        }
+    }
+
+    fn type_fits(declared: &str, value: &serde_json::Value) -> bool {
+        match declared {
+            "string" => value.is_string(),
+            "number" => value.is_number(),
+            "integer" => value.as_f64().is_some_and(|n| n.fract() == 0.0),
+            "boolean" => value.is_boolean(),
+            "array" => value.is_array(),
+            "object" => value.is_object(),
+            "null" => value.is_null(),
+            // A type this validator does not know is not refused on guesswork.
+            _ => true,
+        }
+    }
+
+    fn check(schema: &serde_json::Value, value: &serde_json::Value, path: &str) -> Result<(), String> {
+        // A root alternative: any branch that fits admits the value.
+        for key in ["anyOf", "oneOf"] {
+            if let Some(branches) = schema.get(key).and_then(|b| b.as_array()) {
+                if branches.iter().any(|branch| check(branch, value, path).is_ok()) {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "{path}does not match any of the schema's alternatives"
+                ));
+            }
+        }
+        if let Some(declared) = schema.get("type").and_then(|t| t.as_str()) {
+            if !type_fits(declared, value) {
+                return Err(format!(
+                    "{path}must be a {declared}, got {}",
+                    type_name(value)
+                ));
+            }
+        }
+        if let Some(options) = schema.get("enum").and_then(|e| e.as_array()) {
+            if !options.contains(value) {
+                return Err(format!(
+                    "{path}must be one of {options:?}, got {value}"
+                ));
+            }
+        }
+        let Some(object) = value.as_object() else {
+            return Ok(());
+        };
+        if let Some(required) = schema.get("required").and_then(|r| r.as_array()) {
+            for key in required.iter().filter_map(|k| k.as_str()) {
+                if !object.contains_key(key) {
+                    return Err(format!("{path}missing required argument '{key}'"));
+                }
+            }
+        }
+        if let Some(properties) = schema.get("properties").and_then(|p| p.as_object()) {
+            for (key, property_schema) in properties {
+                if let Some(argument) = object.get(key) {
+                    let path = format!("{path}'{key}' ");
+                    check(property_schema, argument, &path)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    if !args.is_object() {
+        return Err(format!(
+            "the arguments must be a JSON object, got {}",
+            type_name(args)
+        ));
+    }
+    check(schema, args, "")
 }
 
 #[cfg(test)]
@@ -7773,5 +8062,259 @@ mod argument_coercion_tests {
             "{}",
             tool.prompt_description()
         );
+    }
+}
+
+
+#[cfg(test)]
+mod deferred_tools_tests {
+    use super::*;
+    use crate::llm::NativeToolDef;
+
+    /// Lote 262: a deferred tool travels in the native `tools` array with a
+    /// one-line description and an open schema; the full definition is one
+    /// `tool_search select:<name>` away.
+    #[test]
+    fn a_deferred_tool_travels_minimal_in_the_native_array() {
+        let tool = ToolType::GenerateImage;
+        assert!(tool.is_deferred(), "generate_image is on the deferred list");
+        let def = NativeToolDef::for_surface(&tool, &[]);
+        assert_eq!(def.name, "generate_image");
+        assert!(
+            def.description.lines().count() == 1,
+            "one line, got: {:?}",
+            def.description
+        );
+        assert!(
+            def.description.contains("tool_search"),
+            "the line points at tool_search: {:?}",
+            def.description
+        );
+        assert!(
+            def.description.len() < 400,
+            "a minimal line, not the full description: {} chars",
+            def.description.len()
+        );
+        // Open schema: any object fits, nothing is required up front.
+        assert_eq!(def.parameters["type"], "object");
+        assert_eq!(def.parameters["additionalProperties"], true);
+        assert!(def.parameters.get("required").is_none(), "{def:?}");
+        assert!(def.parameters.get("properties").is_none(), "{def:?}");
+    }
+
+    #[test]
+    fn a_daily_tool_keeps_its_full_definition() {
+        for tool in [ToolType::ReadFile, ToolType::Bash, ToolType::Grep, ToolType::WebFetch] {
+            assert!(!tool.is_deferred(), "{} must not defer", tool.name());
+            let def = NativeToolDef::for_surface(&tool, &[]);
+            assert_eq!(def.description, tool.description(), "{}", tool.name());
+            assert!(
+                def.parameters["properties"]
+                    .as_object()
+                    .is_some_and(|properties| !properties.is_empty()),
+                "{} keeps its arguments: {def:?}",
+                tool.name()
+            );
+        }
+    }
+
+    /// The golden rule: the array is built from the frozen tool list with a
+    /// deterministic mapping, so two requests of one session send the same
+    /// array and the provider's cache survives.
+    #[test]
+    fn the_array_is_deterministic_across_requests() {
+        for tool in ToolType::all() {
+            let first = NativeToolDef::for_surface(tool, &[]);
+            let second = NativeToolDef::for_surface(tool, &[]);
+            assert_eq!(first, second, "{} changed between requests", tool.name());
+        }
+    }
+
+    #[test]
+    fn every_deferred_tool_has_a_one_line_description() {
+        assert!(!DEFERRED_TOOLS.is_empty(), "the list is not empty");
+        for tool in DEFERRED_TOOLS {
+            assert!(tool.is_deferred(), "{} is on the list", tool.name());
+            let line = tool.deferred_description();
+            assert_eq!(line.lines().count(), 1, "{}: {line:?}", tool.name());
+            assert!(line.contains("tool_search"), "{}: {line:?}", tool.name());
+            assert!(line.len() < 400, "{}: {} chars", tool.name(), line.len());
+        }
+        // And nothing else claims to be deferred.
+        for tool in ToolType::all() {
+            assert_eq!(
+                tool.is_deferred(),
+                DEFERRED_TOOLS.contains(tool),
+                "{}",
+                tool.name()
+            );
+        }
+    }
+
+    /// The doors a deferred tool must never close: the way out, the dailies,
+    /// the web chat's daily drivers, the designer's tools (its manifest has no
+    /// tool_search), the skill-loading path, and the switch-gated families.
+    #[test]
+    fn no_protected_tool_is_deferred() {
+        let protected = [
+            ToolType::ToolSearch,
+            ToolType::ReadFile,
+            ToolType::WriteFile,
+            ToolType::EditFile,
+            ToolType::ListDir,
+            ToolType::Grep,
+            ToolType::Glob,
+            ToolType::Bash,
+            ToolType::Git,
+            ToolType::AskUser,
+            ToolType::RunScript,
+            ToolType::WebFetch,
+            ToolType::WebSearch,
+            ToolType::WorkspaceExec,
+            ToolType::ArtifactList,
+            ToolType::ArtifactRead,
+            ToolType::ArtifactPublish,
+            ToolType::Canvas,
+            ToolType::CanvasEdit,
+            ToolType::SkillIndex,
+            ToolType::SkillRead,
+            ToolType::HostCapabilities,
+            ToolType::SuperShellSpawn,
+            ToolType::SuperShellWrite,
+            ToolType::SuperShellRead,
+            ToolType::SuperShellListExecutions,
+            ToolType::SuperShellKill,
+            ToolType::ReadTaskOutput,
+            ToolType::WaitTask,
+            ToolType::KillTask,
+            ToolType::PlanList,
+            ToolType::PlanRead,
+            ToolType::PlanWrite,
+            ToolType::PlanEdit,
+            ToolType::ProposePlan,
+            ToolType::TodoCreate,
+            ToolType::TodoEdit,
+            ToolType::TodoDelete,
+            ToolType::TodoComplete,
+            ToolType::TodoReorder,
+            ToolType::TodoRead,
+            ToolType::TodoLists,
+            ToolType::TodoTake,
+            ToolType::TodoRelease,
+            // The designer's seven: its manifest carries no tool_search.
+            ToolType::UpdateAgentDraft,
+            ToolType::GetAgentDraft,
+            ToolType::ListAgentTools,
+            ToolType::ListModels,
+            ToolType::ListProjectKnowledge,
+            ToolType::ListProjectAgents,
+            ToolType::TestAgent,
+            // Switch-gated dailies: daily in the session that opens the door.
+            ToolType::BrowserOpen,
+            ToolType::BrowserSnapshot,
+            ToolType::Screenshot,
+            ToolType::DesktopUi,
+            ToolType::MouseClick,
+            ToolType::KeyPress,
+            ToolType::TypeText,
+        ];
+        for tool in protected {
+            assert!(!tool.is_deferred(), "{} must never defer", tool.name());
+        }
+    }
+
+    /// The swarm and sub-agent lines carry the design's special instruction:
+    /// tool_search for the how, and the skill for the coordinating.
+    #[test]
+    fn the_swarm_and_agent_lines_name_the_skill() {
+        let swarm = ToolType::SwarmSpawn.deferred_description();
+        assert!(swarm.contains("tool_search"), "{swarm}");
+        assert!(swarm.contains("swarm-coordinator"), "{swarm}");
+        let agent = ToolType::SubAgent.deferred_description();
+        assert!(agent.contains("tool_search"), "{agent}");
+        assert!(agent.contains("skill"), "{agent}");
+        // A plain deferred tool does not drag the skill instruction in.
+        let plain = ToolType::MailRead.deferred_description();
+        assert!(plain.contains("tool_search"), "{plain}");
+        assert!(!plain.contains("swarm-coordinator"), "{plain}");
+    }
+
+    #[test]
+    fn the_open_schema_is_an_object_that_admits_anything() {
+        let schema = deferred_parameters_schema();
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["additionalProperties"], true);
+    }
+
+    // --- The validator -----------------------------------------------------
+
+    #[test]
+    fn a_missing_required_argument_is_refused_with_its_name() {
+        let schema = ToolType::NotebookEdit.parameters_schema();
+        let error = validate_arguments_against_schema(&schema, &serde_json::json!({}))
+            .expect_err("path is required");
+        assert!(error.contains("path"), "{error}");
+    }
+
+    #[test]
+    fn an_argument_of_the_wrong_type_is_refused() {
+        let schema = ToolType::NotebookEdit.parameters_schema();
+        let error = validate_arguments_against_schema(&schema, &serde_json::json!({"path": 42}))
+            .expect_err("path must be a string");
+        assert!(error.contains("path"), "{error}");
+        assert!(error.contains("string"), "{error}");
+    }
+
+    #[test]
+    fn good_arguments_pass() {
+        let schema = ToolType::NotebookEdit.parameters_schema();
+        let args = serde_json::json!({
+            "path": "nb.ipynb",
+            "cell_id": "cell-1",
+            "new_source": "print(1)",
+            "edit_mode": "replace",
+        });
+        assert!(validate_arguments_against_schema(&schema, &args).is_ok());
+    }
+
+    #[test]
+    fn a_non_object_argument_list_is_refused() {
+        let schema = ToolType::NotebookEdit.parameters_schema();
+        assert!(validate_arguments_against_schema(&schema, &serde_json::json!("x")).is_err());
+        assert!(validate_arguments_against_schema(&schema, &serde_json::json!([1])).is_err());
+    }
+
+    #[test]
+    fn an_enum_violation_is_refused() {
+        let schema = ToolType::NotebookEdit.parameters_schema();
+        let args = serde_json::json!({"path": "nb.ipynb", "edit_mode": "sideways"});
+        let error = validate_arguments_against_schema(&schema, &args)
+            .expect_err("edit_mode has an enum");
+        assert!(error.contains("edit_mode"), "{error}");
+    }
+
+    /// A root anyOf/oneOf admits the arguments when ANY branch does (the shape
+    /// web_fetch has; a deferred tool with alternatives must not be refused
+    /// for matching one of them).
+    #[test]
+    fn a_root_alternative_passes_when_one_branch_fits() {
+        let schema = serde_json::json!({
+            "anyOf": [
+                {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]},
+                {"type": "object", "properties": {"urls": {"type": "array"}}, "required": ["urls"]},
+            ]
+        });
+        assert!(validate_arguments_against_schema(&schema, &serde_json::json!({"url": "https://x"})).is_ok());
+        assert!(validate_arguments_against_schema(&schema, &serde_json::json!({"urls": ["https://x"]})).is_ok());
+        assert!(validate_arguments_against_schema(&schema, &serde_json::json!({"other": 1})).is_err());
+    }
+
+    #[test]
+    fn an_undeclared_extra_argument_is_not_refused() {
+        // The tools themselves own their argument lists; the validator only
+        // catches what the schema declares (required, types, enums).
+        let schema = ToolType::NotebookEdit.parameters_schema();
+        let args = serde_json::json!({"path": "nb.ipynb", "extra": "kept"});
+        assert!(validate_arguments_against_schema(&schema, &args).is_ok());
     }
 }

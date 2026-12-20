@@ -1552,3 +1552,49 @@ mod search_tests {
         assert_eq!(out, "No matches found");
     }
 }
+
+#[cfg(test)]
+mod deferred_select_tests {
+    use super::tool_search_filtered;
+    use crate::tools::SessionTools;
+    use blazer_common::ToolType;
+    use serde_json::json;
+
+    fn manifest_with_everything() -> String {
+        let available: Vec<_> = ToolType::all()
+            .iter()
+            .map(|t| json!({ "id": t.name() }))
+            .collect();
+        json!({ "tools": { "available": available } }).to_string()
+    }
+
+    /// Lote 262: a deferred tool travels minimal in the native array, so
+    /// `select:` is the door to its FULL definition — description and schema
+    /// whole, not the one-line summary the array carries.
+    #[tokio::test]
+    async fn select_of_a_deferred_tool_returns_the_full_definition() {
+        let tool = ToolType::GenerateImage;
+        assert!(tool.is_deferred(), "the fixture tool is deferred");
+        let out = tool_search_filtered(
+            &json!({ "query": "select:generate_image" }),
+            Some(&manifest_with_everything()),
+            &[],
+            SessionTools::CLOSED,
+        )
+        .await
+        .unwrap();
+
+        // The full description, not the minimal line.
+        assert!(
+            out.contains("ember = cheapest"),
+            "the full description arrives: {out}"
+        );
+        assert!(
+            !out.contains("Use tool_search to read its full description"),
+            "the minimal line is not the answer: {out}"
+        );
+        // The full schema, with its arguments.
+        assert!(out.contains("output_path"), "the schema arrives: {out}");
+        assert!(out.contains("\"parameters\""), "{out}");
+    }
+}

@@ -3420,6 +3420,47 @@ impl Agent {
                         continue;
                     }
 
+                    // Lote 262 — a deferred tool travels in the array with an
+                    // open schema, so the call is validated here against the
+                    // FULL schema before anything else sees it. A call that
+                    // does not fit answers with the problem and the schema
+                    // (the same text `tool_search select:<name>` hands over),
+                    // so the model corrects and repeats; the tool never runs,
+                    // and the refusal is announced like any other.
+                    if tool_type.is_deferred() {
+                        if let Err(problem) =
+                            blazer_common::tools::validate_arguments_against_schema(
+                                &tool_type.parameters_schema(),
+                                &call.arguments,
+                            )
+                        {
+                            let schema = serde_json::to_string_pretty(
+                                &tool_type.parameters_schema(),
+                            )
+                            .unwrap_or_default();
+                            let detail = format!(
+                                "Error: invalid arguments for `{name}`: {problem}.\n\nThe full schema of `{name}` (also one `tool_search select:{name}` away):\n{schema}",
+                                name = call.name
+                            );
+                            announce_not_run(
+                                &self.event_tx,
+                                &tool_id,
+                                &call.name,
+                                &call.arguments,
+                                &detail,
+                            )
+                            .await;
+                            self.record_tool_outcome(
+                                &mut tool_results_block,
+                                &call.name,
+                                &detail,
+                                native_call_id.as_deref(),
+                            )
+                            .await;
+                            continue;
+                        }
+                    }
+
                     // Track sandbox work this turn so reflection can offer to keep the workspace.
                     if tool_type == ToolType::WorkspaceExec {
                         self.workspace_exec_used_this_turn = true;
@@ -25271,6 +25312,211 @@ mod same_path_write_tests {
         assert!(
             !read_by_the_model.contains("not found"),
             "no edit may fail against a stale snapshot: {read_by_the_model}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod deferred_tool_tests {
+    use super::native_loop_tests::{done, ScriptedProvider};
+    use super::*;
+    use blazer_common::llm::{NativeToolCall, StreamEvent, ToolMode};
+
+    /// A minimal nbformat 4 notebook with one code cell.
+    fn write_notebook(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("nb.ipynb");
+        std::fs::write(
+            &path,
+            r#"{"cells":[{"cell_type":"code","execution_count":null,"id":"c1","metadata":{},"outputs":[],"source":["print(0)"]}],"metadata":{},"nbformat":4,"nbformat_minor":5}"#,
+        )
+        .unwrap();
+        path
+    }
+
+    fn agent_with(
+        provider: Arc<ScriptedProvider>,
+        dir: &std::path::Path,
+    ) -> Agent {
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.join("sessions"))
+            .session_id("deferred-tools".into())
+            .workspace_dir(dir.to_path_buf())
+            .permission_mode(PermissionMode::Yolo)
+            .tool_mode(ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds")
+    }
+
+    fn read_by_the_model(inputs: &[blazer_common::llm::ChatInput], request: usize) -> String {
+        inputs[request]
+            .messages
+            .iter()
+            .map(|message| message.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Lote 262: a deferred tool travels with an open schema, so Blazer
+    /// validates the call against the FULL schema before executing. A call
+    /// that does not fit answers with the problem and the schema, so the
+    /// model corrects and repeats — and the tool never runs.
+    #[tokio::test]
+    async fn a_deferred_call_with_bad_arguments_answers_with_the_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let notebook = write_notebook(dir.path());
+        let before = std::fs::read_to_string(&notebook).unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "c1".into(),
+                    name: "notebook_edit".into(),
+                    // Missing the required `path`.
+                    arguments: serde_json::json!({"cell_id": "c1"}),
+                }]),
+                done(),
+            ],
+            vec![StreamEvent::Token {
+                content: "ok".into(),
+            }, done()],
+        ]));
+        let mut agent = agent_with(provider.clone(), dir.path());
+        agent
+            .run_with_images("edit the notebook".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 2, "the error opens a second request");
+        let read = read_by_the_model(&inputs, 1);
+        assert!(
+            read.contains("path"),
+            "the error names the missing argument: {read}"
+        );
+        assert!(
+            read.contains("cell_id"),
+            "the error carries the FULL schema (cell_id is one of its properties): {read}"
+        );
+        assert!(
+            read.contains("tool_search select:notebook_edit"),
+            "the error points at the way to read the schema: {read}"
+        );
+        // The tool never ran: the notebook is untouched.
+        assert_eq!(
+            std::fs::read_to_string(&notebook).unwrap(),
+            before,
+            "a refused call writes nothing"
+        );
+    }
+
+    /// The other half: arguments that fit the full schema execute exactly as
+    /// always, with no extra round-trip.
+    #[tokio::test]
+    async fn a_deferred_call_with_good_arguments_executes() {
+        let dir = tempfile::tempdir().unwrap();
+        let notebook = write_notebook(dir.path());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "c1".into(),
+                    name: "notebook_edit".into(),
+                    arguments: serde_json::json!({
+                        "path": notebook.to_str().unwrap(),
+                        "cell_id": "c1",
+                        "new_source": "print(1)",
+                        "edit_mode": "replace",
+                    }),
+                }]),
+                done(),
+            ],
+            vec![StreamEvent::Token {
+                content: "ok".into(),
+            }, done()],
+        ]));
+        let mut agent = agent_with(provider.clone(), dir.path());
+        agent
+            .run_with_images("edit the notebook".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 2);
+        let read = read_by_the_model(&inputs, 1);
+        assert!(
+            read.contains("[Tool: notebook_edit]"),
+            "the call is answered as a normal tool: {read}"
+        );
+        assert!(
+            !read.contains("invalid arguments"),
+            "no validation error on good arguments: {read}"
+        );
+        assert!(
+            std::fs::read_to_string(&notebook).unwrap().contains("print(1)"),
+            "the edit really landed"
+        );
+    }
+
+    /// The golden rule, end to end: the array is identical between the
+    /// requests of one session (the provider's cache survives), the deferred
+    /// tool travels minimal, and a daily tool keeps its full definition.
+    #[tokio::test]
+    async fn the_array_is_frozen_and_carries_the_minimal_definition() {
+        let dir = tempfile::tempdir().unwrap();
+        let notebook = write_notebook(dir.path());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "c1".into(),
+                    name: "notebook_edit".into(),
+                    arguments: serde_json::json!({
+                        "path": notebook.to_str().unwrap(),
+                        "cell_id": "c1",
+                        "new_source": "print(1)",
+                    }),
+                }]),
+                done(),
+            ],
+            vec![StreamEvent::Token {
+                content: "ok".into(),
+            }, done()],
+        ]));
+        let mut agent = agent_with(provider.clone(), dir.path());
+        agent
+            .run_with_images("edit the notebook".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 2);
+        let first = inputs[0].tools.as_ref().expect("native mode sends tools");
+        let second = inputs[1].tools.as_ref().expect("native mode sends tools");
+        assert_eq!(
+            first, second,
+            "the array is identical between requests of the session"
+        );
+
+        let deferred = first
+            .iter()
+            .find(|tool| tool.name == "notebook_edit")
+            .expect("notebook_edit is offered");
+        assert!(
+            deferred.description.contains("tool_search"),
+            "the deferred tool points at tool_search: {:?}",
+            deferred.description
+        );
+        assert_eq!(deferred.parameters["additionalProperties"], true);
+        assert!(deferred.parameters.get("required").is_none());
+
+        let daily = first
+            .iter()
+            .find(|tool| tool.name == "read_file")
+            .expect("read_file is offered");
+        assert!(
+            daily.parameters["properties"]
+                .as_object()
+                .is_some_and(|properties| !properties.is_empty()),
+            "a daily tool keeps its arguments: {daily:?}"
         );
     }
 }

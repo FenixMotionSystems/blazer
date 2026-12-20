@@ -725,6 +725,47 @@ mod tests {
     /// firing a batch of parallel edits at one path. Today's weight is 7.725.
     const TOTAL_CEILING_TOKENS: usize = 7_800;
 
+    /// The native `tools` array a TUI turn sends, weighed like the pieces
+    /// above. The prompt ceilings do not see it: in text mode the schemas
+    /// ride inside the prompt, and in native mode they travel in the request
+    /// body, next to it.
+    ///
+    /// Lowered by lote 262: the deferred tools (rare in the local sessions,
+    /// heavy in definition) travel with a one-line description and an open
+    /// schema, their full definition one `tool_search select:<name>` away.
+    /// On this fixture (63 tools offered) the array went from 11.092 tokens
+    /// to 5.365; the ceiling sits just above, with room for the date, the
+    /// same margin the prompt ceilings keep.
+    const NATIVE_ARRAY_CEILING_TOKENS: usize = 5_600;
+
+    /// The array cannot grow back without somebody noticing, the same rule
+    /// the prompt pieces live by.
+    #[test]
+    fn the_native_tools_array_stays_under_its_ceiling() {
+        let _home = crate::test_support::home_guard();
+        let project = tempfile::TempDir::new().expect("project dir");
+        let agent = super::super::prompt_inventory::tui_agent(project.path(), true);
+        // Each definition weighed like a prompt piece, the same estimate the
+        // ceilings above use.
+        let tokens: usize = agent
+            .prompt_tools
+            .iter()
+            .map(|tool| {
+                let wire = serde_json::to_string(
+                    &blazer_common::llm::NativeToolDef::for_surface(tool, &[]),
+                )
+                .unwrap_or_default();
+                estimate_tokens(&wire)
+            })
+            .sum();
+        assert!(
+            tokens <= NATIVE_ARRAY_CEILING_TOKENS,
+            "the native tools array is {tokens} tokens ({} tools), tope {}",
+            agent.prompt_tools.len(),
+            NATIVE_ARRAY_CEILING_TOKENS
+        );
+    }
+
     /// The provider's own tokenizer counts every piece and the whole, so a
     /// machine with a llama.cpp server can publish real figures instead of the
     /// estimate. A canned `/tokenize` answer is enough: what is under test is

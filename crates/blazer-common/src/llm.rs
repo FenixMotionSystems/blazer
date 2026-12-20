@@ -374,11 +374,22 @@ impl NativeToolDef {
     /// the person is looking: an option's `preview` may be text or HTML, and a
     /// model told to write HTML for a terminal spends tokens on a drawing
     /// nobody will see (decision 10.3). Every other tool is what it always was.
+    ///
+    /// A deferred tool (lote 262) travels minimal instead: its one-line
+    /// description and an open schema, the full definition one
+    /// `tool_search select:<name>` away. The mapping is deterministic and the
+    /// tool list is frozen at the agent's birth, so the array is identical
+    /// between the requests of a session and the provider's cache survives.
     pub fn for_surface(
         tool: &crate::tools::ToolType,
         ask_previews: &[crate::ask::AskPreviewKind],
     ) -> Self {
         let mut def = Self::from_tool_type(tool);
+        if tool.is_deferred() {
+            def.description = tool.deferred_description();
+            def.parameters = wire_parameters(crate::tools::deferred_parameters_schema());
+            return def;
+        }
         if *tool == crate::tools::ToolType::AskUser {
             def.description = format!(
                 "{} {}",

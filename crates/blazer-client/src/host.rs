@@ -10541,7 +10541,11 @@ mod tests {
         {
             return "listo".into();
         }
-        "<tool_call>{\"name\": \"sub_agent\", \"arguments\": {\"profile\": \"rapido\", \"task\": \"tarea del hijo\", \"mode\": \"blocking\"}}</tool_call>".into()
+        // Lote 262: sub_agent is deferred, so its call is validated against
+        // the published schema, which requires `type` (the profile overrides
+        // it at runtime, but the schema still asks for it). The scripted call
+        // speaks the published contract.
+        "<tool_call>{\"name\": \"sub_agent\", \"arguments\": {\"type\": \"execute\", \"profile\": \"rapido\", \"task\": \"tarea del hijo\", \"mode\": \"blocking\"}}</tool_call>".into()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
