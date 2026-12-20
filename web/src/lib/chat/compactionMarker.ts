@@ -134,3 +134,42 @@ export function parseLegacyCompactionContent(raw: string): {
   }
   return { content: raw };
 }
+
+/** The facts of a compaction notice as the wire carries them (lote 260):
+ *  `kind` plus that notice's numbers — `stubbed_results`/`chars_removed` for
+ *  `tail_condensed`, `finish_reason` for `summary_cut`. Everything arrives
+ *  as untyped JSON, so the readers defend themselves. */
+export interface CompactionNoticeFields {
+  kind?: unknown;
+  stubbed_results?: unknown;
+  chars_removed?: unknown;
+  finish_reason?: unknown;
+}
+
+/** Word a compaction notice in the reader's language. The core sends facts,
+ *  not a sentence (lote 260) — the old notices went out as one bilingual
+ *  "español / English" string and reached half the people in the wrong
+ *  language. Returns `null` for a kind this build does not know: dropped
+ *  rather than shown half-translated. */
+export function compactionNoticeText(
+  copy: Copy,
+  notice: CompactionNoticeFields,
+): string | null {
+  const kind = typeof notice.kind === 'string' ? notice.kind : '';
+  if (kind === 'tail_condensed') {
+    const template = copy.compactNoticeTail;
+    if (!template) return null;
+    const count = Number(notice.stubbed_results ?? 0);
+    return fill(template, { count: Number.isFinite(count) ? count : 0 });
+  }
+  if (kind === 'summary_cut') {
+    const template = copy.compactNoticeSummaryCut;
+    if (!template) return null;
+    const reason =
+      typeof notice.finish_reason === 'string' && notice.finish_reason.trim()
+        ? notice.finish_reason
+        : 'length';
+    return fill(template, { reason });
+  }
+  return null;
+}

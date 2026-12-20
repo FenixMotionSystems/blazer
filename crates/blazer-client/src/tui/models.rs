@@ -467,6 +467,12 @@ pub struct BlazerClientTomlUi {
     /// never enters the system prompt, so the agent does not know skills
     /// exist at all — this is the switch, not a filter.
     pub skills_enabled: Option<bool>,
+    /// Whether a compaction marker starts UNFOLDED. Absent = false: the marker
+    /// is born folded (lote 257) and the person expands it on demand. Set true
+    /// to see the summary and the before/after report without a click (lote
+    /// 260).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_expanded: Option<bool>,
     /// Which figures the top bar paints. See [`BlazerClientTomlBar`]. Absent is
     /// the bar that has always been here: the money in, the branch out.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -986,6 +986,9 @@ pub struct App {
     // Real token counts from the last LLM call (from API usage field).
     last_input_tokens: u64,
     last_output_tokens: u64,
+    // Whether those counts are an estimate (a compaction just landed, lote
+    // 260) rather than a figure the provider reported; the bar paints a «~».
+    context_counts_are_estimate: bool,
     // The token count at which the core Agent will trigger the next auto
     // compaction — `CompactionConfig::trigger_threshold()`, reported
     // verbatim by `ResponseComplete`. The TUI never recomputes this itself
@@ -1460,6 +1463,7 @@ impl Default for App {
             last_response_tokens_used: 0,
             last_input_tokens: 0,
             last_output_tokens: 0,
+            context_counts_are_estimate: false,
             compaction_trigger_tokens: None,
             server_backend_state: None,
             server_backend_fetched_at: None,
@@ -1879,6 +1883,7 @@ impl App {
         self.last_input_tokens = 0;
         self.last_output_tokens = 0;
         self.last_response_tokens_used = 0;
+        self.context_counts_are_estimate = false;
         self.reset_session_model_caches();
         self.update_context_caches();
         self.status = AppStatus::Ready;
@@ -1932,6 +1937,7 @@ impl App {
         self.last_input_tokens = 0;
         self.last_output_tokens = 0;
         self.last_response_tokens_used = 0;
+        self.context_counts_are_estimate = false;
         self.toasts = Default::default();
         self.input_selection_anchor = None;
         self.command_menu_selected = None;

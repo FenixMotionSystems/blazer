@@ -93,6 +93,8 @@ impl App {
                     if input_tokens > 0 {
                         s.last_input_tokens = input_tokens;
                         s.last_output_tokens = output_tokens;
+                        // A real count replaces the post-compaction estimate.
+                        s.context_counts_are_estimate = false;
                     }
                     if let Some(stream) = s.streaming_response.as_mut() {
                         stream.last_input_tokens = input_tokens;
@@ -102,6 +104,7 @@ impl App {
                 if is_active && input_tokens > 0 {
                     self.last_input_tokens = input_tokens;
                     self.last_output_tokens = output_tokens;
+                    self.context_counts_are_estimate = false;
                 }
             }
             // The TUI has no canvas; the live preview is for the web.
@@ -1113,6 +1116,8 @@ impl App {
                     if last_input_tokens > 0 {
                         s.last_input_tokens = last_input_tokens;
                         s.last_output_tokens = last_output_tokens;
+                        // A real count replaces the post-compaction estimate.
+                        s.context_counts_are_estimate = false;
                     }
                 }
                 // These counters are App-global (header display only), so only a
@@ -1125,6 +1130,7 @@ impl App {
                     if last_input_tokens > 0 {
                         self.last_input_tokens = last_input_tokens;
                         self.last_output_tokens = last_output_tokens;
+                        self.context_counts_are_estimate = false;
                     }
                     // The one pair of figures that can teach this model's bias:
                     // what the estimator said the request would cost, and what
@@ -1427,6 +1433,31 @@ impl App {
             AgentMessage::SkillNotice { text } => {
                 self.push_system_message_to(session_id, text);
             }
+            // Lote 260: the core sends the facts of a compaction notice and
+            // THIS client words them, in the language of the screen — the old
+            // text arrived as one "español / English" string.
+            AgentMessage::CompactionNotice { kind } => {
+                let text = match kind {
+                    blazer_core::protocol::CompactionNoticeKind::TailCondensed {
+                        stubbed_results,
+                        ..
+                    } => i18n::t(
+                        &self.lang,
+                        "compact-notice-tail",
+                        &[("count", &stubbed_results)],
+                    )
+                    .to_string(),
+                    blazer_core::protocol::CompactionNoticeKind::SummaryCut { finish_reason } => {
+                        i18n::t(
+                            &self.lang,
+                            "compact-notice-summary-cut",
+                            &[("reason", &finish_reason)],
+                        )
+                        .to_string()
+                    }
+                };
+                self.push_system_message_to(session_id, text);
+            }
             // The turn is waiting out a provider's `Retry-After`. The bar
             // counts it down (`provider-wait`), so a quiet agent does not read
             // as a hung one.
@@ -1582,20 +1613,23 @@ impl App {
             } => {
                 // The header must reflect the POST-compaction size, not a
                 // stale pre-compaction number and not a misleading zero: a
-                // compaction that just ran always knows exactly how many
-                // tokens the model-facing history now holds
-                // (`tokens_after`), so that is what the header shows until
-                // the next real LLM turn produces a fresh real count
-                // (compaction redesign point 5, 2026-09-28).
+                // compaction that just ran knows what the NEXT call will read
+                // (`tokens_after`, the whole request estimated — system prompt,
+                // tool schemas, summary and kept tail, lote 260), so that is
+                // what the header shows until the next real LLM turn produces
+                // a fresh real count. It is an ESTIMATE, and the bar says so
+                // with a «~» until then.
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     s.last_input_tokens = tokens_after as u64;
                     s.last_output_tokens = 0;
                     s.last_response_tokens_used = tokens_after;
+                    s.context_counts_are_estimate = true;
                 }
                 if is_active {
                     self.last_input_tokens = tokens_after as u64;
                     self.last_output_tokens = 0;
                     self.last_response_tokens_used = tokens_after;
+                    self.context_counts_are_estimate = true;
                 }
                 let marker_content =
                     Self::compaction_marker_content(&self.lang, &summary, report.as_ref());
@@ -1608,8 +1642,11 @@ impl App {
                     // Lote 257: the marker starts folded — the person sees the
                     // one-line rung/token summary, not the full summary text,
                     // and expands it on demand (same mechanism as reasoning
-                    // blocks and tool cards).
-                    s.collapsed_compaction.insert(marker_id.clone());
+                    // blocks and tool cards). Lote 260: `[ui]
+                    // compaction_expanded = true` starts it unfolded instead.
+                    if !Self::compaction_expanded() {
+                        s.collapsed_compaction.insert(marker_id.clone());
+                    }
                     s.messages.push(ChatMessage {
                         id: marker_id,
                         role: MessageRole::System,
@@ -3526,6 +3563,13 @@ mod compaction_same_session_tests {
     // `collapsed_compaction` the moment it appends the marker.
     #[test]
     fn compacted_marker_starts_folded() {
+        // Pin the config: absent means folded, whatever the machine's own
+        // blazer-client.toml says.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("blazer-client.toml");
+        std::fs::write(&path, "[ui]\ntheme = \"default\"\n").unwrap();
+        let _guard = crate::tui::config_paths::test_override::override_client_config_path(path);
+
         let mut app = App::default();
         app.lang = crate::tui::i18n::lang_es();
         let session_id = app.active_session_id.clone().unwrap();
@@ -3558,6 +3602,155 @@ mod compaction_same_session_tests {
             "the marker must start folded: id {} not in collapsed_compaction",
             marker.id
         );
+    }
+
+    /// Lote 260: `[ui] compaction_expanded = true` starts the marker unfolded
+    /// — the summary and the report are visible without a click.
+    #[test]
+    fn compacted_marker_starts_unfolded_when_the_config_says_so() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("blazer-client.toml");
+        std::fs::write(&path, "[ui]\ncompaction_expanded = true\n").unwrap();
+        let _guard = crate::tui::config_paths::test_override::override_client_config_path(path);
+
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let session_id = app.active_session_id.clone().unwrap();
+        let report = blazer_core::CompactionReport {
+            rung: blazer_core::CompactionLevel::Auto,
+            trigger: blazer_core::CompactionTrigger::Manual,
+            messages_before: 90,
+            messages_after: 12,
+            tokens_before: 25_700,
+            tokens_after: 36_100,
+            dropped: "78 mensajes reemplazados por un resumen".to_string(),
+            error: None,
+        };
+        app.handle_session_agent_message(
+            &session_id,
+            AgentMessage::Compacted {
+                messages_compacted: 78,
+                tokens_before: 25_700,
+                tokens_after: 36_100,
+                part: 1,
+                session_id: session_id.clone(),
+                summary: "resumen largo de la conversación".into(),
+                report: Some(report),
+            },
+        );
+        let session = app.active_session().unwrap();
+        let marker = session.messages.last().unwrap();
+        assert!(
+            !session.collapsed_compaction.contains(&marker.id),
+            "with compaction_expanded the marker must start unfolded: {}",
+            marker.id
+        );
+    }
+
+    /// Lote 260: right after a compaction the bar shows the estimated total
+    /// the next call will read, marked with a «~», until a real count arrives.
+    #[test]
+    fn the_bar_marks_the_post_compaction_count_as_an_estimate_until_a_real_one_arrives() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let session_id = app.active_session_id.clone().unwrap();
+        let report = blazer_core::CompactionReport {
+            rung: blazer_core::CompactionLevel::Auto,
+            trigger: blazer_core::CompactionTrigger::Manual,
+            messages_before: 90,
+            messages_after: 12,
+            tokens_before: 148_000,
+            tokens_after: 36_100,
+            dropped: "78 mensajes reemplazados por un resumen".to_string(),
+            error: None,
+        };
+        app.handle_session_agent_message(
+            &session_id,
+            AgentMessage::Compacted {
+                messages_compacted: 78,
+                tokens_before: 148_000,
+                tokens_after: 36_100,
+                part: 1,
+                session_id: session_id.clone(),
+                summary: "resumen".into(),
+                report: Some(report),
+            },
+        );
+        let text = app.context_usage_text();
+        assert!(
+            text.contains("~36.1k"),
+            "the post-compaction count is painted as an estimate: {text}"
+        );
+
+        // The next real call replaces the estimate and the «~» goes away.
+        app.handle_session_agent_message(
+            &session_id,
+            AgentMessage::ResponseComplete {
+                tokens_used: 120,
+                duration_ms: 1000,
+                estimated_context_tokens: 36_100,
+                max_context_tokens: 262_144,
+                compaction_trigger_tokens: 200_000,
+                last_input_tokens: 36_400,
+                last_output_tokens: 120,
+                estimated_prompt_tokens: 0,
+                turn_input_tokens: 36_400,
+                turn_output_tokens: 120,
+                turn_cached_input_tokens: None,
+                turn_cache_write_input_tokens: None,
+                finish_reason: Some("stop".into()),
+            },
+        );
+        let text = app.context_usage_text();
+        assert!(
+            text.contains("36.4k") && !text.contains('~'),
+            "a real count is painted without the estimate mark: {text}"
+        );
+    }
+
+    /// Lote 260: the compaction notice is worded by the client, in the
+    /// language of the screen — never as one bilingual string.
+    #[test]
+    fn the_compaction_notice_speaks_the_language_of_the_screen() {
+        for (lang, expected, forbidden) in [
+            (crate::tui::i18n::lang_es(), "conservó enteros", "Compaction kept"),
+            (crate::tui::i18n::lang_en(), "Compaction kept", "conservó enteros"),
+        ] {
+            let mut app = App::default();
+            app.lang = lang;
+            let session_id = app.active_session_id.clone().unwrap();
+            app.handle_session_agent_message(
+                &session_id,
+                AgentMessage::CompactionNotice {
+                    kind: blazer_core::protocol::CompactionNoticeKind::TailCondensed {
+                        stubbed_results: 30,
+                        chars_removed: 12_000,
+                    },
+                },
+            );
+            let session = app.active_session().unwrap();
+            let notice = session
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.content.contains("30"))
+                .unwrap_or_else(|| panic!("a notice naming the 30 results: {:?}", session.messages));
+            assert!(
+                notice.content.contains(expected),
+                "the notice speaks the screen's language: {}",
+                notice.content
+            );
+            assert!(
+                !notice.content.contains(forbidden),
+                "and not the other one: {}",
+                notice.content
+            );
+            assert!(
+                !notice.content.contains(" / "),
+                "never the bilingual join: {}",
+                notice.content
+            );
+        }
     }
 }
 

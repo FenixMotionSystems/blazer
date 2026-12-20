@@ -46,6 +46,7 @@ pub fn agent_message_kind(msg: &AgentMessage) -> &'static str {
         AgentMessage::TodoUpdated { .. } => "TodoUpdated",
         AgentMessage::Compacting => "Compacting",
         AgentMessage::Compacted { .. } => "Compacted",
+        AgentMessage::CompactionNotice { .. } => "CompactionNotice",
     }
 }
 

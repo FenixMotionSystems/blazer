@@ -650,6 +650,24 @@ pub enum ServerMessage {
         mode: String,
     },
 
+    // A compaction notice whose text the SURFACE words in its own language —
+    // { "type": "compaction_notice", "session_id": "...", "kind": "tail_condensed",
+    //   "stubbed_results": 30, "chars_removed": 12000 }. The core sends facts,
+    // not a sentence (lote 260): the old notices went out as one
+    // "español / English" string and reached half the people in the wrong
+    // language. `kind` is "tail_condensed" or "summary_cut"; the fields beside
+    // it are that notice's numbers, absent for the kinds that do not carry them.
+    CompactionNotice {
+        session_id: String,
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stubbed_results: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chars_removed: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finish_reason: Option<String>,
+    },
+
     // Error — { "type": "error", "message": "...", "session_id": "...",
     // "code": "..." }. `code` is the key of a message the SERVER worded: the
     // web translates it into the reader's language and falls back to `message`

@@ -1,5 +1,9 @@
 import { describe, test, expect } from 'bun:test';
-import { compactionMarkerFromReport, parseLegacyCompactionContent } from './compactionMarker';
+import {
+  compactionMarkerFromReport,
+  compactionNoticeText,
+  parseLegacyCompactionContent,
+} from './compactionMarker';
 import { copyFor } from '$lib/i18n';
 
 // Design point D (2026-09-28, compaction redesign): the web's compaction
@@ -87,5 +91,49 @@ describe('parseLegacyCompactionContent (reload path)', () => {
     const parsed = parseLegacyCompactionContent('texto normal');
     expect(parsed.content).toBe('texto normal');
     expect(parsed.compactionDetail).toBeUndefined();
+  });
+});
+
+// Lote 260: the core sends the facts of a compaction notice and the web words
+// them in the reader's language — never one bilingual "es / en" string.
+describe('compactionNoticeText', () => {
+  test('the tail notice speaks Spanish to an es reader, with the count', () => {
+    const text = compactionNoticeText(copyFor('es'), {
+      kind: 'tail_condensed',
+      stubbed_results: 30,
+      chars_removed: 12_000,
+    });
+    expect(text).toContain('conservó enteros');
+    expect(text).toContain('30');
+    expect(text).not.toContain('Compaction kept');
+    expect(text).not.toContain(' / ');
+  });
+
+  test('the tail notice speaks English to an en reader', () => {
+    const text = compactionNoticeText(copyFor('en'), {
+      kind: 'tail_condensed',
+      stubbed_results: 30,
+      chars_removed: 12_000,
+    });
+    expect(text).toContain('Compaction kept');
+    expect(text).toContain('30');
+    expect(text).not.toContain('conservó enteros');
+    expect(text).not.toContain(' / ');
+  });
+
+  test('the summary-cut notice carries the finish reason, in either language', () => {
+    const es = compactionNoticeText(copyFor('es'), { kind: 'summary_cut', finish_reason: 'length' });
+    const en = compactionNoticeText(copyFor('en'), { kind: 'summary_cut', finish_reason: 'length' });
+    expect(es).toContain('no se aplicó');
+    expect(es).toContain('length');
+    expect(en).toContain('not applied');
+    expect(en).toContain('length');
+    expect(es).not.toContain(' / ');
+    expect(en).not.toContain(' / ');
+  });
+
+  test('a kind this build does not know is dropped, not shown half-translated', () => {
+    expect(compactionNoticeText(copyFor('es'), { kind: 'something_else' })).toBeNull();
+    expect(compactionNoticeText(copyFor('es'), {})).toBeNull();
   });
 });

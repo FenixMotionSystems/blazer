@@ -60,6 +60,47 @@ describe('coderMessagesToChat — compaction markers', () => {
   });
 });
 
+// Lote 260: a compaction notice travels as data and the web words it in the
+// reader's language — the old text was one bilingual "es / en" string.
+describe('coderMessagesToChat — compaction notices', () => {
+  test('[compaction_notice:tail_condensed] is worded in Spanish for an es reader', () => {
+    const messages = coderMessagesToChat(
+      ['[compaction_notice:{"kind":"tail_condensed","stubbed_results":30,"chars_removed":12000}]'],
+      undefined,
+      undefined,
+      'es',
+    );
+    const notice = messages.find((m) => m.kind === 'notice');
+    expect(notice?.content).toContain('conservó enteros');
+    expect(notice?.content).toContain('30');
+    expect(notice?.content).not.toContain('Compaction kept');
+    expect(notice?.content).not.toContain(' / ');
+  });
+
+  test('[compaction_notice:tail_condensed] is worded in English for an en reader', () => {
+    const messages = coderMessagesToChat(
+      ['[compaction_notice:{"kind":"tail_condensed","stubbed_results":30,"chars_removed":12000}]'],
+      undefined,
+      undefined,
+      'en',
+    );
+    const notice = messages.find((m) => m.kind === 'notice');
+    expect(notice?.content).toContain('Compaction kept');
+    expect(notice?.content).toContain('30');
+    expect(notice?.content).not.toContain('conservó enteros');
+  });
+
+  test('[compaction_notice:summary_cut] carries the finish reason, in either language', () => {
+    const line = '[compaction_notice:{"kind":"summary_cut","finish_reason":"length"}]';
+    const es = coderMessagesToChat([line], undefined, undefined, 'es').find((m) => m.kind === 'notice');
+    const en = coderMessagesToChat([line], undefined, undefined, 'en').find((m) => m.kind === 'notice');
+    expect(es?.content).toContain('length');
+    expect(es?.content).toContain('no se aplicó');
+    expect(en?.content).toContain('length');
+    expect(en?.content).toContain('not applied');
+  });
+});
+
 // Live 2026-11-30: a job that failed said so only in the side panel, and only
 // while it was open. The conversation is what the person reads, so the failure
 // belongs in it, last, where the log stopped.

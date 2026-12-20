@@ -3,6 +3,7 @@ import { copyFor } from '$lib/i18n';
 // Type-only: erased at run time, so this module stays usable without the store.
 import type { Locale } from '$lib/stores/app.svelte';
 import { serverText } from '$lib/serverText';
+import { compactionNoticeText } from '$lib/chat/compactionMarker';
 
 /** Which of `i18n.ts`'s marker strings words a rung. The server sends the rung
  *  and the two counts; the sentence is ours, in the reader's language — the
@@ -223,6 +224,19 @@ export function coderMessagesToChat(
         }
         const done = doneFromProgressLine(text, locale, copy);
         if (done !== null) return { id, role: 'system', content: done, kind: 'done' };
+        // Lote 260: a compaction notice travels as data — "[compaction_notice:{…}]"
+        // carries the kind and its numbers, and the words are ours, in the
+        // reader's language, like `[stopped:…]` and `[compacted:…]` already are.
+        const compactionNotice = text.match(/^\[compaction_notice:([\s\S]*)\]$/);
+        if (compactionNotice) {
+          try {
+            const payload = JSON.parse(compactionNotice[1]) as Record<string, unknown>;
+            const content = compactionNoticeText(copy as Record<string, string>, payload);
+            if (content !== null) return { id, role: 'system', content, kind: 'notice' };
+          } catch {
+            // Not JSON: fall through to the plain-text reading below.
+          }
+        }
         // "«[notice] <sentence>»: one line the agent's own loop asked for — an
         // approval nobody was asked about, today (decision of 13-12-2026). A
         // note, not an answer: the sentence is the server's, in the two
