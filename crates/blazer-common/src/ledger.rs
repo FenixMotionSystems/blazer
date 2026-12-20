@@ -536,16 +536,26 @@ impl Ledger {
     /// timestamp's UTC date; screens that use a local zone should read a wide
     /// enough range and filter with [`entries_in_local_period`].
     pub fn read_since(&self, start_day: &str) -> Vec<LedgerEntry> {
+        if start_day == "0000-00-00" {
+            return self.read_all();
+        }
         let mut out: Vec<LedgerEntry> = Vec::new();
         let mut months = months_from(start_day);
-        let current = chrono::Local::now().format("%Y-%m").to_string();
-        if !months.contains(&current) {
-            months.push(current);
+        for current in [
+            chrono::Utc::now().format("%Y-%m").to_string(),
+            chrono::Local::now().format("%Y-%m").to_string(),
+        ] {
+            if !months.contains(&current) {
+                months.push(current);
+            }
         }
+        months.sort();
+        months.dedup();
         for month in months {
             out.extend(self.read_month_cached(&month).iter().cloned());
         }
         out.retain(|e| e.ts.get(..10).is_some_and(|day| day >= start_day));
+        out.sort_by(|a, b| a.ts.cmp(&b.ts));
         out
     }
 }
@@ -1145,6 +1155,27 @@ mod tests {
     }
 
     #[test]
+    fn read_since_all_sentinel_reads_the_whole_ledger() {
+        let dir = tmp();
+        let ledger = Ledger::new(dir.path());
+        ledger
+            .append(&entry(
+                "old",
+                "2020-01-01T00:00:00Z",
+                "p",
+                "m",
+                1,
+                None,
+                1,
+                Some(0.01),
+            ))
+            .unwrap();
+        let entries = ledger.read_since("0000-00-00");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "old");
+    }
+
+    #[test]
     fn read_since_always_includes_the_current_local_month() {
         let dir = tmp();
         let ledger = Ledger::new(dir.path());
@@ -1161,6 +1192,7 @@ mod tests {
             .to_string();
         let entries = ledger.read_since(&start);
         assert!(entries.iter().any(|entry| entry.id == "current"));
+        assert!(entries.windows(2).all(|pair| pair[0].ts <= pair[1].ts));
     }
 
     #[test]
