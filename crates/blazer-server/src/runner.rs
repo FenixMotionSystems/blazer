@@ -460,7 +460,10 @@ pub async fn ensure_workspace_for_session(
             })
         }
         Err(e) => {
-            tracing::warn!("blazer-runner workspace ensure failed ({base_url}): {e}");
+            tracing::warn!(
+                "blazer-runner workspace ensure failed ({}): {e}",
+                blazer_common::redact::redact_url(&base_url)
+            );
             None
         }
     }

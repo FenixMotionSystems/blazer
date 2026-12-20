@@ -15,7 +15,10 @@ impl App {
         };
         let session_id = session_key.as_str();
         let is_active = self.active_session_id.as_deref() == Some(session_id);
-        tracing::debug!(session_id = %session_id, is_active, msg_type = agent_message_kind(&msg), "agent event received");
+        // Per chunk, not per turn: a streaming answer fires this for every
+        // delta, which buried the useful lines in a 1 MB log. Trace level, so
+        // it is still there when someone asks for it by name.
+        tracing::trace!(session_id = %session_id, is_active, msg_type = agent_message_kind(&msg), "agent event received");
 
         // Panel-visibility activity hook (swarm panel redesign): ANY mid-turn
         // event from a sub-agent session means its turn is (back) in flight —
@@ -3929,6 +3932,170 @@ mod generation_split_tests {
         assert_eq!(
             messages[1].thinking.as_deref(),
             Some("Ya lo tengo: respondo.")
+        );
+    }
+}
+
+/// Lote 258 — the per-chunk «agent event received» line moved from debug to
+/// trace. This test locks the measurement: a typical streaming turn (hundreds
+/// of chunks, a few tool calls) must write only a handful of lines at debug
+/// level, not one per chunk. Before the change the same turn wrote one line
+/// per event — hundreds; after it, only the tool and turn boundaries remain.
+#[cfg(test)]
+mod turn_log_volume_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tracing_subscriber::{fmt, prelude::*, EnvFilter};
+
+    /// Run `emit` with a debug-level filter installed and return what was
+    /// logged, one entry per line.
+    fn capture_debug(emit: impl FnOnce()) -> Vec<String> {
+        let path = blazer_common::machine_guard::unique_temp_path("blazer-turn-log")
+            .with_extension("log");
+        {
+            let file = std::fs::File::create(&path).expect("create capture file");
+            let subscriber = tracing_subscriber::registry()
+                .with(fmt::layer().with_writer(Mutex::new(file)).with_ansi(false))
+                .with(EnvFilter::new("debug"));
+            tracing::subscriber::with_default(subscriber, emit);
+        }
+        let captured = std::fs::read_to_string(&path).expect("read capture file");
+        let _ = std::fs::remove_file(&path);
+        captured.lines().map(str::to_string).collect()
+    }
+
+    /// A typical turn: 200 response chunks, 50 thinking chunks, three tool
+    /// calls with their progress and completion, and the final ResponseComplete.
+    /// This is the shape that used to write 300+ lines at debug level.
+    fn a_typical_turn(app: &mut App, sid: &str) {
+        for i in 0..50 {
+            app.handle_session_agent_message(
+                sid,
+                AgentMessage::ThinkingChunk(format!("pensando paso {i} ")),
+            );
+        }
+        for i in 0..200 {
+            app.handle_session_agent_message(
+                sid,
+                AgentMessage::ResponseChunk(format!("texto {i} ")),
+            );
+        }
+        for t in 0..3 {
+            let tool_id = format!("tool-{t}");
+            app.handle_session_agent_message(
+                sid,
+                AgentMessage::ToolCallPending {
+                    name: "read_file".into(),
+                },
+            );
+            app.handle_session_agent_message(
+                sid,
+                AgentMessage::ToolRequest {
+                    tool_id: tool_id.clone(),
+                    tool_name: "read_file".into(),
+                    args: serde_json::json!({"path": "a.rs"}),
+                    requires_approval: false,
+                    risk_warning: None,
+                    preview: None,
+                    review_note: None,
+                },
+            );
+            app.handle_session_agent_message(
+                sid,
+                AgentMessage::ToolProgress {
+                    tool_id: tool_id.clone(),
+                    percent: 50,
+                    message: String::new(),
+                    tool_name: None,
+                },
+            );
+            app.handle_session_agent_message(
+                sid,
+                AgentMessage::ToolCompleted {
+                    tool_id,
+                    result: blazer_core::protocol::ToolResult::ok("contenido"),
+                    parent_tool_id: None,
+                },
+            );
+        }
+        app.handle_session_agent_message(
+            sid,
+            AgentMessage::ResponseComplete {
+                estimated_prompt_tokens: 0,
+                tokens_used: 500,
+                duration_ms: 1000,
+                estimated_context_tokens: 1000,
+                max_context_tokens: 100_000,
+                compaction_trigger_tokens: 90_000,
+                last_input_tokens: 400,
+                last_output_tokens: 100,
+                turn_input_tokens: 400,
+                turn_output_tokens: 100,
+                turn_cached_input_tokens: None,
+                turn_cache_write_input_tokens: None,
+                finish_reason: None,
+            },
+        );
+    }
+
+    #[test]
+    fn a_typical_turn_writes_few_lines_at_debug_level() {
+        let lines = capture_debug(|| {
+            let mut app = App::default();
+            let sid = app.active_session_id.clone().expect("default session");
+            a_typical_turn(&mut app, &sid);
+        });
+        // 257 agent events went through handle_session_agent_message. Before
+        // lote 258 each one wrote a debug line; now the per-event line is at
+        // trace and only the tool decisions and turn boundaries remain.
+        // The bound is generous: it must hold as tool logging evolves, but it
+        // can never go back to one-line-per-chunk.
+        assert!(
+            lines.len() <= 30,
+            "a turn with 257 events wrote {} debug lines; the per-chunk line \
+             must stay at trace: {}",
+            lines.len(),
+            lines.join("\n")
+        );
+        // The per-chunk line must not appear at all at debug level.
+        assert!(
+            !lines.iter().any(|l| l.contains("agent event received")),
+            "the per-chunk line leaked into debug: {}",
+            lines.join("\n")
+        );
+    }
+
+    /// The same turn at trace level does show every event — the line was
+    /// lowered, not deleted.
+    #[test]
+    fn the_per_chunk_line_is_still_there_at_trace_level() {
+        let path = blazer_common::machine_guard::unique_temp_path("blazer-turn-trace")
+            .with_extension("log");
+        {
+            let file = std::fs::File::create(&path).expect("create capture file");
+            let subscriber = tracing_subscriber::registry()
+                .with(fmt::layer().with_writer(Mutex::new(file)).with_ansi(false))
+                .with(EnvFilter::new("trace"));
+            tracing::subscriber::with_default(subscriber, || {
+                let mut app = App::default();
+                let sid = app.active_session_id.clone().expect("default session");
+                for _ in 0..10 {
+                    app.handle_session_agent_message(
+                        &sid,
+                        AgentMessage::ResponseChunk("x".into()),
+                    );
+                }
+            });
+        }
+        let captured = std::fs::read_to_string(&path).expect("read capture file");
+        let _ = std::fs::remove_file(&path);
+        let count = captured
+            .lines()
+            .filter(|l| l.contains("agent event received"))
+            .count();
+        assert_eq!(
+            count, 10,
+            "one trace line per chunk at trace level: {captured}"
         );
     }
 }

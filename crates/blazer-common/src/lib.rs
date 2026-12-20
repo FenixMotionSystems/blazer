@@ -60,6 +60,7 @@ pub mod provider_error;
 pub mod provider_options;
 pub mod providers_store;
 pub mod reasoning;
+pub mod redact;
 pub mod remote_session;
 pub mod remote_sign;
 pub mod responses;

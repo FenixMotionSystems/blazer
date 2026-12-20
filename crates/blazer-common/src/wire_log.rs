@@ -91,6 +91,9 @@ pub fn record(kind: Wire, provider: &str, model: &str, payload: &str) {
     if !enabled() {
         return;
     }
+    // The provider is a URL and can carry a credential (`?api_key=…`,
+    // `user:pass@host`); it is redacted before it reaches either sink.
+    let provider = crate::redact::redact_url(provider);
     let line = serde_json::json!({
         "at": chrono::Utc::now().to_rfc3339(),
         "kind": kind.as_str(),
@@ -105,7 +108,7 @@ pub fn record(kind: Wire, provider: &str, model: &str, payload: &str) {
     tracing::info!(
         target: "blazer::wire",
         kind = kind.as_str(),
-        provider = provider,
+        provider = %provider,
         model = model,
         payload = %redact(payload),
     );

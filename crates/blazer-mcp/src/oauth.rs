@@ -340,7 +340,11 @@ async fn get_json(client: &reqwest::Client, url: &str) -> Option<serde_json::Val
         .await
         .ok()?;
     if !response.status().is_success() {
-        tracing::debug!(url = %url, status = %response.status(), "nothing to read here");
+        tracing::debug!(
+            url = %blazer_common::redact::redact_url(url),
+            status = %response.status(),
+            "nothing to read here"
+        );
         return None;
     }
     response.json().await.ok()
