@@ -656,6 +656,7 @@ impl App {
                 if state.read_only {
                     state.messages = messages.clone();
                     state.scroll_offset = usize::MAX;
+                    Self::fold_loaded_messages(state);
                 }
             }
         } else {
@@ -710,6 +711,11 @@ impl App {
             });
             state.messages = messages;
             state.scroll_offset = usize::MAX;
+            // Lote 257: a reloaded conversation paints every finished turn's
+            // reasoning folded and every compaction marker folded — the live
+            // path already folds them when the turn ends, and a reload must
+            // look the same.
+            Self::fold_loaded_messages(&mut state);
             state.coauthor = Self::stored_coauthor(sessions_dir, &entry.id);
             if let Ok(usage) = blazer_core::load_session_latest_token_usage(sessions_dir, &entry.id)
             {
@@ -760,6 +766,27 @@ impl App {
         }
 
         Ok(loaded_message)
+    }
+
+    /// Lote 257: after loading a session's messages from disk, file every
+    /// finished turn's reasoning under `collapsed_thinking` and every
+    /// compaction marker under `collapsed_compaction`, so a reopened
+    /// conversation paints them folded — the same state the live path leaves
+    /// them in when the turn ends. What the person expands by hand afterwards
+    /// is a click toggle and stays as they left it.
+    fn fold_loaded_messages(state: &mut session_state::TuiSessionState) {
+        for message in &state.messages {
+            if message
+                .thinking
+                .as_deref()
+                .is_some_and(|thinking| !thinking.trim().is_empty())
+            {
+                state.collapsed_thinking.insert(message.id.clone());
+            }
+            if message.content.starts_with("[Compactado") {
+                state.collapsed_compaction.insert(message.id.clone());
+            }
+        }
     }
 
     /// The same mirror, for a session that lives in `workspace`.

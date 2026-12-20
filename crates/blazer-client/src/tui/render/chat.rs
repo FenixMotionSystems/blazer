@@ -3804,6 +3804,98 @@ mod scroll_bottom_tests {
         );
     }
 
+    /// Lote 257: a live `Compacted` event must paint the folded one-liner, not
+    /// the summary text. Expanding the marker (click) reveals the summary and
+    /// the before/after report. This is the end-to-end check: dispatch the
+    /// event, render, assert folded; toggle, render, assert expanded.
+    #[test]
+    fn compaction_event_paints_folded_line_then_expands_to_the_summary() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let session_id = app.active_session_id.clone().unwrap();
+        let report = blazer_core::CompactionReport {
+            rung: blazer_core::CompactionLevel::Auto,
+            trigger: blazer_core::CompactionTrigger::Manual,
+            messages_before: 90,
+            messages_after: 12,
+            tokens_before: 25_700,
+            tokens_after: 491,
+            dropped: "78 mensajes reemplazados por un resumen".to_string(),
+            error: None,
+        };
+        app.handle_session_agent_message(
+            &session_id,
+            blazer_core::AgentMessage::Compacted {
+                messages_compacted: 78,
+                tokens_before: 25_700,
+                tokens_after: 491,
+                part: 1,
+                session_id: session_id.clone(),
+                summary: "resumen largo de la conversación".into(),
+                report: Some(report),
+            },
+        );
+
+        let theme = Theme::default();
+        let backend = TestBackend::new(100, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // Folded by default: the one-liner shows, the summary does not.
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+            .unwrap();
+        let folded: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            folded.contains("compactada"),
+            "folded marker must show the one-liner: {folded}"
+        );
+        assert!(
+            !folded.contains("resumen largo"),
+            "folded marker must NOT show the summary text: {folded}"
+        );
+        assert!(
+            !folded.contains("[Compactado:"),
+            "the machine-readable tag must never paint: {folded}"
+        );
+
+        // Expand: the summary and the report detail appear.
+        let marker_id = app
+            .active_session()
+            .unwrap()
+            .messages
+            .last()
+            .unwrap()
+            .id
+            .clone();
+        if let Some(s) = app.active_session_mut() {
+            s.collapsed_compaction.remove(&marker_id);
+        }
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+            .unwrap();
+        let expanded: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            expanded.contains("resumen largo"),
+            "expanded marker must show the summary text: {expanded}"
+        );
+        assert!(
+            expanded.contains("reemplazados"),
+            "expanded marker must show the report detail: {expanded}"
+        );
+    }
+
     /// Legacy `SessionEntry::Compaction` rows (no `rung`/`report`) must keep
     /// rendering with the exact old fixed marker text.
     #[test]
