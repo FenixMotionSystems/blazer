@@ -308,7 +308,9 @@ impl CostModal {
         let Some(url) = self.server_url.clone() else {
             return;
         };
-        let since = self.period.start_day(chrono::Utc::now().date_naive());
+        let now = chrono::Local::now();
+        let period = self.period;
+        let query_since = period.read_start_day(now.date_naive());
         let state = self.server.clone();
         {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -324,7 +326,7 @@ impl CostModal {
             let answer = async {
                 let response = App::server_http_client()
                     .get(format!("{base}/api/ledger"))
-                    .query(&[("since", since.as_str())])
+                    .query(&[("since", query_since.as_str())])
                     .send()
                     .await
                     .map_err(|e| format!("could not reach the server: {e}"))?;
@@ -342,7 +344,11 @@ impl CostModal {
             match answer {
                 Ok((status, entries)) => {
                     guard.status = status;
-                    guard.entries = entries;
+                    guard.entries = ledger::entries_in_local_period(
+                        &entries,
+                        period,
+                        chrono::Local::now(),
+                    );
                 }
                 Err(error) => {
                     guard.status = ServerStatus::Failed(error);
@@ -353,7 +359,8 @@ impl CostModal {
         });
     }
 
-    /// Fold the server's entries in when new ones have arrived.
+    /// Fold the server's entries in when new ones have arrived. Both sides
+    /// have already been selected for this modal's period by its loader.
     pub fn sync_server(&mut self) {
         let guard = self.server.lock().unwrap_or_else(|e| e.into_inner());
         if guard.version == self.merged_version {
@@ -416,7 +423,7 @@ impl CostModal {
     }
 
     fn rows(&self, group: GroupBy) -> Vec<TableRow> {
-        let mut rows: Vec<TableRow> = ledger::summarize(&self.entries, group)
+        let mut rows: Vec<TableRow> = ledger::summarize_in_local_zone(&self.entries, group)
             .into_iter()
             .map(|row| TableRow {
                 key: row.key.clone(),
@@ -560,10 +567,18 @@ impl App {
         // Same reason as `/status`: whatever is pending goes up before the
         // screen reads, so what it shows is the one book.
         self.start_ledger_upload();
-        let today = chrono::Utc::now().date_naive();
+        let now = chrono::Local::now();
+        let today = now.date_naive();
         let period = Period::Month;
         let (entries, on, disk) = match ledger::active() {
-            Some(active) => (active.read_period(period, today), true, active.disk_usage()),
+            Some(active) => {
+                let wide = active.read_since(&period.read_start_day(today));
+                (
+                    ledger::entries_in_local_period(&wide, period, now),
+                    true,
+                    active.disk_usage(),
+                )
+            }
             None => (Vec::new(), false, (0, 0)),
         };
         // The conversation's own calls AND its sub-agents', however deep: the
@@ -588,9 +603,11 @@ impl App {
 
     /// Reload the period's entries from the ledger.
     fn reload_cost_modal(modal: &mut CostModal) {
-        let today = chrono::Utc::now().date_naive();
+        let now = chrono::Local::now();
+        let today = now.date_naive();
         if let Some(active) = ledger::active() {
-            modal.local = active.read_period(modal.period, today);
+            let wide = active.read_since(&modal.period.read_start_day(today));
+            modal.local = ledger::entries_in_local_period(&wide, modal.period, now);
             modal.disk = active.disk_usage();
             modal.ledger_on = true;
         } else {
@@ -1003,6 +1020,12 @@ fn header_lines(app: &App, theme: &Theme, modal: &CostModal) -> Vec<Line<'static
         lines.push(Line::from(Span::styled(
             format!(" {note}"),
             Style::default().fg(theme.warning),
+        )));
+    }
+    if total.unpriced_calls > 0 {
+        lines.push(Line::from(Span::styled(
+            format!(" {}", tr!(app, "cost-unpriced-help")),
+            Style::default().fg(theme.fg_dim),
         )));
     }
     lines.push(Line::default());
@@ -1578,6 +1601,15 @@ mod tests {
             keys.contains(&"llm".to_string()) && keys.contains(&"image".to_string()),
             "{keys:?}"
         );
+    }
+
+    #[test]
+    fn the_unpriced_notice_explains_how_to_set_a_price_in_both_languages() {
+        for lang in [crate::tui::i18n::lang_es(), crate::tui::i18n::lang_en()] {
+            let notice = i18n::t_simple(&lang, "cost-unpriced-help");
+            assert!(notice.contains("~/.blazer/prices.json"), "{notice}");
+            assert!(notice.contains("docs/spending.md"), "{notice}");
+        }
     }
 
     #[test]

@@ -57,7 +57,7 @@
   function pickPeriod(next: SpendPeriod) {
     if (next === period) return;
     period = next;
-    void loadSpend(periodStartDay(next));
+    void loadSpend(next);
   }
 
   function download() {
@@ -71,7 +71,7 @@
   }
 
   onMount(() => {
-    void loadSpend(periodStartDay(period));
+    void loadSpend(period);
   });
 </script>
 
@@ -152,7 +152,7 @@
     <button class="action" disabled={!spend.entries.length} onclick={download}>
       {copy.spendCsv}
     </button>
-    <button class="action" onclick={() => loadSpend(periodStartDay(period))}>
+    <button class="action" onclick={() => loadSpend(period)}>
       {copy.spendReload}
     </button>
   </div>

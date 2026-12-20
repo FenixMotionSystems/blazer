@@ -374,21 +374,36 @@ pub fn cost_for_model_using(
     model: &str,
     price_book: Option<&Path>,
 ) -> Option<ModelCost> {
-    if let Some(literal) =
-        price_book.and_then(|path| crate::price_book::PriceBook::load(path).get(provider, model))
-    {
+    let book = price_book.map(crate::price_book::PriceBook::load);
+    if let Some(literal) = book.as_ref().and_then(|book| book.get(provider, model)) {
         return Some(literal);
     }
     // `resolve_direct_provider` already applies the full precedence chain
     // (const seeds → baked snapshot → refreshed cache → user/project files, last
     // wins), so whatever it hands back is the hand-set entry when there is one.
-    let manual = crate::llm::resolve_direct_provider(anchor, provider)
+    let manual_entry = crate::llm::resolve_direct_provider(anchor, provider);
+    let template = catalog_template_for_provider(anchor, provider);
+    if let Some(literal) = book
+        .as_ref()
+        .zip(template.as_ref())
+        .and_then(|(book, entry)| book.get(&entry.id, model))
+    {
+        return Some(literal);
+    }
+    let manual = manual_entry
         .as_ref()
         .and_then(|entry| cost_in_entry(entry, model));
     // ...but that merge replaces the catalogue entry wholesale, so a user file
     // pinning one model's price would otherwise blank the prices of every other
     // model on that provider. Fall through to models.dev per model.
-    let priced = resolve_cost(manual, catalog_cost(provider, model));
+    let priced = resolve_cost(
+        manual,
+        catalog_cost(provider, model).or_else(|| {
+            template
+                .as_ref()
+                .and_then(|entry| cost_in_entry(entry, model))
+        }),
+    );
     if priced.is_some() {
         return priced;
     }
@@ -440,6 +455,7 @@ pub fn costs_for_models_using(
 ) -> std::collections::BTreeMap<String, ModelCost> {
     let book = price_book.map(crate::price_book::PriceBook::load);
     let manual_entry = crate::llm::resolve_direct_provider(anchor, provider);
+    let template_entry = catalog_template_for_provider(anchor, provider);
     let wanted = provider.trim().to_lowercase();
     let catalog = models_dev_entries();
     let catalog_entry = catalog.iter().find(|entry| entry.id == wanted);
@@ -450,9 +466,20 @@ pub fn costs_for_models_using(
                 .as_ref()
                 .and_then(|b| b.get(provider, model))
                 .or_else(|| {
+                    book.as_ref().zip(template_entry.as_ref()).and_then(|(book, entry)| {
+                        book.get(&entry.id, model)
+                    })
+                })
+                .or_else(|| {
                     resolve_cost(
                         manual_entry.as_ref().and_then(|e| cost_in_entry(e, model)),
-                        catalog_entry.and_then(|e| cost_in_entry(e, model)),
+                        catalog_entry
+                            .and_then(|e| cost_in_entry(e, model))
+                            .or_else(|| {
+                                template_entry
+                                    .as_ref()
+                                    .and_then(|e| cost_in_entry(e, model))
+                            }),
                     )
                 })
                 .or_else(|| free_variant_cost(model))?;
@@ -511,6 +538,54 @@ pub fn costs_for_models(
         models,
         crate::price_book::default_path().as_deref(),
     )
+}
+
+/// The catalogue entry a custom provider was created from, but only when one
+/// template id owns that endpoint. The add-provider forms copy the template's
+/// base URL and allow a different id (`mistral-1`), so that URL is the origin
+/// those existing configurations actually saved. Several ids sharing an
+/// endpoint are ambiguous and inherit nothing; duplicate cache/snapshot copies
+/// of the same id count once.
+///
+/// This is deliberately narrower than borrowing a model's origin: a named
+/// local or LAN endpoint never inherits an internet price, even when somebody
+/// points it at a catalogue URL or marks a cloud URL as LAN.
+fn catalog_template_for_provider(
+    anchor: Option<&Path>,
+    provider: &str,
+) -> Option<DirectProviderCatalogEntry> {
+    let configured = crate::llm::resolve_direct_provider(anchor, provider)?;
+    let catalog = models_dev_entries();
+    if catalog.iter().any(|entry| entry.id == configured.id) {
+        return None;
+    }
+    if matches!(
+        configured.source.as_deref().map(str::trim),
+        Some("local" | "lan")
+    ) || crate::stream_guard::endpoint_is_local(&configured.base_url)
+    {
+        return None;
+    }
+    let endpoint = configured.base_url.trim().trim_end_matches('/');
+    let normalize = |url: &str| url.trim_end_matches('/').to_ascii_lowercase();
+    let wanted = normalize(endpoint);
+    let mut ids = std::collections::BTreeSet::new();
+    let mut template = None;
+    for entry in catalog.iter().filter(|entry| {
+        !entry.base_url.is_empty()
+            && normalize(&entry.base_url) == wanted
+            && !crate::stream_guard::endpoint_is_local(&entry.base_url)
+    }) {
+        if ids.insert(entry.id.as_str()) {
+            if template.is_some() {
+                return None;
+            }
+            template = Some(entry);
+        }
+    }
+    template
+        .filter(|entry| entry.id != configured.id)
+        .cloned()
 }
 
 /// The models.dev price for `(provider, model)`, ignoring any local config:
@@ -1051,6 +1126,184 @@ mod tests {
             cost_for_model_using(None, "Local model", "mimo-v2.6-flash", None),
             None
         );
+    }
+
+    /// A custom id created from a catalogue template prices through that
+    /// template: `mistral-1` is Mistral's endpoint, not an unknown provider.
+    /// The origin is the endpoint the form copied from the template, so this
+    /// also repairs providers configured before a separate template id existed.
+    #[test]
+    fn a_custom_provider_id_prices_through_its_unique_catalog_endpoint() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join(".blazer")).unwrap();
+        std::fs::write(
+            project.path().join(".blazer/providers.json"),
+            r#"{"providers": [{
+                "id": "mistral-1",
+                "label": "Mistral-1",
+                "baseUrl": "https://api.mistral.ai/v1",
+                "defaultModel": "mistral-large-latest"
+            }]}"#,
+        )
+        .unwrap();
+        let anchor = Some(project.path());
+
+        let expected = cost_for_model_using(anchor, "mistral", "mistral-large-latest", None)
+            .expect("Mistral publishes this price");
+        assert_eq!(
+            cost_for_model_using(anchor, "mistral-1", "mistral-large-latest", None),
+            Some(expected)
+        );
+        let batch = costs_for_models_using(
+            anchor,
+            "mistral-1",
+            &["mistral-large-latest".to_string()],
+            None,
+        );
+        assert_eq!(batch.get("mistral-large-latest"), Some(&expected));
+    }
+
+    /// A template id is not permission to bill a local endpoint at an internet
+    /// rate. Even a deliberately copied cloud URL stays unpriced when the
+    /// configured endpoint is local/LAN.
+    #[test]
+    fn a_custom_local_endpoint_never_inherits_a_catalog_price() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join(".blazer")).unwrap();
+        std::fs::write(
+            project.path().join(".blazer/providers.json"),
+            r#"{"providers": [{
+                "id": "mistral-1",
+                "baseUrl": "https://api.mistral.ai/v1",
+                "source": "lan",
+                "defaultModel": "mistral-large-latest"
+            }]}"#,
+        )
+        .unwrap();
+        let anchor = Some(project.path());
+        assert_eq!(
+            cost_for_model_using(anchor, "mistral-1", "mistral-large-latest", None),
+            None
+        );
+    }
+
+    /// A model absent from the template's catalogue stays honestly unpriced;
+    /// no origin and no neighbouring model lends it a made-up rate.
+    #[test]
+    fn a_custom_provider_does_not_invent_a_price_for_an_unknown_model() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join(".blazer")).unwrap();
+        std::fs::write(
+            project.path().join(".blazer/providers.json"),
+            r#"{"providers": [{
+                "id": "mistral-1",
+                "baseUrl": "https://api.mistral.ai/v1",
+                "defaultModel": "mistral-5-flash"
+            }]}"#,
+        )
+        .unwrap();
+        let anchor = Some(project.path());
+        assert_eq!(
+            cost_for_model_using(anchor, "mistral-1", "mistral-5-flash", None),
+            None
+        );
+    }
+
+    #[test]
+    fn an_endpoint_shared_by_several_templates_stays_unpriced() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join(".blazer")).unwrap();
+        std::fs::write(
+            project.path().join(".blazer/providers.json"),
+            r#"{"providers": [{
+                "id": "my-google",
+                "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+                "defaultModel": "deep-research-max-preview-04-2026"
+            }]}"#,
+        )
+        .unwrap();
+        let anchor = Some(project.path());
+        assert_eq!(
+            cost_for_model_using(anchor, "my-google", "deep-research-max-preview-04-2026", None),
+            None,
+            "google, google-vertex and google-vertex-anthropic share this endpoint"
+        );
+    }
+
+    #[test]
+    fn a_manual_price_for_the_custom_id_beats_the_template() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join(".blazer")).unwrap();
+        std::fs::write(
+            project.path().join(".blazer/providers.json"),
+            r#"{"providers": [{
+                "id": "mistral-1",
+                "baseUrl": "https://api.mistral.ai/v1",
+                "defaultModel": "mistral-large-latest"
+            }]}"#,
+        )
+        .unwrap();
+        let anchor = Some(project.path());
+        let path = project.path().join("prices.json");
+        let mut book = crate::price_book::PriceBook::default();
+        let manual = ModelCost {
+            input: 9.0,
+            output: 18.0,
+            cache_read: None,
+            cache_write: None,
+        };
+        book.set("mistral-1", "mistral-large-latest", manual);
+        book.save(&path).unwrap();
+
+        assert_eq!(
+            cost_for_model_using(anchor, "mistral-1", "mistral-large-latest", Some(&path)),
+            Some(manual)
+        );
+        let batch = costs_for_models_using(
+            anchor,
+            "mistral-1",
+            &["mistral-large-latest".to_string()],
+            Some(&path),
+        );
+        assert_eq!(batch.get("mistral-large-latest"), Some(&manual));
+    }
+
+    #[test]
+    fn the_templates_own_price_book_entry_is_inherited_too() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join(".blazer")).unwrap();
+        std::fs::write(
+            project.path().join(".blazer/providers.json"),
+            r#"{"providers": [{
+                "id": "mistral-1",
+                "baseUrl": "https://api.mistral.ai/v1",
+                "defaultModel": "mistral-large-latest"
+            }]}"#,
+        )
+        .unwrap();
+        let anchor = Some(project.path());
+        let path = project.path().join("prices.json");
+        let mut book = crate::price_book::PriceBook::default();
+        let published = ModelCost {
+            input: 7.0,
+            output: 14.0,
+            cache_read: None,
+            cache_write: None,
+        };
+        book.set("mistral", "mistral-large-latest", published);
+        book.save(&path).unwrap();
+
+        assert_eq!(
+            cost_for_model_using(anchor, "mistral-1", "mistral-large-latest", Some(&path)),
+            Some(published)
+        );
+        let batch = costs_for_models_using(
+            anchor,
+            "mistral-1",
+            &["mistral-large-latest".to_string()],
+            Some(&path),
+        );
+        assert_eq!(batch.get("mistral-large-latest"), Some(&published));
     }
 
     /// A call that reached the ledger with an empty provider is as unresolved

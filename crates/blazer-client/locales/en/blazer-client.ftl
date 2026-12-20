@@ -664,6 +664,7 @@ cost-by-model = By model
 cost-by-day = By day
 cost-empty = No calls recorded in { $month } yet. The ledger fills from now on, with every model reply.
 cost-unpriced = +? { $n } calls with no known price: the real total is higher.
+cost-unpriced-help = To set a manual price, edit ~/.blazer/prices.json (or BLAZER_PRICE_BOOK); format and example in docs/spending.md.
 cost-estimated = ~ { $n } calls with an estimated cost: a maximum, the provider did not say how much came from cache.
 # Lot 205: the same «~» mark, but the figure is not a ceiling: this model charges
 # more to write the cache than for fresh input, so a write-heavy turn can bill a
