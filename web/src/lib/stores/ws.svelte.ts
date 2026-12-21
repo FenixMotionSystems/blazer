@@ -29,7 +29,7 @@ import { coderLaunchErrorGoesToForm } from '$lib/coderLaunch';
 import { pendingQuestionFromProgressLine } from '$lib/chat/coderMessages';
 import { serverText } from '$lib/serverText';
 import { toolRowStatus } from '$lib/toolRowStatus';
-import { enqueue as enqueueMessage, goesToTheServerWhileWorking, takeById, takeAll, mergeForResend, type InjectionDelivery, type QueuedMessage } from '$lib/messageQueue';
+import { enqueue as enqueueMessage, goesToTheServerWhileWorking, takeById, takeAll, mergeForResend, heldByEdit, type InjectionDelivery, type QueuedMessage } from '$lib/messageQueue';
 import { guardedChatStream, settleStreamingMessage } from '$lib/streamGuard';
 import { conn, directBaseUrl, directStreamLimits, isServerMode as isServerConnectionMode, openAiCompatUrl, serverFetch, serverWebSocketUrl, effectiveServerUrl } from './connection.svelte';
 import { buildPromptProfile } from '$lib/promptProfiles';
@@ -1673,7 +1673,7 @@ function isSessionRunning(sessionId: string): boolean {
 function releaseQueueAfterTurn(sessionId: string): void {
   if (_stoppedSessions.has(sessionId) || sessionId !== app.activeChatId || app.isGenerating) return;
   const waiting = app.queuedMessages[sessionId] ?? [];
-  if (!waiting.length || waiting.some((m) => m.editing)) return;
+  if (!waiting.length || heldByEdit(waiting)) return;
   const ready = takeAll(app.queuedMessages, sessionId);
   const merged = mergeForResend(ready);
   if (!merged.content && !merged.attachments.length) return;
@@ -1684,6 +1684,26 @@ function releaseQueueAfterTurn(sessionId: string): void {
 export function sendQueuedNow(sessionId: string): void {
   _stoppedSessions.delete(sessionId);
   releaseQueueAfterTurn(sessionId);
+}
+
+/**
+ * «Send now» on ONE pinned message: it goes out as a new turn of its own
+ * through the normal send path. Nothing is running, so the message never
+ * reached the server and there is no queue there to update — this is a plain
+ * send, not an injection. The rest stay pinned: sending one by hand must not
+ * fire the others when this turn ends, so a stopped session gets its mark
+ * back while company remains.
+ */
+export function sendQueuedMessageNow(sessionId: string, id: string): void {
+  const item = queuedItem(sessionId, id);
+  if (!item || item.editing) return;
+  if (!hasSomethingToSend(item.content, item.attachments.length)) return;
+  takeById(app.queuedMessages, sessionId, id);
+  const wasStopped = _stoppedSessions.has(sessionId);
+  sendChatMessage(item.content, item.attachments);
+  if (wasStopped && (app.queuedMessages[sessionId]?.length ?? 0) > 0) {
+    _stoppedSessions.add(sessionId);
+  }
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────

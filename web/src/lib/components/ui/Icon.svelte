@@ -39,6 +39,8 @@
     bot: 'M12 3v3 M6 8h12a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2z M9 13h.01 M15 13h.01 M9.5 16.5h5',
     timer: 'M10 2h4 M12 14l3-3 M12 22a8 8 0 1 0 0-16 8 8 0 0 0 0 16z',
     trash: 'M4 7h16 M10 11v6 M14 11v6 M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12 M9 7V4h6v3',
+    'arrow-right': 'M4 12h15 M13 6l6 6-6 6',
+    'chevron-down': 'M6 9l6 6 6-6',
   } as const;
 
   export type IconName = keyof typeof ICONS;
