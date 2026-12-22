@@ -115,6 +115,10 @@ pub struct PeerSession {
     pub name: String,
     /// The project it works in, as a short label (the folder name).
     pub project: String,
+    /// The folder it works in, as its process gave it. What the
+    /// shared-worktree notice compares (encargo 272); `None` when the
+    /// process did not say — a session on another machine never has one.
+    pub cwd: Option<String>,
     /// The instance that runs it: the machine name for anything that is not
     /// this process, our own label for what is.
     pub machine: String,
@@ -157,6 +161,10 @@ pub struct PeerRegistration {
     pub id: String,
     pub name: String,
     pub project: String,
+    /// The folder the session works in, when its process says. Carried so a
+    /// neighbour can be compared by git worktree, not by folder name
+    /// (encargo 272).
+    pub cwd: Option<String>,
     pub machine: String,
     pub home: PeerHome,
     pub state: PeerState,
@@ -168,6 +176,7 @@ impl PeerRegistration {
             id: id.into(),
             name: name.into(),
             project: project.into(),
+            cwd: None,
             machine: String::new(),
             home: PeerHome::Instance,
             state: PeerState::Idle,
@@ -666,6 +675,7 @@ impl PeerSessions {
                         id: peer.id,
                         name: peer.name,
                         project: peer.project,
+                        cwd: peer.cwd,
                         machine: peer.machine,
                         home: PeerHome::Machine,
                         state: peer.state,
@@ -833,6 +843,7 @@ impl PeerSessions {
             let before = existing.info.clone();
             existing.info.name = peer.name;
             existing.info.project = peer.project;
+            existing.info.cwd = peer.cwd;
             existing.info.machine = peer.machine;
             existing.info.home = peer.home;
             existing.info.state = peer.state;
@@ -866,6 +877,7 @@ impl PeerSessions {
             id: peer.id.clone(),
             name: peer.name,
             project: peer.project,
+            cwd: peer.cwd,
             machine: peer.machine,
             home: peer.home,
             state: peer.state,
@@ -1811,6 +1823,7 @@ mod tests {
             id: "b".into(),
             name: "fix-build".into(),
             project: "web".into(),
+            cwd: None,
             machine: "casa".into(),
             home: PeerHome::Machine,
             state: PeerState::Idle,
@@ -1831,6 +1844,7 @@ mod tests {
             id: "b".into(),
             name: "fix-build".into(),
             project: "web".into(),
+            cwd: None,
             machine: "casa".into(),
             home: PeerHome::Machine,
             state: PeerState::Idle,
@@ -1852,6 +1866,7 @@ mod tests {
             id: "b".into(),
             name: "fix-build".into(),
             project: "web".into(),
+            cwd: None,
             machine: "casa".into(),
             home: PeerHome::Server,
             state: PeerState::Idle,
@@ -1881,6 +1896,7 @@ mod tests {
             id: "b".into(),
             name: "fix-build".into(),
             project: "web".into(),
+            cwd: None,
             machine: "casa".into(),
             home: PeerHome::Server,
             state: PeerState::Idle,
@@ -1900,6 +1916,7 @@ mod tests {
             id: "b".into(),
             name: "fix-build".into(),
             project: "web".into(),
+            cwd: None,
             machine: "casa".into(),
             home: PeerHome::Server,
             state: PeerState::Working,
@@ -2138,6 +2155,7 @@ mod tests {
             id: "b".into(),
             name: "diseno".into(),
             project: "landing".into(),
+            cwd: None,
             machine: "oficina".into(),
             home: PeerHome::Server,
             state: PeerState::Idle,
@@ -2170,6 +2188,7 @@ mod tests {
             id: "b".into(),
             name: "diseno".into(),
             project: "landing".into(),
+            cwd: None,
             machine: "oficina".into(),
             home: PeerHome::Server,
             state: PeerState::Idle,

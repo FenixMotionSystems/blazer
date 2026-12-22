@@ -214,6 +214,14 @@ pub enum Request {
         /// same line.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tools: Vec<String>,
+        /// Ask for a git worktree of its own (encargo 272): instead of working
+        /// in `cwd`, the agent works in `<blazer home>/worktrees/<repo>/<name>`
+        /// on branch `blazer/<name>`, created from the current HEAD. Absent
+        /// means no worktree. A folder that is not a git repository, or a name
+        /// that already exists, is a clear error — an existing worktree is
+        /// never reused or overwritten.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<String>,
     },
     List,
     Show {
@@ -372,6 +380,14 @@ pub enum Response {
         name: String,
         session_id: String,
         queued: bool,
+        /// The worktree the agent was given, when one was asked for
+        /// (encargo 272): where it works and on which branch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<AgentWorktree>,
+        /// A short notice for the person launching the agent, when another
+        /// live session of this machine shares its git worktree (encargo 272).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notice: Option<String>,
     },
     /// The name an agent answers to after a `Rename`, once the host's rules
     /// have cleaned it. It is not always what the caller wrote.
@@ -507,6 +523,21 @@ pub struct ProfileSummary {
     pub reasoning_effort: Option<String>,
 }
 
+/// The git worktree an agent was given to work in, on request (encargo 272).
+/// Created outside the repository, under Blazer's base folder, on a branch of
+/// its own from the current HEAD. Nothing deletes it automatically: the
+/// listing shows the path so it is not forgotten.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentWorktree {
+    /// The worktree directory, `<blazer home>/worktrees/<repo>/<name>`.
+    pub path: String,
+    /// The branch the worktree was created on, from the origin's HEAD.
+    pub branch: String,
+    /// The origin had unsaved changes when the worktree was created. They
+    /// stayed in the origin and did not travel to the worktree.
+    pub origin_dirty: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AgentSummary {
     pub name: String,
@@ -575,6 +606,10 @@ pub struct AgentSummary {
     /// means there is nothing better than `name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The worktree this agent was given to work in, when it was started
+    /// asking for one (encargo 272). Absent means it works in `cwd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<AgentWorktree>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -633,6 +668,10 @@ pub struct RunReport {
     pub stop_reason: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+    /// The worktree this agent worked in, when it had one (encargo 272): the
+    /// final report says where the work lives and on which branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<AgentWorktree>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -741,6 +780,7 @@ mod tests {
             ts: "2026-11-15T00:00:00Z".into(),
             body: StopKind::Finished {
                 report: RunReport {
+                    worktree: None,
                     response: "hecho".into(),
                     ..Default::default()
                 },
@@ -924,6 +964,7 @@ mod tests {
                     wait_replies: true,
                     coauthor: false,
                     tools: Vec::new(),
+                    worktree: None,
                 },
                 r#"{"type":"start","prompt":"revisa el PR","cwd":"/home/j/trabajo","model":"gpt-5","provider":"openai","mode":"auto","profile":"barato","connection":"direct","name":"revision","max_cost":2.5,"max_steps":40,"origin":"deck","wait_replies":true,"coauthor":false}"#,
             ),
@@ -944,6 +985,7 @@ mod tests {
                     wait_replies: false,
                     coauthor: true,
                     tools: vec!["script".into()],
+                    worktree: None,
                 },
                 r#"{"type":"start","prompt":"regenera","cwd":"/tmp","model":null,"provider":null,"mode":null,"profile":null,"connection":null,"name":null,"max_cost":null,"max_steps":null,"origin":"cli","wait_replies":false,"coauthor":true,"tools":["script"]}"#,
             ),
@@ -1046,6 +1088,8 @@ mod tests {
                     name: "agente-1".into(),
                     session_id: "s-1".into(),
                     queued: false,
+                    worktree: None,
+                    notice: None,
                 },
                 r#"{"type":"started","name":"agente-1","session_id":"s-1","queued":false}"#.into(),
             ),
@@ -1137,6 +1181,7 @@ mod tests {
                     ts: "2026-11-23T10:02:00Z".into(),
                     body: StopKind::Finished {
                         report: RunReport {
+                            worktree: None,
                             response: "hecho".into(),
                             changed_files: vec!["src/main.rs".into()],
                             diff_stat: Some("1 file changed".into()),

@@ -461,6 +461,7 @@ impl App {
             (session.last_input_tokens, session.last_output_tokens)
         };
         AgentSummary {
+            worktree: None,
             name,
             session_id: session.id.clone(),
             status: status.into(),
@@ -1409,6 +1410,7 @@ mod tests {
 
     fn summary_of_a_session(name: &str, session_id: &str) -> AgentSummary {
         AgentSummary {
+            worktree: None,
             name: name.into(),
             session_id: session_id.into(),
             status: "running".into(),

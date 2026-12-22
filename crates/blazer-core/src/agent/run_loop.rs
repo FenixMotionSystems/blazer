@@ -9035,6 +9035,69 @@ pub(crate) mod native_loop_tests {
         );
     }
 
+    /// Encargo 272: the shared-worktree note — another live session works in
+    /// this same git worktree — rides the turn's tail as a runtime note. It
+    /// must never touch the system prompt, which is frozen per session so the
+    /// prompt cache survives, and it must not read as the person's message.
+    #[tokio::test]
+    async fn a_shared_worktree_note_rides_the_tail_and_never_the_system_prompt() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(RecordingProvider::new("shared-folder"));
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("shared-folder".into())
+            .build(event_tx)
+            .expect("agent builds");
+
+        // What the TUI queues in `pending_runtime_notes` goes down this
+        // channel before the turn's first call.
+        let note = crate::shared_folder::model_note(&[crate::shared_folder::Sharer {
+            id: "b".into(),
+            name: "fix-build".into(),
+        }]);
+        agent
+            .runtime_injection_sender()
+            .send(note)
+            .expect("the runtime channel accepts the note");
+        agent
+            .run_with_images("mirar el repo".into(), Vec::new())
+            .await
+            .expect("the turn runs");
+
+        let calls = provider.calls.lock().unwrap();
+        assert!(!calls.is_empty(), "the turn called the model");
+        let input = &calls[0].input;
+        // The system prompt carries no trace of the note.
+        assert!(
+            !input.system.contains("fix-build") && !input.system.contains("git worktree"),
+            "the note must not alter the frozen system prompt: {}",
+            input.system
+        );
+        // The note rides the tail, after the person's message, marked as the
+        // runtime's and not as the person's.
+        let contents: Vec<&str> = input
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        let user_at = contents
+            .iter()
+            .position(|content| content.contains("mirar el repo"))
+            .expect("the person's message is there");
+        let note_at = contents
+            .iter()
+            .position(|content| content.contains("fix-build"))
+            .expect("the note reached the model");
+        assert!(note_at > user_at, "the note rides the tail: {contents:?}");
+        assert!(
+            input.messages[note_at].content.contains("Injected"),
+            "the note is marked as the runtime's, not the person's: {}",
+            input.messages[note_at].content
+        );
+    }
+
     /// The same drain also carries what the human typed while the agent was
     /// still working — the web sends a chat message to a live session as an
     /// injection. That one IS the user, and marking it otherwise would fold
@@ -18190,6 +18253,7 @@ mod swarm_ask_tests {
             id: "c".into(),
             name: "diseno".into(),
             project: "landing".into(),
+            cwd: None,
             machine: "casa".into(),
             home: crate::peer_sessions::PeerHome::Machine,
             state: crate::peer_sessions::PeerState::Working,
@@ -18200,6 +18264,7 @@ mod swarm_ask_tests {
             id: "d".into(),
             name: "diseno-remoto".into(),
             project: "informes".into(),
+            cwd: None,
             machine: "oficina".into(),
             home: crate::peer_sessions::PeerHome::Server,
             state: crate::peer_sessions::PeerState::Idle,
@@ -18245,6 +18310,7 @@ mod swarm_ask_tests {
             id: "c".into(),
             name: "diseno".into(),
             project: "landing".into(),
+            cwd: None,
             machine: "oficina".into(),
             home: crate::peer_sessions::PeerHome::Server,
             state: crate::peer_sessions::PeerState::Idle,

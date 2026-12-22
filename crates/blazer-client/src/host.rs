@@ -450,6 +450,12 @@ pub struct LaunchSpec {
     /// script`, `--browser`, `--computer-use`. Checked in
     /// [`LaunchSpec::from_request`], against [`AGENT_OPENABLE_TOOLS`].
     pub tools: Vec<String>,
+    /// A git worktree of its own, asked for by name (encargo 272): the agent
+    /// works in `<blazer home>/worktrees/<repo>/<name>` on branch
+    /// `blazer/<name>` from the current HEAD, instead of in `cwd`. `None`
+    /// means no worktree — the default, and nobody is put in one without
+    /// asking.
+    pub worktree: Option<String>,
 }
 
 /// The tools a start may switch on, by the name `/tools` uses in the TUI. The
@@ -550,6 +556,7 @@ impl LaunchSpec {
             wait_replies,
             coauthor,
             tools,
+            worktree,
         } = req
         else {
             return Err(anyhow!("not a start request"));
@@ -601,6 +608,22 @@ impl LaunchSpec {
         if !cwd.is_dir() {
             return Err(anyhow!("la carpeta «{}» no existe", cwd.display()));
         }
+        // A worktree name is one folder name, nothing else: it becomes a
+        // directory under Blazer's base folder, so a separator would escape it.
+        let worktree = worktree
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| {
+                if value == "." || value == ".." || value.contains(['/', '\\']) {
+                    Err(anyhow!(
+                        "nombre de worktree inválido «{value}»: un solo nombre de carpeta"
+                    ))
+                } else {
+                    Ok(value.to_string())
+                }
+            })
+            .transpose()?;
         Ok(Self {
             prompt: prompt.clone(),
             cwd,
@@ -627,6 +650,7 @@ impl LaunchSpec {
             wait_replies: *wait_replies,
             coauthor: *coauthor,
             tools,
+            worktree,
         })
     }
 
@@ -884,6 +908,7 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
         None => None,
     };
     let spec = &LaunchSpec {
+        worktree: None,
         model: spec
             .model
             .clone()
@@ -1764,6 +1789,10 @@ struct AgentSlot {
     /// How many messages the caller has posted to this agent, so each one
     /// carries an id of its own to the delivery the agent reports back.
     messages_sent: u64,
+    /// Sessions already named in this agent's shared-worktree note (encargo
+    /// 272), so the note repeats only when a different session appears, not
+    /// on every turn.
+    shared_folder_noted: HashSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1840,6 +1869,10 @@ struct PersistedAgent {
     /// a restart. Bounded: this file is rewritten on every change.
     #[serde(default)]
     trace: Vec<TraceRecord>,
+    /// The worktree the agent was given, when it asked for one (encargo 272),
+    /// so a restart keeps showing it in `list`. Absent in older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worktree: Option<AgentWorktree>,
 }
 
 fn records_dir(state_dir: &Path) -> PathBuf {
@@ -1879,6 +1912,7 @@ fn persist_record(state_dir: &Path, slot: &AgentSlot) -> Result<()> {
         context_tokens: slot.summary.context_tokens,
         context_window: slot.summary.context_window,
         trace: slot.trace[slot.trace.len().saturating_sub(PERSISTED_TRACE_LINES)..].to_vec(),
+        worktree: slot.summary.worktree.clone(),
     };
     // Atomic replace: a host killed mid-write must never leave half a record.
     // The session id is a UUID and is the only part of the filename.
@@ -1913,6 +1947,7 @@ fn read_records(state_dir: &Path) -> Vec<PersistedAgent> {
 impl PersistedAgent {
     fn launch_spec(&self) -> LaunchSpec {
         LaunchSpec {
+            worktree: None,
             prompt: self.last_prompt.clone(),
             cwd: PathBuf::from(&self.cwd),
             model: self.model.clone(),
@@ -2496,6 +2531,7 @@ impl Host {
                     state.next_name = state.next_name.max(number + 1);
                 }
                 let summary = AgentSummary {
+                    worktree: record.worktree.clone(),
                     name: record.name.clone(),
                     session_id: record.session_id.clone(),
                     status: status.clone(),
@@ -2544,6 +2580,7 @@ impl Host {
                         host_tx: None,
                         inbox: None,
                         messages_sent: 0,
+                        shared_folder_noted: HashSet::new(),
                         pending: None,
                         stops,
                         trace: record.trace.clone(),
@@ -2651,6 +2688,38 @@ impl Host {
         self.start_with_provider(spec, resolved)
     }
 
+    /// The live sessions of this machine that share the git worktree `cwd`
+    /// belongs to (encargo 272). `exclude` is the session asking. Sessions on
+    /// another machine cannot share a folder, and a process that does not
+    /// answer is not alive.
+    async fn shared_folder_sharers(
+        &self,
+        exclude: &str,
+        cwd: &Path,
+    ) -> Vec<blazer_core::shared_folder::Sharer> {
+        // Outside git there is no worktree to step on, and the look around is
+        // not paid for either.
+        if blazer_core::worktree::worktree_root(cwd).is_none() {
+            return Vec::new();
+        }
+        // A fresh look, so a window that closed or was killed does not count.
+        self.peers.look_around().await;
+        let candidates: Vec<blazer_core::shared_folder::Candidate> = self
+            .peers
+            .list()
+            .into_iter()
+            .filter(|peer| {
+                peer.id != exclude && peer.home != blazer_core::peer_sessions::PeerHome::Server
+            })
+            .map(|peer| blazer_core::shared_folder::Candidate {
+                id: peer.id,
+                name: peer.name,
+                cwd: peer.cwd.map(PathBuf::from),
+            })
+            .collect();
+        blazer_core::shared_folder::sharers(cwd, &candidates)
+    }
+
     fn start_with_provider(
         self: &Arc<Self>,
         mut spec: LaunchSpec,
@@ -2658,6 +2727,29 @@ impl Host {
     ) -> Result<(String, String, bool)> {
         if spec.prompt.trim().is_empty() {
             return Err(anyhow!("el prompt está vacío"));
+        }
+        // Encargo 272: a worktree of its own, asked for by name. Created
+        // OUTSIDE the repository, under Blazer's base folder, on a branch of
+        // its own from the current HEAD. An existing one is never reused or
+        // overwritten, and nothing is deleted when the agent finishes — the
+        // path travels in the summary so the listing shows it. Unsaved
+        // changes in the origin are reported, not moved: they do not travel.
+        let mut worktree = None;
+        if let Some(name) = spec.worktree.clone() {
+            let base = blazer_core::blazer_dir().join("worktrees");
+            match blazer_core::worktree::create_own_worktree(&spec.cwd, &base, &name) {
+                Ok(created) => {
+                    spec.cwd = created.path.clone();
+                    worktree = Some(AgentWorktree {
+                        path: created.path.to_string_lossy().to_string(),
+                        branch: created.branch,
+                        origin_dirty: created.origin_dirty,
+                    });
+                }
+                Err(error) => {
+                    return Err(anyhow!("no se pudo crear el worktree «{name}»: {error}"));
+                }
+            }
         }
         // What the agent actually runs with, profile included. The builder
         // compares provider/model to decide whether a child shares this
@@ -2676,6 +2768,9 @@ impl Host {
             .file_name()
             .map(|folder| folder.to_string_lossy().to_string())
             .unwrap_or_default();
+        // The whole folder, for the shared-worktree notice (encargo 272): a
+        // neighbour compares git roots, not folder names.
+        let cwd = spec.cwd.to_string_lossy().to_string();
         let name = match spec.name.clone().filter(|name| !name.trim().is_empty()) {
             Some(name) => {
                 if state
@@ -2727,6 +2822,7 @@ impl Host {
         }
         let cancel = CancellationToken::new();
         let summary = AgentSummary {
+            worktree: worktree.clone(),
             name: name.clone(),
             session_id: session_id.clone(),
             status: if queued { "queued" } else { "running" }.into(),
@@ -2772,6 +2868,7 @@ impl Host {
                 host_tx: None,
                 inbox: None,
                 messages_sent: 0,
+                shared_folder_noted: HashSet::new(),
                 pending: None,
                 stops: VecDeque::new(),
                 trace: Vec::new(),
@@ -2803,6 +2900,7 @@ impl Host {
             id: session_id.clone(),
             name: name.clone(),
             project,
+            cwd: Some(cwd),
             // What a message that leaves this process says about where it came
             // from; inside it, the name alone is the address.
             machine: blazer_common::client_identity::machine_name(),
@@ -4220,6 +4318,29 @@ impl Host {
                 return;
             }
         };
+
+        // Encargo 272: if another live session of this machine works in the
+        // same git worktree, the model gets one note on the runtime channel
+        // before this turn's first call — the tail of the turn, never the
+        // frozen system prompt, never painted as the person's message. Once
+        // per distinct session. Nothing is blocked; it only warns.
+        {
+            let sharers = self.shared_folder_sharers(&session_id, &spec.cwd).await;
+            let new_ones: Vec<blazer_core::shared_folder::Sharer> = {
+                let mut state = self.lock();
+                match state.agents.get_mut(name) {
+                    Some(slot) => sharers
+                        .into_iter()
+                        .filter(|sharer| slot.shared_folder_noted.insert(sharer.id.clone()))
+                        .collect(),
+                    None => Vec::new(),
+                }
+            };
+            if !new_ones.is_empty() {
+                let note = blazer_core::shared_folder::model_note(&new_ones);
+                let _ = agent.runtime_injection_sender().send(note);
+            }
+        }
 
         // Two tasks, on purpose:
         //
@@ -5664,6 +5785,23 @@ fn is_inside(root: &Path, path: &Path) -> bool {
     path_is_under(&root, &path, windows)
 }
 
+/// The notice the person launching a headless agent reads when another live
+/// session shares its git worktree (encargo 272). Bilingual, like the host's
+/// other answers: the host has no language of its own.
+fn shared_folder_notice(sharers: &[blazer_core::shared_folder::Sharer]) -> String {
+    let names = sharers
+        .iter()
+        .map(|sharer| sharer.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "otra sesión viva trabaja en esta misma carpeta de git: {names}. \
+         puede haber cambios que no son suyos / \
+         another live session is working in this same git folder: {names}. \
+         there may be changes that are not yours"
+    )
+}
+
 fn build_report(slot: &AgentSlot, spec: &LaunchSpec) -> RunReport {
     let (changed, diff) = git_changes(&spec.cwd);
     let mut changed_files = changed;
@@ -5687,6 +5825,9 @@ fn build_report(slot: &AgentSlot, spec: &LaunchSpec) -> RunReport {
             .as_ref()
             .map(|stop| stop_status(stop).to_string()),
         error: slot.error.clone(),
+        // Encargo 272: the report says where the work lives, when the agent
+        // was given a worktree of its own.
+        worktree: slot.summary.worktree.clone(),
     }
 }
 
@@ -6534,7 +6675,7 @@ async fn handle_connection(
             .ok_or_else(|| anyhow!("la orden no trae su petición"))?,
     )?;
     match request.clone() {
-        Request::Start { .. } => {
+        Request::Start { cwd, .. } => {
             // A start the host refuses — a bad origin, a folder that is not
             // there — is answered, not dropped: a closed connection left the
             // reason nowhere the person could read it.
@@ -6547,12 +6688,33 @@ async fn handle_connection(
             };
             match started {
                 Ok((name, session_id, queued)) => {
+                    // Encargo 272: the answer says the worktree the agent was
+                    // given (when one was asked for) and warns the person when
+                    // another live session shares the folder the agent works
+                    // in — the worktree, when it has one, not the origin.
+                    let (worktree, effective_cwd) = {
+                        let state = host.lock();
+                        match state.agents.get(&name) {
+                            Some(slot) => {
+                                (slot.summary.worktree.clone(), slot.summary.cwd.clone())
+                            }
+                            None => (None, cwd.clone()),
+                        }
+                    };
+                    let notice = {
+                        let sharers = host
+                            .shared_folder_sharers(&session_id, Path::new(&effective_cwd))
+                            .await;
+                        (!sharers.is_empty()).then(|| shared_folder_notice(&sharers))
+                    };
                     write_json(
                         &mut *stream,
                         &Response::Started {
                             name,
                             session_id,
                             queued,
+                            worktree,
+                            notice,
                         },
                     )
                     .await?
@@ -7009,6 +7171,7 @@ mod tests {
     /// `blazer run` and the MCP send.
     fn spec_in(cwd: &Path) -> LaunchSpec {
         LaunchSpec {
+            worktree: None,
             prompt: "revisa el log".into(),
             cwd: cwd.to_path_buf(),
             model: None,
@@ -7034,6 +7197,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().to_string_lossy().to_string();
         let start = |mode: &str| Request::Start {
+            worktree: None,
             prompt: "hazlo".into(),
             cwd: cwd.clone(),
             model: Some("m".into()),
@@ -7419,6 +7583,7 @@ mod tests {
     fn the_list_leaves_out_agents_that_stopped_more_than_a_day_ago() {
         let now = chrono::Utc::now();
         let summary = |status: &str, hours_ago: i64| AgentSummary {
+            worktree: None,
             name: "a".into(),
             session_id: "s".into(),
             status: status.into(),
@@ -7634,6 +7799,7 @@ mod tests {
 
     fn spec(cwd: &Path, prompt: &str) -> LaunchSpec {
         LaunchSpec {
+            worktree: None,
             prompt: prompt.into(),
             cwd: cwd.to_path_buf(),
             model: Some("fake-model".into()),
@@ -7683,17 +7849,263 @@ mod tests {
         host.list().into_iter().find(|agent| agent.name == name)
     }
 
+    // ---- the worktree of one's own (encargo 272) ---------------------------
+
+    /// `git` for the fixture, with its own identity and without the machine's
+    /// config, like the core worktree tests: a `commit.gpgsign` in somebody's
+    /// global file must not turn these tests red.
+    fn git_ok(dir: &Path, args: &[&str]) -> bool {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
+    /// A git repository with one commit holding `a.txt` = "v1". `None` when
+    /// this machine has no git.
+    fn git_repo() -> Option<tempfile::TempDir> {
+        if !std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        if !git_ok(dir.path(), &["init", "-q"]) {
+            return None;
+        }
+        std::fs::write(dir.path().join("a.txt"), "v1\n").unwrap();
+        git_ok(dir.path(), &["add", "a.txt"]);
+        git_ok(dir.path(), &["commit", "-q", "-m", "uno"]);
+        Some(dir)
+    }
+
+    /// A start that asks for a worktree puts the agent in it: outside the
+    /// repository, under Blazer's base folder, on its own branch from the
+    /// current HEAD. The summary, the listing and the report say where it
+    /// works, and nothing is deleted when the agent finishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_with_worktree_puts_the_agent_in_its_own_worktree() {
+        let Some(repo) = git_repo() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_with(dir.path());
+        let provider = ScriptedProvider::new(vec![text("listo")]);
+        let mut spec = spec(repo.path(), "trabaja en tu worktree");
+        spec.worktree = Some("fix-auth".into());
+
+        let (name, _, _) = host
+            .start_with_test_provider(spec, provider, "fake", "fake-model")
+            .expect("the start takes the worktree");
+
+        let agent = listed_agent(&host, &name).expect("listed");
+        let wt = agent.worktree.clone().expect("the summary carries the worktree");
+        assert_eq!(wt.branch, "blazer/fix-auth");
+        assert!(
+            wt.path.ends_with("fix-auth"),
+            "under the base folder, by name: {}",
+            wt.path
+        );
+        assert!(
+            !wt.path.starts_with(repo.path().to_string_lossy().as_ref()),
+            "outside the repository: {}",
+            wt.path
+        );
+        assert_eq!(agent.cwd, wt.path, "the agent works in the worktree");
+        // The branch starts at the origin's current HEAD.
+        let head = git_output(repo.path(), &["rev-parse", "HEAD"]);
+        let branch_head = git_output(Path::new(&wt.path), &["rev-parse", "HEAD"]);
+        assert_eq!(head, branch_head);
+        assert!(!wt.origin_dirty, "a clean origin is not dirty");
+
+        // Nothing is deleted when the agent finishes, and the listing and the
+        // report still say where the work lives.
+        let _ = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await;
+        assert!(
+            Path::new(&wt.path).is_dir(),
+            "the worktree is kept, not cleaned up"
+        );
+        let agent = listed_agent(&host, &name).expect("still listed");
+        assert!(agent.worktree.is_some(), "the listing still shows it");
+        assert!(
+            agent.report.and_then(|report| report.worktree).is_some(),
+            "the final report says it too"
+        );
+    }
+
+    /// One git command's stdout, trimmed; empty when it fails.
+    fn git_output(dir: &Path, args: &[&str]) -> String {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .unwrap_or_default()
+    }
+
+    /// A repeated name is a clear error, and the existing worktree is never
+    /// reused or overwritten.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repeated_worktree_name_is_refused_and_nothing_is_overwritten() {
+        let Some(repo) = git_repo() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_with(dir.path());
+        let mut first_spec = spec(repo.path(), "x");
+        first_spec.worktree = Some("fix".into());
+        let (name, _, _) = host
+            .start_with_test_provider(
+                first_spec,
+                ScriptedProvider::new(vec![text("listo")]),
+                "fake",
+                "fake-model",
+            )
+            .expect("the first start takes the name");
+        let first = listed_agent(&host, &name)
+            .and_then(|agent| agent.worktree)
+            .expect("the first worktree");
+        std::fs::write(Path::new(&first.path).join("mine.txt"), "work").unwrap();
+
+        let mut second_spec = spec(repo.path(), "x");
+        second_spec.worktree = Some("fix".into());
+        let error = host
+            .start_with_test_provider(
+                second_spec,
+                ScriptedProvider::new(vec![text("listo")]),
+                "fake",
+                "fake-model",
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("fix"),
+            "the error names the name: {error}"
+        );
+        assert!(
+            Path::new(&first.path).join("mine.txt").exists(),
+            "the existing worktree is never overwritten"
+        );
+        let _ = host
+            .wait_stop(&[name], Some(Duration::from_secs(15)))
+            .await;
+    }
+
+    /// A folder that is not a git repository is a clear error, and no agent is
+    /// left behind.
+    #[test]
+    fn a_worktree_in_a_folder_without_git_is_a_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_with(dir.path());
+        let mut spec = spec(dir.path(), "x");
+        spec.worktree = Some("fix".into());
+        let error = host
+            .start_with_test_provider(
+                spec,
+                ScriptedProvider::new(vec![text("listo")]),
+                "fake",
+                "fake-model",
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("worktree"),
+            "the error says what failed: {error}"
+        );
+        assert!(host.list().is_empty(), "no agent was left behind");
+    }
+
+    /// Unsaved changes in the origin are reported in the answer and do not
+    /// travel to the worktree.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unsaved_changes_in_the_origin_are_reported_and_do_not_travel() {
+        let Some(repo) = git_repo() else { return };
+        std::fs::write(repo.path().join("a.txt"), "v2 sin guardar\n").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_with(dir.path());
+        let mut spec = spec(repo.path(), "x");
+        spec.worktree = Some("sucio".into());
+
+        let (name, _, _) = host
+            .start_with_test_provider(
+                spec,
+                ScriptedProvider::new(vec![text("listo")]),
+                "fake",
+                "fake-model",
+            )
+            .expect("the start takes the worktree");
+        let wt = listed_agent(&host, &name)
+            .and_then(|agent| agent.worktree)
+            .expect("the worktree");
+        assert!(wt.origin_dirty, "the unsaved change is reported");
+        let text = std::fs::read_to_string(Path::new(&wt.path).join("a.txt")).unwrap();
+        assert_eq!(text, "v1\n", "unsaved changes do not travel");
+        let _ = host
+            .wait_stop(&[name], Some(Duration::from_secs(15)))
+            .await;
+    }
+
+    /// A worktree name that is not a single folder name is refused at the
+    /// door, before anything is created.
+    #[test]
+    fn a_worktree_name_that_is_not_a_folder_name_is_refused_at_the_door() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().to_string();
+        for bad in ["a/b", "a\\b", "..", "."] {
+            let request = Request::Start {
+                worktree: Some(bad.into()),
+                prompt: "x".into(),
+                cwd: cwd.clone(),
+                model: None,
+                provider: None,
+                mode: None,
+                profile: None,
+                connection: None,
+                effort: None,
+                name: None,
+                max_cost: None,
+                max_steps: None,
+                origin: "cli".into(),
+                wait_replies: false,
+                coauthor: true,
+                tools: Vec::new(),
+            };
+            let error = LaunchSpec::from_request(&request).unwrap_err();
+            assert!(
+                error.to_string().contains("worktree"),
+                "{bad:?} is refused with words: {error}"
+            );
+        }
+    }
+
     /// One agent as the host keeps it, without starting anything: renaming is
     /// about the handle and the record, not about a provider.
     fn a_slot(name: &str, status: &str) -> AgentSlot {
         let session_id = uuid::Uuid::new_v4().to_string();
         AgentSlot {
             spec: LaunchSpec {
+                worktree: None,
                 name: Some(name.into()),
                 ..spec_in(Path::new("/tmp"))
             },
             resolved: None,
             summary: crate::agents_proto::AgentSummary {
+                worktree: None,
                 name: name.into(),
                 session_id,
                 status: status.into(),
@@ -7726,6 +8138,7 @@ mod tests {
             host_tx: None,
             inbox: None,
             messages_sent: 0,
+            shared_folder_noted: HashSet::new(),
             pending: None,
             stops: VecDeque::new(),
             trace: Vec::new(),
@@ -7770,6 +8183,7 @@ mod tests {
                 ts: "2026-12-02T09:10:00Z".into(),
                 body: StopKind::Finished {
                     report: blazer_common::agent_bus::RunReport {
+                        worktree: None,
                         response: "hecho".into(),
                         ..Default::default()
                     },
@@ -8023,6 +8437,7 @@ mod tests {
     fn a_start_can_open_code_mode_and_nothing_unknown() {
         let dir = tempfile::tempdir().unwrap();
         let start = |tools: &[&str]| Request::Start {
+            worktree: None,
             prompt: "hola".into(),
             cwd: dir.path().to_string_lossy().to_string(),
             model: None,
@@ -8059,6 +8474,7 @@ mod tests {
     fn a_start_can_open_the_browser_and_the_desktop_doors() {
         let dir = tempfile::tempdir().unwrap();
         let start = |tools: &[&str]| Request::Start {
+            worktree: None,
             prompt: "hola".into(),
             cwd: dir.path().to_string_lossy().to_string(),
             model: None,
@@ -8091,6 +8507,7 @@ mod tests {
     fn a_connection_that_is_neither_direct_nor_server_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let start = |connection: Option<&str>| Request::Start {
+            worktree: None,
             prompt: "hola".into(),
             cwd: dir.path().to_string_lossy().to_string(),
             model: None,
@@ -8806,6 +9223,7 @@ mod tests {
     fn any_short_name_is_a_valid_origin() {
         let dir = tempfile::tempdir().unwrap();
         let start = |origin: &str| Request::Start {
+            worktree: None,
             prompt: "hola".into(),
             cwd: dir.path().to_string_lossy().to_string(),
             model: None,
@@ -10254,6 +10672,7 @@ mod tests {
 
     fn server_spec(dir: &Path, prompt: &str) -> LaunchSpec {
         LaunchSpec {
+            worktree: None,
             provider: None,
             model: None,
             ..spec(dir, prompt)
@@ -11008,6 +11427,7 @@ mod tests {
 
     fn start_request(cwd: &Path) -> Request {
         Request::Start {
+            worktree: None,
             prompt: "hola".into(),
             cwd: cwd.to_string_lossy().to_string(),
             model: None,
@@ -13283,6 +13703,7 @@ mod tests {
         // One answer for the first turn, one for the turn the wake starts.
         let provider = ScriptedProvider::new(vec![text("listo"), text("leído")]);
         let spec = LaunchSpec {
+            worktree: None,
             prompt: "empieza".into(),
             cwd: dir.path().to_path_buf(),
             model: None,
@@ -13381,6 +13802,7 @@ mod tests {
 
     fn published(name: &str, session_id: &str) -> AgentSummary {
         AgentSummary {
+            worktree: None,
             name: name.into(),
             session_id: session_id.into(),
             status: "running".into(),

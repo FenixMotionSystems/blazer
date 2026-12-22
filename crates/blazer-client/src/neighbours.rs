@@ -162,6 +162,11 @@ struct Row {
     id: String,
     name: String,
     project: String,
+    /// The folder it works in, for the shared-worktree notice (encargo 272).
+    /// Absent in a record an older process wrote: `None`, and the notice
+    /// simply cannot compare that session.
+    #[serde(default)]
+    cwd: Option<String>,
     state: PeerState,
 }
 
@@ -276,6 +281,7 @@ fn reply(request: Request, peers: &PeerSessions, shows: Shows) -> Answer {
                     id: peer.id,
                     name: peer.name,
                     project: peer.project,
+                    cwd: peer.cwd,
                     state: peer.state,
                 })
                 .collect(),
@@ -334,6 +340,7 @@ impl Neighbours for Around {
                         id: row.id,
                         name: row.name,
                         project: row.project,
+                        cwd: row.cwd,
                         machine: machine.clone(),
                         home: PeerHome::Machine,
                         state: row.state,

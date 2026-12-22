@@ -600,11 +600,22 @@ impl App {
         // This computer's name: a message that leaves for another machine has
         // to say where it came from, and `here` is not the same here.
         let machine = blazer_common::client_identity::machine_name();
+        // The folders first: the loop below borrows self.sessions, and the
+        // shared-worktree notice (encargo 272) compares these by git root.
+        let cwds: std::collections::HashMap<String, String> = self
+            .sessions
+            .keys()
+            .map(|id| {
+                let dir = self.workspace_dir_of(self.sessions.get(id));
+                (id.clone(), dir.to_string_lossy().to_string())
+            })
+            .collect();
         for (id, session) in &self.sessions {
             let registration = PeerRegistration {
                 id: id.clone(),
                 name: peer_name(id, session),
                 project: peer_project(session),
+                cwd: cwds.get(id).cloned(),
                 machine: machine.clone(),
                 home: PeerHome::Instance,
                 state: if session.is_agent_running {
@@ -625,6 +636,108 @@ impl App {
             if peer.home == PeerHome::Instance && !self.sessions.contains_key(&peer.id) {
                 self.session_peers.unregister(&peer.id);
             }
+        }
+    }
+
+    /// The shared-worktree notice (encargo 272). When a turn starts in a git
+    /// worktree that another **live** session of this machine is working in,
+    /// the person gets one short card per distinct session, and the model gets
+    /// one note on the runtime channel — the tail of the turn, never the
+    /// system prompt (frozen per session so the prompt cache survives), and
+    /// never painted as a message of the person.
+    ///
+    /// «Live» is real live: the look around asks the other processes now, and
+    /// a window that closed or was killed does not answer. The comparison is
+    /// the git worktree root, so two worktrees of one repository never match
+    /// while two subfolders of one worktree do. A subagent answers to its own
+    /// session: it neither triggers the notice nor is named in it. Nothing is
+    /// blocked and nobody is asked — it only warns.
+    pub(super) async fn notice_shared_worktree(
+        &mut self,
+        session_id: &str,
+        workspace_dir: &std::path::Path,
+    ) {
+        use blazer_core::shared_folder::{model_note, sharers, Candidate, Sharer};
+        // A subagent's work is its parent's: no notice of its own.
+        if self
+            .sessions
+            .get(session_id)
+            .is_some_and(|state| state.is_subagent)
+        {
+            return;
+        }
+        // Outside git there is no worktree to step on, and the look around is
+        // not paid for either.
+        if blazer_core::worktree::worktree_root(workspace_dir).is_none() {
+            return;
+        }
+        // Who else is alive right now: a fresh look, so a session that closed
+        // or crashed since the last frame does not count.
+        self.session_peers.look_around().await;
+        let mut candidates: Vec<Candidate> = Vec::new();
+        // This window's other sessions.
+        for (id, state) in &self.sessions {
+            if id == session_id {
+                continue;
+            }
+            // The turning session's own subagents do not count.
+            if state.is_subagent && state.parent_session_id.as_deref() == Some(session_id) {
+                continue;
+            }
+            candidates.push(Candidate {
+                id: id.clone(),
+                name: peer_name(id, state),
+                cwd: Some(self.workspace_dir_of(Some(state))),
+            });
+        }
+        // The other processes of this machine, as the look left them. A
+        // session on another machine cannot share a folder.
+        for peer in self.session_peers.list() {
+            if peer.home != PeerHome::Machine || candidates.iter().any(|c| c.id == peer.id) {
+                continue;
+            }
+            candidates.push(Candidate {
+                id: peer.id.clone(),
+                name: peer.name.clone(),
+                cwd: peer.cwd.map(std::path::PathBuf::from),
+            });
+        }
+        let found = sharers(workspace_dir, &candidates);
+        if found.is_empty() {
+            return;
+        }
+        // The person: one card per distinct session, and again only when a
+        // different one appears.
+        for sharer in &found {
+            if self.shared_folder_toasted.insert(sharer.id.clone()) {
+                let title = crate::tr!(self, "shared-folder-title").to_string();
+                let body =
+                    crate::tr!(self, "shared-folder-body", name = sharer.name.clone()).to_string();
+                self.toasts
+                    .push(crate::tui::toast::ToastKind::Warning, title, body);
+            }
+        }
+        // The model: one note naming the sessions it has not been told about
+        // yet. It rides `pending_runtime_notes`, which the build hands to the
+        // agent's runtime channel before the turn's first call.
+        let noted: std::collections::HashSet<String> = self
+            .sessions
+            .get(session_id)
+            .map(|state| state.shared_folder_noted.clone())
+            .unwrap_or_default();
+        let new_ones: Vec<Sharer> = found
+            .into_iter()
+            .filter(|sharer| !noted.contains(&sharer.id))
+            .collect();
+        if new_ones.is_empty() {
+            return;
+        }
+        let note = model_note(&new_ones);
+        if let Some(state) = self.sessions.get_mut(session_id) {
+            for sharer in &new_ones {
+                state.shared_folder_noted.insert(sharer.id.clone());
+            }
+            state.pending_runtime_notes.push(note);
         }
     }
 
@@ -663,6 +776,7 @@ impl App {
                 id: row.id,
                 name: row.name,
                 project: row.project,
+                cwd: None,
                 machine: row.machine.clone(),
                 home: if row.machine == own_machine {
                     PeerHome::Machine
@@ -1216,6 +1330,7 @@ mod tests {
             id: "otra".into(),
             name: "fix-build".into(),
             project: "web".into(),
+            cwd: None,
             machine: "casa".into(),
             home: PeerHome::Machine,
             state: PeerState::Idle,
@@ -1950,6 +2065,258 @@ mod tests {
         assert!(
             !app.poll_peer_taken_inbox(),
             "a look that brings nothing has nothing to say"
+        );
+    }
+
+    // ---- the shared-worktree notice (encargo 272) --------------------------
+
+    /// `git` for the fixture, with its own identity and without the machine's
+    /// config, like the `/review` tests: a `commit.gpgsign` in somebody's
+    /// global file must not turn these tests red.
+    fn git_ok(dir: &std::path::Path, args: &[&str]) -> bool {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
+    /// A git repository with one commit. `None` when this machine has no git.
+    fn git_repo() -> Option<tempfile::TempDir> {
+        if !std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        if !git_ok(dir.path(), &["init", "-q"]) {
+            return None;
+        }
+        std::fs::write(dir.path().join("a.txt"), "v1\n").unwrap();
+        git_ok(dir.path(), &["add", "a.txt"]);
+        git_ok(dir.path(), &["commit", "-q", "-m", "uno"]);
+        Some(dir)
+    }
+
+    /// An app with two sessions, both working in `dir`.
+    fn app_in(dir: &std::path::Path) -> (App, String, String) {
+        let mut app = App::default();
+        let first = app.active_session_id.clone().unwrap();
+        app.new_session();
+        let second = app.active_session_id.clone().unwrap();
+        for id in [&first, &second] {
+            if let Some(state) = app.sessions.get_mut(id) {
+                state.workspace_dir = Some(dir.to_path_buf());
+            }
+        }
+        (app, first, second)
+    }
+
+    /// Two live sessions in the same worktree warn — once — and a different
+    /// session appearing warns again.
+    #[tokio::test]
+    async fn two_live_sessions_in_the_same_worktree_warn_once() {
+        let Some(dir) = git_repo() else { return };
+        let (mut app, first, second) = app_in(dir.path());
+        let other_name = peer_name(&second, app.sessions.get(&second).unwrap());
+
+        app.notice_shared_worktree(&first, dir.path()).await;
+
+        // The person: one card naming the other session.
+        assert_eq!(app.toasts.iter().count(), 1, "one card");
+        let card = app.toasts.iter().next().unwrap();
+        assert!(
+            card.body.contains(&other_name),
+            "the card names the other session: {}",
+            card.body
+        );
+        // The model: one note on the runtime channel, naming the other.
+        let notes = &app.sessions.get(&first).unwrap().pending_runtime_notes;
+        assert_eq!(notes.len(), 1, "one note");
+        assert!(notes[0].contains(&other_name), "{}", notes[0]);
+        assert!(notes[0].contains("Do not undo"), "{}", notes[0]);
+
+        // Once: the same pair does not warn again.
+        app.notice_shared_worktree(&first, dir.path()).await;
+        assert_eq!(app.toasts.iter().count(), 1, "no second card");
+        assert_eq!(
+            app.sessions.get(&first).unwrap().pending_runtime_notes.len(),
+            1,
+            "no second note"
+        );
+
+        // A different session appearing does warn again.
+        app.new_session();
+        let third = app.active_session_id.clone().unwrap();
+        app.sessions.get_mut(&third).unwrap().workspace_dir = Some(dir.path().to_path_buf());
+        app.notice_shared_worktree(&first, dir.path()).await;
+        assert_eq!(app.shared_folder_toasted.len(), 2, "a new session warns");
+        assert_eq!(
+            app.sessions.get(&first).unwrap().pending_runtime_notes.len(),
+            2,
+            "and the model hears about it"
+        );
+    }
+
+    /// A session that closed does not count: it is no longer in the window.
+    #[tokio::test]
+    async fn a_closed_session_does_not_warn() {
+        let Some(dir) = git_repo() else { return };
+        let (mut app, first, second) = app_in(dir.path());
+        app.sessions.remove(&second);
+
+        app.notice_shared_worktree(&first, dir.path()).await;
+
+        assert_eq!(app.toasts.iter().count(), 0);
+        assert!(app.sessions.get(&first).unwrap().pending_runtime_notes.is_empty());
+    }
+
+    /// Two worktrees of one repository do not step on each other.
+    #[tokio::test]
+    async fn two_worktrees_of_one_repo_do_not_warn() {
+        let Some(dir) = git_repo() else { return };
+        let holder = tempfile::tempdir().unwrap();
+        let other = holder.path().join("wt");
+        assert!(git_ok(
+            dir.path(),
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "blazer/other",
+                &other.to_string_lossy(),
+                "HEAD"
+            ]
+        ));
+        let (mut app, first, second) = app_in(dir.path());
+        app.sessions.get_mut(&second).unwrap().workspace_dir = Some(other);
+
+        app.notice_shared_worktree(&first, dir.path()).await;
+
+        assert_eq!(app.toasts.iter().count(), 0, "two worktrees never warn");
+        assert!(app.sessions.get(&first).unwrap().pending_runtime_notes.is_empty());
+    }
+
+    /// Two subfolders of one worktree do step on each other.
+    #[tokio::test]
+    async fn two_subfolders_of_one_worktree_do_warn() {
+        let Some(dir) = git_repo() else { return };
+        let sub = dir.path().join("crates").join("deep");
+        std::fs::create_dir_all(&sub).unwrap();
+        let (mut app, first, second) = app_in(dir.path());
+        app.sessions.get_mut(&second).unwrap().workspace_dir = Some(sub);
+
+        app.notice_shared_worktree(&first, dir.path()).await;
+
+        assert_eq!(app.toasts.iter().count(), 1, "subfolders share the root");
+    }
+
+    /// Outside git there is no worktree to step on.
+    #[tokio::test]
+    async fn outside_git_nobody_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, first, _second) = app_in(dir.path());
+
+        app.notice_shared_worktree(&first, dir.path()).await;
+
+        assert_eq!(app.toasts.iter().count(), 0);
+        assert!(app.sessions.get(&first).unwrap().pending_runtime_notes.is_empty());
+    }
+
+    /// The own session's subagents neither trigger the notice nor are named
+    /// in it.
+    #[tokio::test]
+    async fn a_sessions_own_subagents_do_not_warn() {
+        let Some(dir) = git_repo() else { return };
+        let (mut app, first, second) = app_in(dir.path());
+        {
+            let state = app.sessions.get_mut(&second).unwrap();
+            state.is_subagent = true;
+            state.parent_session_id = Some(first.clone());
+        }
+
+        app.notice_shared_worktree(&first, dir.path()).await;
+        assert_eq!(app.toasts.iter().count(), 0, "own subagents are not named");
+
+        // A subagent starting a turn gets no notice of its own either.
+        app.notice_shared_worktree(&second, dir.path()).await;
+        assert_eq!(app.toasts.iter().count(), 0);
+        assert!(app.sessions.get(&second).unwrap().pending_runtime_notes.is_empty());
+    }
+
+    /// Another window of this machine, answering with the sessions it has.
+    struct OtherWindow {
+        sessions: std::sync::Mutex<Vec<PeerRegistration>>,
+    }
+
+    impl blazer_core::peer_sessions::Neighbours for OtherWindow {
+        fn sessions(&self) -> futures::future::BoxFuture<'static, Vec<PeerRegistration>> {
+            let found = self.sessions.lock().unwrap().clone();
+            Box::pin(async move { found })
+        }
+        fn deliver(
+            &self,
+            _: PeerMessage,
+        ) -> futures::future::BoxFuture<'static, PeerSend> {
+            unreachable!("nothing is sent here")
+        }
+    }
+
+    /// Another window in the same worktree warns; once it closes, the next
+    /// look brings nobody and nothing new is said.
+    #[tokio::test]
+    async fn another_window_in_the_same_worktree_warns_and_a_closed_one_does_not() {
+        let Some(dir) = git_repo() else { return };
+        let mut app = App::default();
+        let first = app.active_session_id.clone().unwrap();
+        app.sessions.get_mut(&first).unwrap().workspace_dir = Some(dir.path().to_path_buf());
+        let window = std::sync::Arc::new(OtherWindow {
+            sessions: std::sync::Mutex::new(vec![PeerRegistration {
+                id: "b".into(),
+                name: "fix-build".into(),
+                project: "repo".into(),
+                cwd: Some(dir.path().to_string_lossy().to_string()),
+                machine: "casa".into(),
+                home: PeerHome::Machine,
+                state: PeerState::Working,
+            }]),
+        });
+        app.session_peers.set_neighbours(window.clone());
+
+        app.notice_shared_worktree(&first, dir.path()).await;
+
+        assert_eq!(app.toasts.iter().count(), 1);
+        let card = app.toasts.iter().next().unwrap();
+        assert!(card.body.contains("fix-build"), "{}", card.body);
+        let notes = &app.sessions.get(&first).unwrap().pending_runtime_notes;
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("fix-build"), "{}", notes[0]);
+
+        // The window closed: the look brings nobody now.
+        window.sessions.lock().unwrap().clear();
+        app.notice_shared_worktree(&first, dir.path()).await;
+        assert_eq!(
+            app.toasts.iter().count(),
+            1,
+            "no new card for a window that closed"
+        );
+        assert_eq!(
+            app.sessions.get(&first).unwrap().pending_runtime_notes.len(),
+            1,
+            "no new note either"
         );
     }
 }

@@ -1213,6 +1213,8 @@ remote-prompt-closed = Nada cambió. La misma respuesta, escrita: `/take yes` o 
 peer-held-notice-title = Mensaje de otra máquina
 peer-held-notice-body = { $from } quiere hablar con «{ $session }». `/peers` para verlo y decidir.
 peer-held-notice-more = { $count } mensajes de otras máquinas esperando tu sí. `/peers` los enseña uno a uno.
+shared-folder-title = Otra sesión en esta carpeta
+shared-folder-body = «{ $name }» tiene una sesión viva en esta misma carpeta de git: puede haber cambios que no son tuyos.
 
 cmddesc-peers = Mensajes de otras máquinas esperando tu sí (/peers)
 peer-held-title = Mensaje de otra máquina

@@ -607,6 +607,16 @@ pub fn print_list(agents: &[AgentSummary], max_concurrent: usize) {
             truncate(&agent.cwd, 24),
             truncate(current, 40),
         );
+        // Encargo 272: the worktree path is shown in full, so a worktree an
+        // agent was given does not stay forgotten; nothing deletes it.
+        if let Some(worktree) = &agent.worktree {
+            println!(
+                "{:<18} worktree: {} (rama {})",
+                "",
+                worktree.path,
+                worktree.branch
+            );
+        }
         if let Some(report) = &agent.report {
             if !report.changed_files.is_empty() {
                 println!(
@@ -643,6 +653,10 @@ pub fn print_agent(agent: &AgentSummary) {
     println!("modelo:    {}", agent.model.as_deref().unwrap_or("-"));
     println!("proveedor: {}", agent.provider.as_deref().unwrap_or("-"));
     println!("carpeta:   {}", agent.cwd);
+    // Encargo 272: where the work lives when the agent was given a worktree.
+    if let Some(worktree) = &agent.worktree {
+        println!("worktree:  {} (rama {})", worktree.path, worktree.branch);
+    }
     println!("modo:      {}", agent.mode);
     println!("empezó:    {}", agent.started_at);
     println!("contexto:  {} tokens", agent.context_tokens);
@@ -862,6 +876,7 @@ mod tests {
     /// a spend, and saying what it is doing.
     fn a_running_agent() -> AgentSummary {
         AgentSummary {
+            worktree: None,
             name: "muse-mail-e2".into(),
             session_id: "908f78ca".into(),
             status: "running".into(),
@@ -1044,6 +1059,7 @@ mod tests {
             ts: "t".into(),
             body: StopKind::Finished {
                 report: RunReport {
+                    worktree: None,
                     response: "hecho".into(),
                     changed_files: vec!["a.rs".into()],
                     ..Default::default()
@@ -1060,6 +1076,7 @@ mod tests {
     #[test]
     fn origin_is_shown_by_show_but_never_invented() {
         let agent = AgentSummary {
+            worktree: None,
             name: "agente-1".into(),
             session_id: "s".into(),
             status: "finished".into(),
