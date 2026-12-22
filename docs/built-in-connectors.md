@@ -45,7 +45,7 @@ No API key and no account: it drives `yt-dlp`, which has to be on `PATH`
 | Tool | What you get |
 |---|---|
 | `youtube_search` | Up to 5 results by default, 10 at most; a `queries` array searches up to four strings in one call, and `sort` takes `relevance` or `date` |
-| `youtube_inspect` | Title, channel, dates, chapters, up to 25 links from the description, the description itself (cut at 1 200 characters) and the transcript with `[mm:ss]` marks. Past `max_chars` (12 000 by default) the whole thing is written to a file and the answer carries its path |
+| `youtube_inspect` | Title, channel, dates, chapters, up to 25 links from the description, the description itself (cut at 1 200 characters) and the transcript with `[mm:ss]` marks. Past `max_chars` (12 000 by default) the whole thing is written to a file and the answer carries its path. Optional extras, off by default: `include_comments` (`max_comments`, 20 by default, 100 at most), `include_channel_videos` and `include_playlists` (caps of 10, 30 at most) list the channel around the video, `include_formats` (`max_formats`, 60 by default) lists qualities and codecs, `list_languages` lists every subtitle track and `transcript_source` (`best`/`manual`/`auto`) picks the track kind. A capped section says how much is missing and which parameter raises the cap |
 | `youtube_frames` | One PNG per timestamp, one to six per call — seven is an error, not a truncation. Frames are attached to the next model that sees images |
 
 ## Storage / NAS

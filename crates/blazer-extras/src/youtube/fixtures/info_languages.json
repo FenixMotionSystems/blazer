@@ -1,0 +1,13 @@
+{
+  "id": "dQw4w9WgXcQ",
+  "language": "en",
+  "subtitles": {
+    "en": [{"ext": "vtt", "url": "https://www.youtube.com/api/timedtext?v=abc&lang=en"}],
+    "es-419": [{"ext": "vtt", "url": "https://www.youtube.com/api/timedtext?v=abc&lang=es-419"}]
+  },
+  "automatic_captions": {
+    "en-orig": [{"ext": "json3", "url": "https://www.youtube.com/api/timedtext?v=abc&lang=en"}],
+    "es": [{"ext": "json3", "url": "https://www.youtube.com/api/timedtext?v=abc&lang=en&tlang=es"}],
+    "pt": [{"ext": "json3", "url": "https://www.youtube.com/api/timedtext?v=abc&lang=en&tlang=pt"}]
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "id": "dQw4w9WgXcQ",
+  "title": "Example video",
+  "channel_id": "UCabcdefghijklmnopqrstuv",
+  "comments": [
+    {"author": "Alice", "author_id": "UC1", "text": "Great video!", "time_text": "2 days ago", "timestamp": 1730000000, "like_count": 12, "author_is_uploader": false},
+    {"author": "Bob", "author_id": "UC2", "text": "Thanks for the teardown.", "time_text": "1 day ago", "timestamp": 1730100000, "like_count": 3, "author_is_uploader": false},
+    {"author": "Carol", "author_id": "UC3", "text": "What PSU is that?", "time_text": "20 hours ago", "timestamp": 1730200000, "like_count": 0, "author_is_uploader": false},
+    {"author": "Dan", "author_id": "UC4", "text": "Subscribed", "time_text": "10 hours ago", "timestamp": 1730300000, "like_count": 1, "author_is_uploader": false},
+    {"author": "Erin", "author_id": "UC5", "text": "The capacitor at 04:12 is the interesting part.", "time_text": "5 hours ago", "timestamp": 1730400000, "like_count": 7, "author_is_uploader": true}
+  ]
+}

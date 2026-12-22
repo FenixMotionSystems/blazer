@@ -936,7 +936,7 @@ impl ToolType {
             Self::WebFetch => "Fetch content from a URL. Uses Exa for clean extraction when available, falls back to direct HTTP. Returns page text. A page painted by JavaScript comes back nearly empty; `render: true` opens it in a browser (where there is one) and returns the final DOM text plus a screenshot.",
             Self::WebSearch => "Search the web using Exa. Returns titles, URLs, and relevant highlights.",
             Self::YoutubeSearch => "Search YouTube videos via yt-dlp (no API key needed). Returns video titles, watch URLs, channel names, durations, view counts, and snippet descriptions. Supports batching up to 4 queries.",
-            Self::YoutubeInspect => "Inspect a YouTube video via yt-dlp without downloading media: extracts metadata, chapters ([start - end] title), URLs cited in the description (repos, datasheets, blogs), and the timestamped transcript ([mm:ss] text). Long transcripts automatically spill to a file with a chapter/preview summary.",
+            Self::YoutubeInspect => "Inspect a YouTube video via yt-dlp (no media download): metadata, chapters, description links and the [mm:ss] transcript; optional comments, channel uploads/playlists, formats and subtitle-track list. Long outputs spill to a file.",
             Self::YoutubeFrames => "Extract 1 to 6 PNG still frames from a YouTube video at exact timestamps (e.g. [\"04:12\", \"08:45\"]) via HTTP range seek (yt-dlp + ffmpeg) without downloading the full video. Use when the speaker references a chart, benchmark table, schematic, PCB, or code on screen.",
             Self::StorageRead => "Read-only operations across configured Storage / NAS mounts (local/SMB/NFS, WebDAV/Nextcloud/Synology, rclone cloud remotes like Drive/OneDrive/Dropbox/S3): `mounts`, `list`, `search`, `stat`, `read` (UTF-8 text), and `stage` (copies a remote binary/PDF/image into the local session scratch dir for OCR or vision).",
             Self::StorageWrite => "Mutating operations on configured Storage / NAS mounts (requires user approval and `read_only = false` on the mount): `write`, `upload`, `mkdir`, `move`, `copy`, and `delete`.",
@@ -2101,6 +2101,65 @@ impl ToolType {
                         "type": "integer",
                         "description": "Maximum transcript characters to return inline before spilling the full transcript to a file (default 12000)",
                         "default": 12000
+                    },
+                    "transcript_source": {
+                        "type": "string",
+                        "enum": ["best", "manual", "auto"],
+                        "description": "Which subtitle track to prefer: 'best' (default, today's behaviour), 'manual' (human-uploaded only) or 'auto' (untranslated automatic captions only)",
+                        "default": "best"
+                    },
+                    "list_languages": {
+                        "type": "boolean",
+                        "description": "List every available subtitle track (manual and automatic) with its language key; pass one as 'lang' to fetch it",
+                        "default": false
+                    },
+                    "include_comments": {
+                        "type": "boolean",
+                        "description": "Also fetch the video's top comments",
+                        "default": false
+                    },
+                    "max_comments": {
+                        "type": "integer",
+                        "description": "Cap on comments returned when include_comments is true (default 20, max 100)",
+                        "default": 20,
+                        "minimum": 1,
+                        "maximum": 100
+                    },
+                    "include_channel_videos": {
+                        "type": "boolean",
+                        "description": "List the channel's most recent uploads",
+                        "default": false
+                    },
+                    "max_channel_videos": {
+                        "type": "integer",
+                        "description": "Cap on channel uploads listed (default 10, max 30)",
+                        "default": 10,
+                        "minimum": 1,
+                        "maximum": 30
+                    },
+                    "include_playlists": {
+                        "type": "boolean",
+                        "description": "List the channel's playlists",
+                        "default": false
+                    },
+                    "max_playlists": {
+                        "type": "integer",
+                        "description": "Cap on playlists listed (default 10, max 30)",
+                        "default": 10,
+                        "minimum": 1,
+                        "maximum": 30
+                    },
+                    "include_formats": {
+                        "type": "boolean",
+                        "description": "List the video's available formats (quality, codecs, bitrates, sizes)",
+                        "default": false
+                    },
+                    "max_formats": {
+                        "type": "integer",
+                        "description": "Cap on formats listed (default 60, max 200)",
+                        "default": 60,
+                        "minimum": 1,
+                        "maximum": 200
                     },
                     "goal": {
                         "type": "string",
@@ -4487,17 +4546,20 @@ impl ToolType {
                 ]
             }),
             Self::YoutubeInspect => serde_json::json!({
-                "summary": "Extract metadata, chapters, description links, and timestamped transcript ([mm:ss]) from a YouTube video.",
+                "summary": "Extract metadata, chapters, description links, and timestamped transcript ([mm:ss]) from a YouTube video; optional comments, channel uploads/playlists, formats and subtitle-track list.",
                 "whenToUse": [
                     "Read a video's timestamped transcript, chapters, and description links (GitHub repos, datasheets, blog posts) without downloading media.",
-                    "Use start_time and end_time to inspect a specific chapter or segment of a long talk or review."
+                    "Use start_time and end_time to inspect a specific chapter or segment of a long talk or review.",
+                    "Pass include_comments, include_channel_videos, include_playlists, include_formats or list_languages to also get comments, the channel's uploads and playlists, the format list, or every subtitle track."
                 ],
                 "avoidWhen": [
                     "You need to see a visual chart, PCB, schematic, or benchmark table shown on screen — call youtube_frames with the timestamps you found in the transcript."
                 ],
                 "examples": [
                     { "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "lang": "es,en" },
-                    { "url": "dQw4w9WgXcQ", "start_time": "04:00", "end_time": "09:30" }
+                    { "url": "dQw4w9WgXcQ", "start_time": "04:00", "end_time": "09:30" },
+                    { "url": "dQw4w9WgXcQ", "include_comments": true, "max_comments": 20, "include_formats": true },
+                    { "url": "dQw4w9WgXcQ", "list_languages": true, "transcript_source": "manual" }
                 ]
             }),
             Self::YoutubeFrames => serde_json::json!({
@@ -4785,7 +4847,7 @@ impl ToolType {
             Self::WebFetch => "url?: str, urls?: str[], format?: str, max_chars?: int, goal?: str, render?: bool",
             Self::WebSearch => "query?: str, queries?: str[], max_results?: int, goal?: str",
             Self::YoutubeSearch => "query?: str, queries?: str[], max_results?: int, sort?: relevance|date, goal?: str",
-            Self::YoutubeInspect => "url: str, lang?: str, include_transcript?: bool, start_time?: str, end_time?: str, max_chars?: int",
+            Self::YoutubeInspect => "url: str, lang?: str, include_transcript?: bool, transcript_source?: best|manual|auto, list_languages?: bool, start_time?: str, end_time?: str, max_chars?: int, include_comments?: bool, max_comments?: int, include_channel_videos?: bool, max_channel_videos?: int, include_playlists?: bool, max_playlists?: int, include_formats?: bool, max_formats?: int",
             Self::YoutubeFrames => "url: str, timestamps: [str] (1..6 'mm:ss'), reason?: str",
             Self::StorageRead => "action: mounts|list|search|stat|read|stage, mount?: str, path?: str, query?: str, offset?: int, limit?: int",
             Self::StorageWrite => "action: write|upload|mkdir|move|copy|delete, mount?: str, path: str, to_path?: str, local_path?: str, content?: str",
@@ -4930,7 +4992,7 @@ impl ToolType {
               Self::WebFetch => "url?: str, urls?: str[], max_chars?: int, goal?: str, render?: bool",
             Self::WebSearch => "query?: str, queries?: str[], max_results?: int, goal?: str",
             Self::YoutubeSearch => "query?: str, queries?: str[], max_results?: int, sort?: relevance|date, goal?: str",
-            Self::YoutubeInspect => "url: str, lang?: str, include_transcript?: bool, start_time?: str, end_time?: str, max_chars?: int",
+            Self::YoutubeInspect => "url: str, lang?: str, include_transcript?: bool, transcript_source?: best|manual|auto, list_languages?: bool, start_time?: str, end_time?: str, max_chars?: int, include_comments?: bool, max_comments?: int, include_channel_videos?: bool, max_channel_videos?: int, include_playlists?: bool, max_playlists?: int, include_formats?: bool, max_formats?: int",
             Self::YoutubeFrames => "url: str, timestamps: [str] (1..6 'mm:ss'), reason?: str",
             Self::StorageRead => "action: mounts|list|search|stat|read|stage, mount?: str, path?: str, query?: str, offset?: int, limit?: int",
             Self::StorageWrite => "action: write|upload|mkdir|move|copy|delete, mount?: str, path: str, to_path?: str, local_path?: str, content?: str",
@@ -5157,7 +5219,7 @@ impl ToolType {
             Self::SwarmMove => "Move a member's work to another member.",
             Self::SwarmMerge => "Merge a member's branch back.",
             Self::YoutubeSearch => "Search YouTube videos (titles, URLs, channels, durations).",
-            Self::YoutubeInspect => "Inspect a YouTube video: metadata, chapters and transcript.",
+            Self::YoutubeInspect => "Inspect a YouTube video: metadata, chapters, transcript; optional comments, channel uploads/playlists, formats.",
             Self::YoutubeFrames => "Grab frames of a YouTube video at given timestamps.",
             Self::StorageRead => "Read from the connected storage / NAS.",
             Self::StorageWrite => "Write to the connected storage / NAS.",

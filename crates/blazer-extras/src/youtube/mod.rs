@@ -6,7 +6,9 @@
 //!   structured video metadata.
 //! - `youtube_inspect`: extracts full metadata, chapters, URLs cited in the
 //!   description, and timestamped transcripts (`[mm:ss]`) without downloading media.
-//!   Spills long transcripts to disk so the agent can `grep` or `read_file` them.
+//!   Optional extras (off by default): comments, the channel's uploads and
+//!   playlists, the format list, and the list of subtitle tracks. Spills long
+//!   transcripts to disk so the agent can `grep` or `read_file` them.
 //! - `youtube_frames`: downloads 2-second video sections via `yt-dlp --download-sections`
 //!   and extracts 1–6 still PNG frames at exact timestamps via `ffmpeg`,
 //!   downscaled to Blazer's vision pixel budget.
@@ -653,6 +655,8 @@ pub async fn youtube_inspect(args: &Value, spill_dir: Option<&Path>) -> Result<S
         .unwrap_or(DEFAULT_TRANSCRIPT_MAX_CHARS)
         .clamp(MIN_TRANSCRIPT_MAX_CHARS, MAX_TRANSCRIPT_MAX_CHARS);
 
+    let options = InspectOptions::from_args(args)?;
+
     let work_dir = blazer_tmp_dir().join(format!(
         "yt-inspect-{}-{}",
         video_id,
@@ -668,6 +672,7 @@ pub async fn youtube_inspect(args: &Value, spill_dir: Option<&Path>) -> Result<S
         start_filter,
         end_filter,
         max_chars,
+        &options,
         &work_dir,
         spill_dir,
     )
@@ -686,6 +691,7 @@ async fn run_youtube_inspect_in_dir(
     start_filter: Option<f64>,
     end_filter: Option<f64>,
     max_chars: usize,
+    options: &InspectOptions,
     work_dir: &Path,
     spill_dir: Option<&Path>,
 ) -> Result<String> {
@@ -742,7 +748,9 @@ async fn run_youtube_inspect_in_dir(
     // metadata, chapters, and description links still succeed.
     let mut subtitle_file = None;
     if include_transcript {
-        if let Some((sub_lang, is_auto)) = select_best_subtitle_track(&info, &preferred_langs) {
+        if let Some((sub_lang, is_auto)) =
+            select_track_with_source(&info, &preferred_langs, options.transcript_source)
+        {
             let sub_flag = if is_auto {
                 "--write-auto-subs"
             } else {
@@ -802,6 +810,79 @@ async fn run_youtube_inspect_in_dir(
             after_start && before_end
         })
         .collect();
+
+    // Optional extras. Each is off by default, so a call without the new
+    // parameters produces byte-identical output to before. Failures of the
+    // extra fetches never break the metadata inspection.
+    let mut extras = String::new();
+
+    if options.include_formats {
+        let (rows, total) = parse_formats(&info, options.max_formats);
+        extras.push_str(&render_formats_section(&rows, total));
+    }
+
+    if options.list_languages {
+        extras.push_str(&render_languages_section(&list_subtitle_tracks(&info)));
+    }
+
+    if options.include_comments {
+        match fetch_comments_info(yt_dlp, canonical_url, work_dir, options.max_comments).await {
+            Ok(comments_info) => {
+                let (rows, total) = parse_comments(&comments_info, options.max_comments);
+                extras.push_str(&render_comments_section(&rows, total, options.max_comments));
+            }
+            Err(e) => {
+                extras.push_str(&format!("\n## Comments\n\n_Comments unavailable: {e}_\n"));
+            }
+        }
+    }
+
+    if options.include_channel_videos || options.include_playlists {
+        match channel_id_from_info(&info) {
+            Some(channel_id) => {
+                if options.include_channel_videos {
+                    match fetch_channel_tab(yt_dlp, &channel_id, "videos", options.max_channel_videos)
+                        .await
+                    {
+                        Ok(entries) => extras.push_str(&render_channel_videos_section(
+                            &entries,
+                            options.max_channel_videos,
+                            entries.len() > options.max_channel_videos,
+                        )),
+                        Err(e) => extras.push_str(&format!(
+                            "\n## Channel uploads\n\n_Channel uploads unavailable: {e}_\n"
+                        )),
+                    }
+                }
+                if options.include_playlists {
+                    match fetch_channel_tab(yt_dlp, &channel_id, "playlists", options.max_playlists)
+                        .await
+                    {
+                        Ok(entries) => extras.push_str(&render_playlists_section(
+                            &entries,
+                            options.max_playlists,
+                            entries.len() > options.max_playlists,
+                        )),
+                        Err(e) => extras.push_str(&format!(
+                            "\n## Channel playlists\n\n_Channel playlists unavailable: {e}_\n"
+                        )),
+                    }
+                }
+            }
+            None => {
+                if options.include_channel_videos {
+                    extras.push_str(
+                        "\n## Channel uploads\n\n_No channel id in the video metadata; cannot list uploads._\n",
+                    );
+                }
+                if options.include_playlists {
+                    extras.push_str(
+                        "\n## Channel playlists\n\n_No channel id in the video metadata; cannot list playlists._\n",
+                    );
+                }
+            }
+        }
+    }
 
     let title = info
         .get("title")
@@ -887,6 +968,8 @@ async fn run_youtube_inspect_in_dir(
         }
         header.push('\n');
     }
+
+    header.push_str(&extras);
 
     if !include_transcript {
         return Ok(header);
@@ -1164,6 +1247,787 @@ fn is_untranslated_auto_track(key: &str, formats: &Value, video_lang: Option<&st
             || vl_lower.starts_with(&format!("{key_lower}-"));
     }
     false
+}
+
+// -----------------------------------------------------------------------------
+// Optional youtube_inspect extras (encarg 266). Every option is off by default,
+// so a call without them returns byte-identical output to before.
+// -----------------------------------------------------------------------------
+
+pub const DEFAULT_MAX_COMMENTS: usize = 20;
+pub const MAX_MAX_COMMENTS: usize = 100;
+pub const DEFAULT_MAX_CHANNEL_VIDEOS: usize = 10;
+pub const MAX_MAX_CHANNEL_VIDEOS: usize = 30;
+pub const DEFAULT_MAX_PLAYLISTS: usize = 10;
+pub const MAX_MAX_PLAYLISTS: usize = 30;
+pub const DEFAULT_MAX_FORMATS: usize = 60;
+pub const MAX_MAX_FORMATS: usize = 200;
+const MAX_LISTED_TRACKS: usize = 100;
+const MAX_COMMENT_CHARS: usize = 300;
+
+/// Which kind of subtitle track `transcript_source` prefers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TranscriptSource {
+    /// Today's behaviour: manual in the video's language, then original auto
+    /// captions, then the requested languages.
+    #[default]
+    Best,
+    /// Only human-uploaded subtitles.
+    Manual,
+    /// Only untranslated automatic captions.
+    Auto,
+}
+
+impl TranscriptSource {
+    pub fn parse(raw: Option<&str>) -> Result<Self> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("best") => Ok(Self::Best),
+            Some("manual") => Ok(Self::Manual),
+            Some("auto") => Ok(Self::Auto),
+            Some(other) => {
+                bail!("Invalid transcript_source '{other}' (expected best, manual or auto)")
+            }
+        }
+    }
+}
+
+/// The optional extras of `youtube_inspect`, parsed from the tool arguments.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InspectOptions {
+    pub transcript_source: TranscriptSource,
+    pub list_languages: bool,
+    pub include_comments: bool,
+    pub max_comments: usize,
+    pub include_channel_videos: bool,
+    pub max_channel_videos: usize,
+    pub include_playlists: bool,
+    pub max_playlists: usize,
+    pub include_formats: bool,
+    pub max_formats: usize,
+}
+
+impl Default for InspectOptions {
+    fn default() -> Self {
+        Self {
+            transcript_source: TranscriptSource::Best,
+            list_languages: false,
+            include_comments: false,
+            max_comments: DEFAULT_MAX_COMMENTS,
+            include_channel_videos: false,
+            max_channel_videos: DEFAULT_MAX_CHANNEL_VIDEOS,
+            include_playlists: false,
+            max_playlists: DEFAULT_MAX_PLAYLISTS,
+            include_formats: false,
+            max_formats: DEFAULT_MAX_FORMATS,
+        }
+    }
+}
+
+impl InspectOptions {
+    pub fn from_args(args: &Value) -> Result<Self> {
+        let mut opts = Self::default();
+        opts.transcript_source =
+            TranscriptSource::parse(args.get("transcript_source").and_then(|v| v.as_str()))?;
+        opts.list_languages = args
+            .get("list_languages")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        opts.include_comments = args
+            .get("include_comments")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        opts.max_comments = args
+            .get("max_comments")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(DEFAULT_MAX_COMMENTS)
+            .clamp(1, MAX_MAX_COMMENTS);
+        opts.include_channel_videos = args
+            .get("include_channel_videos")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        opts.max_channel_videos = args
+            .get("max_channel_videos")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(DEFAULT_MAX_CHANNEL_VIDEOS)
+            .clamp(1, MAX_MAX_CHANNEL_VIDEOS);
+        opts.include_playlists = args
+            .get("include_playlists")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        opts.max_playlists = args
+            .get("max_playlists")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(DEFAULT_MAX_PLAYLISTS)
+            .clamp(1, MAX_MAX_PLAYLISTS);
+        opts.include_formats = args
+            .get("include_formats")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        opts.max_formats = args
+            .get("max_formats")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(DEFAULT_MAX_FORMATS)
+            .clamp(1, MAX_MAX_FORMATS);
+        Ok(opts)
+    }
+}
+
+/// One subtitle track as listed in `info.json`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubtitleTrackInfo {
+    pub key: String,
+    pub automatic: bool,
+    /// Machine-translated automatic caption (`tlang=`): never fetched by default.
+    pub translated: bool,
+}
+
+/// List every subtitle track in `info.json`, manual ones first.
+pub fn list_subtitle_tracks(info: &Value) -> Vec<SubtitleTrackInfo> {
+    let video_lang = info
+        .get("language")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut tracks = Vec::new();
+    if let Some(sub_obj) = info.get("subtitles").and_then(|v| v.as_object()) {
+        for key in sub_obj.keys() {
+            if key == "live_chat" {
+                continue;
+            }
+            tracks.push(SubtitleTrackInfo {
+                key: key.clone(),
+                automatic: false,
+                translated: false,
+            });
+        }
+    }
+    if let Some(auto_obj) = info.get("automatic_captions").and_then(|v| v.as_object()) {
+        for (key, formats) in auto_obj {
+            if key == "live_chat" {
+                continue;
+            }
+            tracks.push(SubtitleTrackInfo {
+                key: key.clone(),
+                automatic: true,
+                translated: !is_untranslated_auto_track(key, formats, video_lang),
+            });
+        }
+    }
+    tracks.sort_by(|a, b| (a.automatic, &a.key).cmp(&(b.automatic, &b.key)));
+    tracks
+}
+
+/// `select_best_subtitle_track` restricted to one kind of track.
+pub fn select_track_with_source(
+    info: &Value,
+    preferred_langs: &[String],
+    source: TranscriptSource,
+) -> Option<(String, bool)> {
+    match source {
+        TranscriptSource::Best => select_best_subtitle_track(info, preferred_langs),
+        TranscriptSource::Manual => select_manual_track(info, preferred_langs),
+        TranscriptSource::Auto => select_auto_track(info, preferred_langs),
+    }
+}
+
+fn video_base_lang(info: &Value) -> Option<&str> {
+    info.get("language")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|vl| vl.split(['-', '_']).next())
+        .filter(|b| !b.is_empty())
+}
+
+fn select_manual_track(info: &Value, preferred_langs: &[String]) -> Option<(String, bool)> {
+    let sub_obj = info.get("subtitles")?.as_object()?;
+    if let Some(vl) = video_base_lang(info) {
+        if let Some(key) = find_matching_key(sub_obj.keys(), vl, false) {
+            return Some((key, false));
+        }
+    }
+    for pref in preferred_langs {
+        if let Some(key) = find_matching_key(sub_obj.keys(), pref, false) {
+            return Some((key, false));
+        }
+    }
+    sub_obj
+        .keys()
+        .find(|k| k.as_str() != "live_chat")
+        .map(|k| (k.clone(), false))
+}
+
+fn select_auto_track(info: &Value, preferred_langs: &[String]) -> Option<(String, bool)> {
+    let auto_map = info.get("automatic_captions")?.as_object()?;
+    let video_lang = info
+        .get("language")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let untranslated: Vec<&String> = auto_map
+        .iter()
+        .filter(|(k, formats)| is_untranslated_auto_track(k, formats, video_lang))
+        .map(|(k, _)| k)
+        .collect();
+    if let Some(vl) = video_base_lang(info) {
+        if let Some(orig) = untranslated.iter().find(|k| {
+            let k = k.to_ascii_lowercase();
+            k.ends_with("-orig") && k.starts_with(&vl.to_ascii_lowercase())
+        }) {
+            return Some(((*orig).clone(), true));
+        }
+        if let Some(key) = find_matching_key(untranslated.iter().copied(), vl, true) {
+            return Some((key, true));
+        }
+    }
+    for pref in preferred_langs {
+        if let Some(key) = find_matching_key(untranslated.iter().copied(), pref, true) {
+            return Some((key, true));
+        }
+    }
+    if let Some(orig) = untranslated
+        .iter()
+        .find(|k| k.to_ascii_lowercase().ends_with("-orig"))
+    {
+        return Some(((*orig).clone(), true));
+    }
+    untranslated.first().map(|k| ((*k).clone(), true))
+}
+
+/// One comment as gathered by `yt-dlp --write-comments`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommentRow {
+    pub author: String,
+    pub time_text: String,
+    pub likes: Option<u64>,
+    pub text: String,
+    pub from_uploader: bool,
+}
+
+/// Parse the `comments` array of an info.json, capped at `max` rows.
+/// Returns the rows shown and the total gathered (so the caller can say how
+/// much is missing).
+pub fn parse_comments(info: &Value, max: usize) -> (Vec<CommentRow>, usize) {
+    let Some(arr) = info.get("comments").and_then(|v| v.as_array()) else {
+        return (Vec::new(), 0);
+    };
+    let total = arr.len();
+    let rows = arr
+        .iter()
+        .take(max)
+        .map(|c| CommentRow {
+            author: c
+                .get("author")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Unknown")
+                .trim()
+                .to_string(),
+            time_text: c
+                .get("time_text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            likes: c.get("like_count").and_then(|v| v.as_u64()),
+            text: c
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            from_uploader: c
+                .get("author_is_uploader")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        })
+        .collect();
+    (rows, total)
+}
+
+/// One entry of the `formats` array of an info.json.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormatRow {
+    pub format_id: String,
+    pub ext: String,
+    pub resolution: Option<String>,
+    pub fps: Option<f64>,
+    pub tbr: Option<f64>,
+    pub size_bytes: Option<u64>,
+    pub note: String,
+    pub video_only: bool,
+    pub audio_only: bool,
+}
+
+/// Parse the `formats` array of an info.json, capped at `max_rows` rows.
+pub fn parse_formats(info: &Value, max_rows: usize) -> (Vec<FormatRow>, usize) {
+    let Some(arr) = info.get("formats").and_then(|v| v.as_array()) else {
+        return (Vec::new(), 0);
+    };
+    let total = arr.len();
+    let rows = arr
+        .iter()
+        .take(max_rows)
+        .map(|f| {
+            let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
+            let acodec = f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none");
+            let has_video = vcodec != "none";
+            let has_audio = acodec != "none";
+            FormatRow {
+                format_id: f
+                    .get("format_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+                ext: f
+                    .get("ext")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?")
+                    .to_string(),
+                resolution: f
+                    .get("resolution")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                fps: f.get("fps").and_then(|v| v.as_f64()),
+                tbr: f.get("tbr").and_then(|v| v.as_f64()),
+                size_bytes: f
+                    .get("filesize")
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| f.get("filesize_approx").and_then(|v| v.as_u64())),
+                note: f
+                    .get("format_note")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                video_only: has_video && !has_audio,
+                audio_only: has_audio && !has_video,
+            }
+        })
+        .collect();
+    (rows, total)
+}
+
+/// What a flat-playlist entry points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlatKind {
+    Video,
+    Playlist,
+}
+
+/// One entry of a `--flat-playlist --dump-json` listing (channel tab).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlatEntry {
+    pub id: String,
+    pub title: String,
+    pub url: Option<String>,
+    pub duration_secs: Option<f64>,
+    pub view_count: Option<u64>,
+}
+
+/// Parse the JSONL output of `yt-dlp --dump-json --flat-playlist`.
+pub fn parse_flat_jsonl(stdout: &str) -> Vec<FlatEntry> {
+    let mut entries = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(id) = val
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        entries.push(FlatEntry {
+            id: id.to_string(),
+            title: val
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("(Untitled)")
+                .trim()
+                .to_string(),
+            url: val
+                .get("url")
+                .or_else(|| val.get("webpage_url"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            duration_secs: val.get("duration").and_then(|v| v.as_f64()),
+            view_count: val.get("view_count").and_then(|v| v.as_u64()),
+        });
+    }
+    entries
+}
+
+fn is_valid_playlist_id(candidate: &str) -> bool {
+    // The first character must be alphanumeric so the id can never look like
+    // a command-line option when embedded in a URL.
+    candidate
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric())
+        && candidate.len() <= 128
+        && candidate
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The URL to render for a flat entry. URLs coming from yt-dlp output are only
+/// trusted on YouTube hosts; anything else falls back to a URL built from the
+/// validated id, so nothing here can leave youtube.com or inject an option.
+pub fn flat_entry_url(entry: &FlatEntry, kind: FlatKind) -> Option<String> {
+    if let Some(url) = &entry.url {
+        if url.starts_with("https://www.youtube.com/") || url.starts_with("https://youtu.be/") {
+            return Some(url.clone());
+        }
+    }
+    match kind {
+        FlatKind::Video if is_valid_video_id(&entry.id) => {
+            Some(format!("https://www.youtube.com/watch?v={}", entry.id))
+        }
+        FlatKind::Playlist if is_valid_playlist_id(&entry.id) => {
+            Some(format!(
+                "https://www.youtube.com/playlist?list={}",
+                entry.id
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn is_valid_channel_id(candidate: &str) -> bool {
+    // The first character must be alphanumeric so the id can never look like
+    // a command-line option when embedded in a URL.
+    candidate
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric())
+        && (2..=64).contains(&candidate.len())
+        && candidate
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The channel id of the video, from `channel_id` or a YouTube `channel_url`.
+/// Validated so it can be embedded in a URL safely.
+pub fn channel_id_from_info(info: &Value) -> Option<String> {
+    if let Some(id) = info
+        .get("channel_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+    {
+        if is_valid_channel_id(id) {
+            return Some(id.to_string());
+        }
+    }
+    let url = info
+        .get("channel_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)?;
+    let rest = url
+        .strip_prefix("https://www.youtube.com/channel/")
+        .or_else(|| url.strip_prefix("https://youtube.com/channel/"))
+        .or_else(|| url.strip_prefix("http://www.youtube.com/channel/"))?;
+    let id = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if is_valid_channel_id(id) {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+/// Build a channel tab URL (`videos` / `playlists`) from a validated id. The
+/// tab is a fixed set, never model input.
+pub fn channel_tab_url(channel_id: &str, tab: &str) -> Option<String> {
+    if !is_valid_channel_id(channel_id) || !matches!(tab, "videos" | "playlists") {
+        return None;
+    }
+    Some(format!(
+        "https://www.youtube.com/channel/{channel_id}/{tab}"
+    ))
+}
+
+fn format_bytes(n: u64) -> String {
+    const KB: f64 = 1024.0;
+    if n as f64 >= KB * KB * KB {
+        format!("{:.1}GB", n as f64 / (KB * KB * KB))
+    } else if n as f64 >= KB * KB {
+        format!("{:.1}MB", n as f64 / (KB * KB))
+    } else if n as f64 >= KB {
+        format!("{:.1}KB", n as f64 / KB)
+    } else {
+        format!("{n}B")
+    }
+}
+
+pub fn render_comments_section(rows: &[CommentRow], total: usize, max: usize) -> String {
+    let mut out = String::from("\n## Comments\n\n");
+    if rows.is_empty() {
+        out.push_str("_No comments gathered for this video._\n");
+        return out;
+    }
+    for row in rows {
+        let uploader = if row.from_uploader { " (uploader)" } else { "" };
+        let time = if row.time_text.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", row.time_text)
+        };
+        let likes = row
+            .likes
+            .map(|n| format!(" · {} likes", format_compact_number(n)))
+            .unwrap_or_default();
+        let text = truncate_chars(&row.text, MAX_COMMENT_CHARS);
+        out.push_str(&format!(
+            "- **{}{}**{}{}: {}\n",
+            row.author, uploader, time, likes, text
+        ));
+    }
+    if total > rows.len() {
+        out.push_str(&format!(
+            "\n_Showing {} of {} comments. Raise `max_comments` (max {MAX_MAX_COMMENTS}) to see the rest._\n",
+            rows.len(),
+            total
+        ));
+    } else if rows.len() >= max {
+        out.push_str(&format!(
+            "\n_(cap `max_comments`={max} reached; raise it, max {MAX_MAX_COMMENTS}, if YouTube has more)_\n"
+        ));
+    }
+    out
+}
+
+pub fn render_formats_section(rows: &[FormatRow], total: usize) -> String {
+    let mut out = String::from("\n## Formats\n\n");
+    if rows.is_empty() {
+        out.push_str("_No format information available._\n");
+        return out;
+    }
+    out.push_str("| ID | Ext | Quality | FPS | TBR | Size | Note |\n");
+    out.push_str("|---|---|---|---|---|---|---|\n");
+    for row in rows {
+        let quality = row.resolution.clone().unwrap_or_else(|| {
+            if row.audio_only {
+                "audio only".to_string()
+            } else if row.video_only {
+                "video only".to_string()
+            } else {
+                "unknown".to_string()
+            }
+        });
+        let fps = row
+            .fps
+            .map(|f| format!("{f:.0}"))
+            .unwrap_or_else(|| "-".to_string());
+        let tbr = row
+            .tbr
+            .map(|t| format!("{t:.0}k"))
+            .unwrap_or_else(|| "-".to_string());
+        let size = row
+            .size_bytes
+            .map(format_bytes)
+            .unwrap_or_else(|| "-".to_string());
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {} | {} |\n",
+            row.format_id, row.ext, quality, fps, tbr, size, row.note
+        ));
+    }
+    if total > rows.len() {
+        out.push_str(&format!(
+            "\n_Showing {} of {} formats. Raise `max_formats` (max {MAX_MAX_FORMATS}) to see the rest._\n",
+            rows.len(),
+            total
+        ));
+    }
+    out
+}
+
+pub fn render_languages_section(tracks: &[SubtitleTrackInfo]) -> String {
+    let mut out = String::from("\n## Subtitle tracks\n\n");
+    if tracks.is_empty() {
+        out.push_str("_No subtitle tracks listed for this video._\n");
+        return out;
+    }
+    let shown: Vec<&SubtitleTrackInfo> = tracks.iter().take(MAX_LISTED_TRACKS).collect();
+    for t in &shown {
+        let kind = match (t.automatic, t.translated) {
+            (false, _) => "manual",
+            (true, false) => "automatic",
+            (true, true) => "automatic, machine-translated",
+        };
+        out.push_str(&format!("- `{}` — {}\n", t.key, kind));
+    }
+    if tracks.len() > shown.len() {
+        out.push_str(&format!("- _…and {} more tracks_\n", tracks.len() - shown.len()));
+    }
+    let example = shown.first().map(|t| t.key.as_str()).unwrap_or("en");
+    out.push_str(&format!(
+        "\nPass any key as `lang` (e.g. `lang=\"{example}\"`) to fetch that track; `transcript_source` chooses manual vs automatic.\n"
+    ));
+    out
+}
+
+pub fn render_channel_videos_section(entries: &[FlatEntry], max: usize, more: bool) -> String {
+    render_flat_section(
+        "Channel uploads",
+        entries,
+        max,
+        more,
+        FlatKind::Video,
+        "max_channel_videos",
+        MAX_MAX_CHANNEL_VIDEOS,
+    )
+}
+
+pub fn render_playlists_section(entries: &[FlatEntry], max: usize, more: bool) -> String {
+    render_flat_section(
+        "Channel playlists",
+        entries,
+        max,
+        more,
+        FlatKind::Playlist,
+        "max_playlists",
+        MAX_MAX_PLAYLISTS,
+    )
+}
+
+fn render_flat_section(
+    title: &str,
+    entries: &[FlatEntry],
+    max: usize,
+    more: bool,
+    kind: FlatKind,
+    cap_param: &str,
+    cap_max: usize,
+) -> String {
+    let mut out = format!("\n## {title}\n\n");
+    let shown: Vec<&FlatEntry> = entries.iter().take(max).collect();
+    if shown.is_empty() {
+        out.push_str("_Nothing listed._\n");
+        return out;
+    }
+    for e in &shown {
+        match flat_entry_url(e, kind) {
+            Some(url) => {
+                let duration = e
+                    .duration_secs
+                    .map(format_timestamp)
+                    .map(|d| format!(" · `{d}`"))
+                    .unwrap_or_default();
+                let views = e
+                    .view_count
+                    .map(|v| format!(" · {} views", format_compact_number(v)))
+                    .unwrap_or_default();
+                out.push_str(&format!("- [{}]({}){}{}\n", e.title, url, duration, views));
+            }
+            None => out.push_str(&format!("- {} (no valid URL)\n", e.title)),
+        }
+    }
+    if more || entries.len() > shown.len() {
+        out.push_str(&format!(
+            "\n_Showing the first {}; more exist — raise `{cap_param}` (max {cap_max}) to see them._\n",
+            shown.len()
+        ));
+    }
+    out
+}
+
+/// Fetch the video's comments into a separate info.json. The cap travels as a
+/// clamped integer inside a flag built here; the model never supplies raw
+/// yt-dlp options. Failure is tolerated by the caller.
+async fn fetch_comments_info(
+    yt_dlp: &Path,
+    canonical_url: &str,
+    work_dir: &Path,
+    max_comments: usize,
+) -> Result<Value> {
+    let output_template = work_dir.join("comments").to_string_lossy().to_string();
+    let extractor_args =
+        format!("youtube:max_comments=all,{max_comments},{max_comments},{max_comments}");
+    let output = tokio::time::timeout(
+        Duration::from_secs(60),
+        Command::new(yt_dlp)
+            .args([
+                "--write-info-json",
+                "--write-comments",
+                "--skip-download",
+                "--no-warnings",
+                "--no-playlist",
+                "--extractor-args",
+                &extractor_args,
+                "-o",
+                &output_template,
+                "--",
+                canonical_url,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await
+    .context("yt-dlp comments timed out after 60s")?
+    .context("Failed to execute yt-dlp for comments")?;
+
+    let info_path = work_dir.join("comments.info.json");
+    if !info_path.is_file() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("yt-dlp gathered no comments: {}", stderr.trim());
+    }
+    let raw = tokio::fs::read_to_string(&info_path)
+        .await
+        .context("Failed to read comments info.json")?;
+    serde_json::from_str(&raw).context("Invalid JSON in comments info.json")
+}
+
+/// Fetch one flat tab of the video's channel, one JSON per line, at most
+/// `limit + 1` entries so the caller can tell whether more exist. The URL is
+/// built here from the validated channel id and goes behind `--`.
+async fn fetch_channel_tab(
+    yt_dlp: &Path,
+    channel_id: &str,
+    tab: &str,
+    limit: usize,
+) -> Result<Vec<FlatEntry>> {
+    let url = channel_tab_url(channel_id, tab)
+        .ok_or_else(|| anyhow::anyhow!("Invalid channel id or tab"))?;
+    let playlist_end = (limit + 1).to_string();
+    let output = tokio::time::timeout(
+        Duration::from_secs(45),
+        Command::new(yt_dlp)
+            .args([
+                "--dump-json",
+                "--flat-playlist",
+                "--playlist-end",
+                &playlist_end,
+                "--skip-download",
+                "--no-warnings",
+                "--",
+                &url,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await
+    .context("yt-dlp channel tab timed out after 45s")?
+    .context("Failed to execute yt-dlp for channel tab")?;
+
+    if !output.status.success() && output.stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("yt-dlp channel tab failed: {}", stderr.trim());
+    }
+    Ok(parse_flat_jsonl(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
 }
 
 /// Extract chapters from `info.json`.
@@ -1973,6 +2837,268 @@ And here is the benchmark chart.
             select_best_subtitle_track(&unknown_lang, &prefs),
             Some(("es".to_string(), false))
         );
+    }
+
+    #[test]
+    fn parses_comments_with_cap_and_total() {
+        let info: Value =
+            serde_json::from_str(include_str!("fixtures/info_comments.json")).unwrap();
+        let (rows, total) = parse_comments(&info, 3);
+        assert_eq!(total, 5);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].author, "Alice");
+        assert_eq!(rows[0].likes, Some(12));
+        assert_eq!(rows[0].time_text, "2 days ago");
+        assert!(!rows[0].from_uploader);
+
+        let (all, total_all) = parse_comments(&info, 100);
+        assert_eq!(total_all, 5);
+        assert_eq!(all.len(), 5);
+        assert!(all[4].from_uploader);
+
+        // The section says how much is missing and how to ask for the rest.
+        let section = render_comments_section(&rows, total, 3);
+        assert!(section.contains("3 of 5"), "section was: {section}");
+        assert!(section.contains("max_comments"), "section was: {section}");
+        let full = render_comments_section(&all, total_all, 100);
+        assert!(!full.contains("of 5"), "section was: {full}");
+    }
+
+    #[test]
+    fn parses_formats_with_cap() {
+        let info: Value =
+            serde_json::from_str(include_str!("fixtures/info_formats.json")).unwrap();
+        let (rows, total) = parse_formats(&info, 4);
+        assert_eq!(total, 6);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].format_id, "18");
+        assert_eq!(rows[0].ext, "mp4");
+        assert_eq!(rows[0].resolution.as_deref(), Some("640x360"));
+        assert!(!rows[0].video_only && !rows[0].audio_only);
+        assert!(rows[2].video_only); // 137: acodec "none"
+        assert_eq!(rows[2].size_bytes, Some(65000000));
+
+        let (all, _) = parse_formats(&info, 100);
+        assert!(all[4].audio_only); // 140: vcodec "none"
+        assert!(all[5].audio_only);
+
+        let section = render_formats_section(&rows, total);
+        assert!(section.contains("4 of 6"), "section was: {section}");
+        assert!(section.contains("max_formats"), "section was: {section}");
+        assert!(section.contains("| 18 |"), "section was: {section}");
+    }
+
+    #[test]
+    fn lists_subtitle_tracks_and_marks_translations() {
+        let info: Value =
+            serde_json::from_str(include_str!("fixtures/info_languages.json")).unwrap();
+        let tracks = list_subtitle_tracks(&info);
+        let get = |k: &str| tracks.iter().find(|t| t.key == k).expect(k);
+        assert!(!get("en").automatic && !get("en").translated);
+        assert!(!get("es-419").automatic);
+        assert!(get("en-orig").automatic && !get("en-orig").translated);
+        assert!(get("es").automatic && get("es").translated);
+        assert!(get("pt").automatic && get("pt").translated);
+
+        let section = render_languages_section(&tracks);
+        assert!(section.contains("`pt`"), "section was: {section}");
+        assert!(section.contains("lang="), "section was: {section}");
+    }
+
+    #[test]
+    fn selects_track_by_transcript_source() {
+        let info: Value =
+            serde_json::from_str(include_str!("fixtures/info_languages.json")).unwrap();
+        let prefs = vec!["es".to_string(), "en".to_string()];
+        // `best` keeps today's behaviour: a manual track in the video's own
+        // language wins.
+        assert_eq!(
+            select_track_with_source(&info, &prefs, TranscriptSource::Best),
+            Some(("en".to_string(), false))
+        );
+        assert_eq!(
+            select_track_with_source(&info, &prefs, TranscriptSource::Manual),
+            Some(("en".to_string(), false))
+        );
+        // `auto` only looks at untranslated automatic captions.
+        assert_eq!(
+            select_track_with_source(&info, &prefs, TranscriptSource::Auto),
+            Some(("en-orig".to_string(), true))
+        );
+
+        // A machine translation (tlang=) is never fetched as `auto`, and
+        // `manual` never returns an automatic caption.
+        let only_translated = serde_json::json!({
+            "subtitles": {},
+            "automatic_captions": {
+                "es": [{"ext": "json3", "url": "https://www.youtube.com/api/timedtext?v=abc&lang=en&tlang=es"}]
+            }
+        });
+        assert_eq!(
+            select_track_with_source(&only_translated, &prefs, TranscriptSource::Auto),
+            None
+        );
+        assert_eq!(
+            select_track_with_source(&only_translated, &prefs, TranscriptSource::Manual),
+            None
+        );
+
+        assert_eq!(
+            TranscriptSource::parse(Some("manual")).unwrap(),
+            TranscriptSource::Manual
+        );
+        assert_eq!(
+            TranscriptSource::parse(None).unwrap(),
+            TranscriptSource::Best
+        );
+        assert!(TranscriptSource::parse(Some("--exec")).is_err());
+    }
+
+    #[test]
+    fn parses_flat_channel_jsonl() {
+        let videos = parse_flat_jsonl(include_str!("fixtures/channel_videos.jsonl"));
+        // The non-JSON line is skipped.
+        assert_eq!(videos.len(), 3);
+        assert_eq!(videos[0].id, "abcdefghijk");
+        assert_eq!(videos[0].title, "Latest upload");
+        assert_eq!(videos[0].duration_secs, Some(612.0));
+        assert_eq!(videos[0].view_count, Some(1000));
+        assert_eq!(videos[1].url, None);
+
+        let playlists = parse_flat_jsonl(include_str!("fixtures/channel_playlists.jsonl"));
+        assert_eq!(playlists.len(), 2);
+        assert_eq!(playlists[1].id, "PLrAMPq456");
+
+        // Renderers build a safe fallback URL from a validated id.
+        assert_eq!(
+            flat_entry_url(&videos[1], FlatKind::Video).as_deref(),
+            Some("https://www.youtube.com/watch?v=lmnopqrstuv")
+        );
+        assert_eq!(
+            flat_entry_url(&playlists[1], FlatKind::Playlist).as_deref(),
+            Some("https://www.youtube.com/playlist?list=PLrAMPq456")
+        );
+        // An id that could inject options or leave YouTube is refused.
+        let evil = FlatEntry {
+            id: "--exec=id".to_string(),
+            title: "x".to_string(),
+            url: None,
+            duration_secs: None,
+            view_count: None,
+        };
+        assert_eq!(flat_entry_url(&evil, FlatKind::Video), None);
+        // A URL coming from yt-dlp output is only trusted on YouTube hosts.
+        let foreign = FlatEntry {
+            id: "lmnopqrstuv".to_string(),
+            title: "x".to_string(),
+            url: Some("https://evil.example.com/watch?v=lmnopqrstuv".to_string()),
+            duration_secs: None,
+            view_count: None,
+        };
+        assert_eq!(
+            flat_entry_url(&foreign, FlatKind::Video).as_deref(),
+            Some("https://www.youtube.com/watch?v=lmnopqrstuv")
+        );
+    }
+
+    #[test]
+    fn flat_sections_note_when_capped() {
+        let videos = parse_flat_jsonl(include_str!("fixtures/channel_videos.jsonl"));
+        let section = render_channel_videos_section(&videos, 2, true);
+        assert!(section.contains("Latest upload"), "section was: {section}");
+        assert!(!section.contains("Oldest upload"), "section was: {section}");
+        assert!(
+            section.contains("max_channel_videos"),
+            "section was: {section}"
+        );
+
+        let playlists = parse_flat_jsonl(include_str!("fixtures/channel_playlists.jsonl"));
+        let section = render_playlists_section(&playlists, 10, false);
+        assert!(section.contains("Series: ESP32"), "section was: {section}");
+        assert!(section.contains("playlist?list=PLrAMPq123"));
+        assert!(
+            !section.contains("max_playlists"),
+            "section was: {section}"
+        );
+    }
+
+    #[test]
+    fn extracts_and_validates_channel_id() {
+        let info: Value =
+            serde_json::from_str(include_str!("fixtures/info_comments.json")).unwrap();
+        assert_eq!(
+            channel_id_from_info(&info).as_deref(),
+            Some("UCabcdefghijklmnopqrstuv")
+        );
+        let from_url = serde_json::json!({
+            "channel_url": "https://www.youtube.com/channel/UCabcdefghijklmnopqrstuv"
+        });
+        assert_eq!(
+            channel_id_from_info(&from_url).as_deref(),
+            Some("UCabcdefghijklmnopqrstuv")
+        );
+        assert_eq!(
+            channel_id_from_info(&serde_json::json!({"channel_id": "--exec=id"})),
+            None
+        );
+        assert_eq!(
+            channel_id_from_info(&serde_json::json!({
+                "channel_url": "https://evil.example.com/channel/UCabc"
+            })),
+            None
+        );
+
+        assert_eq!(
+            channel_tab_url("UCabc", "videos").as_deref(),
+            Some("https://www.youtube.com/channel/UCabc/videos")
+        );
+        assert_eq!(
+            channel_tab_url("UCabc", "playlists").as_deref(),
+            Some("https://www.youtube.com/channel/UCabc/playlists")
+        );
+        assert_eq!(channel_tab_url("--exec", "videos"), None);
+        assert_eq!(channel_tab_url("UCabc", "--exec"), None);
+    }
+
+    #[test]
+    fn parses_inspect_options_from_args_with_clamps() {
+        let opts = InspectOptions::from_args(&serde_json::json!({})).unwrap();
+        assert_eq!(opts, InspectOptions::default());
+        assert_eq!(opts.transcript_source, TranscriptSource::Best);
+        assert!(!opts.list_languages);
+        assert!(!opts.include_comments);
+        assert!(!opts.include_channel_videos);
+        assert!(!opts.include_playlists);
+        assert!(!opts.include_formats);
+
+        let opts = InspectOptions::from_args(&serde_json::json!({
+            "transcript_source": "auto",
+            "list_languages": true,
+            "include_comments": true,
+            "max_comments": 5000,
+            "include_channel_videos": true,
+            "max_channel_videos": 0,
+            "include_playlists": true,
+            "max_playlists": 7,
+            "include_formats": true,
+            "max_formats": 3
+        }))
+        .unwrap();
+        assert_eq!(opts.transcript_source, TranscriptSource::Auto);
+        assert!(opts.list_languages);
+        assert!(opts.include_comments);
+        assert!(opts.include_channel_videos);
+        assert!(opts.include_playlists);
+        assert!(opts.include_formats);
+        assert_eq!(opts.max_comments, MAX_MAX_COMMENTS);
+        assert_eq!(opts.max_channel_videos, 1);
+        assert_eq!(opts.max_playlists, 7);
+        assert_eq!(opts.max_formats, 3);
+
+        assert!(InspectOptions::from_args(&serde_json::json!({
+            "transcript_source": "--exec"
+        }))
+        .is_err());
     }
 
     #[tokio::test]
