@@ -893,6 +893,16 @@ impl Agent {
         // The closing todo note is worth one extra call, not a loop: a model
         // that answers twice with the same open list closes the turn.
         let mut todo_close_note_sent = false;
+        // Set when the closing note has just been pushed: the NEXT provider
+        // call is the model's reaction to it, and that call's text is held
+        // back until its tool calls are known (encargo 265). The history
+        // length right after the note tells a reaction call from one that
+        // answers something injected in between.
+        let mut close_reaction_pending = false;
+        let mut close_note_history_len = 0usize;
+        // Set when a reaction that only touched the list has run its tools:
+        // the turn closes after that batch, with the first answer final.
+        let mut closed_after_list_only_reaction = false;
         // The same, for a child that is concluding without having looked at
         // anything. One call, once.
         let mut read_first_note_sent = false;
@@ -1366,18 +1376,33 @@ impl Agent {
                 }
                 self.set_state(AgentState::Processing).await?;
                 self.trace_request(&input);
+                // The call about to run is the reaction to the closing note
+                // only while nothing else reached the history after the note:
+                // a steer or a reminder injected in between is what this call
+                // answers, and its text shows as always.
+                let is_close_reaction =
+                    close_reaction_pending && self.history.len() == close_note_history_len;
+                if close_reaction_pending && !is_close_reaction {
+                    close_reaction_pending = false;
+                }
                 call_index += 1;
                 // Where one generation ends, said out loud: the surfaces close
                 // what they are showing before the first chunk of this call
-                // arrives, so two generations never share a message.
-                let _ = self
-                    .event_tx
-                    .send(AgentMessage::NewGeneration {
-                        round: call_index as u32,
-                        discards_previous,
-                    })
-                    .await;
-                discards_previous = false;
+                // arrives, so two generations never share a message. A reaction
+                // call (encargo 265) does not say it here: its text is held back
+                // until its tool calls are known, and a generation that ends up
+                // hidden must never open a bubble of its own. The notice is said
+                // at the decision point below, only when the text goes out.
+                if !is_close_reaction {
+                    let _ = self
+                        .event_tx
+                        .send(AgentMessage::NewGeneration {
+                            round: call_index as u32,
+                            discards_previous,
+                        })
+                        .await;
+                    discards_previous = false;
+                }
                 let call_cancel = self.turn_token.child_token();
                 let mut rx = self
                     .main_provider
@@ -1387,6 +1412,10 @@ impl Agent {
                 // iteration (see `CallRecord`).
                 let mut record = CallRecord::new(call_index, native);
                 let mut full_response = String::new();
+                // The reaction call's stream messages, held back until its
+                // tool calls are known: text that only answers the closing
+                // note again must never reach the screen (encargo 265).
+                let mut deferred_chunks: Vec<AgentMessage> = Vec::new();
                 let mut full_thinking = String::new();
                 // Order matters for the diagnostic: "reasoned, then wrote" is a
                 // different story from "wrote, then went back to reasoning".
@@ -1619,7 +1648,9 @@ impl Agent {
                                     &mut full_thinking,
                                     &mut saw_text_after_reasoning,
                                 );
-                                if self.event_tx.send(msg).await.is_err() {
+                                if is_close_reaction {
+                                    deferred_chunks.push(msg);
+                                } else if self.event_tx.send(msg).await.is_err() {
                                     self.host_rx = host_rx;
                                     return Ok(());
                                 }
@@ -1673,7 +1704,9 @@ impl Agent {
                                     &mut full_thinking,
                                     &mut saw_text_after_reasoning,
                                 );
-                                if self.event_tx.send(msg).await.is_err() {
+                                if is_close_reaction {
+                                    deferred_chunks.push(msg);
+                                } else if self.event_tx.send(msg).await.is_err() {
                                     self.host_rx = host_rx;
                                     return Ok(());
                                 }
@@ -2221,6 +2254,24 @@ impl Agent {
                 // the turn WITHOUT a completion event: a pause is not a report,
                 // and a deliberate close is never a completion.
                 if self.turn_pause_reason.is_some() || self.turn_aborted_by_lifetime {
+                    // What the transcript keeps must have been on screen: a
+                    // reaction's held text goes out with the partial it
+                    // belongs to (encargo 265), under its own generation notice
+                    // so it opens its own bubble instead of gluing onto the
+                    // answer it follows.
+                    if is_close_reaction {
+                        let _ = self
+                            .event_tx
+                            .send(AgentMessage::NewGeneration {
+                                round: call_index as u32,
+                                discards_previous,
+                            })
+                            .await;
+                        // The turn ends here, so the flag dies with it.
+                    }
+                    for msg in deferred_chunks.drain(..) {
+                        let _ = self.event_tx.send(msg).await;
+                    }
                     if !full_response.trim().is_empty() || !full_thinking.trim().is_empty() {
                         let ts = now_ts();
                         let visible = strip_model_internal_blocks(&full_response);
@@ -2259,6 +2310,12 @@ impl Agent {
                 }
 
                 if self.cancel.is_cancelled() {
+                    // A reaction's held text is NOT flushed here (encargo 265):
+                    // the person just pressed stop, and the host tears its stream
+                    // down on its own, so late chunks would open a bubble for a
+                    // dead turn. The partial is kept on disk with its stop mark,
+                    // which is where a stop is read back from.
+                    deferred_chunks.clear();
                     // Clear any active goal on cancel (Esc stops the Goal Mode loop).
                     self.clear_active_goal();
                     // A reject/steer cancels the turn → the skills loaded this turn are a wrong fit.
@@ -2380,6 +2437,24 @@ impl Agent {
                 // text may be truncated mid-tool-call), and re-enter the loop —
                 // the iteration top injects the steer as the next user message.
                 if self.steer_pending.is_some() {
+                    // What the transcript keeps must have been on screen: a
+                    // reaction's held text goes out with the partial it
+                    // belongs to (encargo 265), under its own generation notice
+                    // so it opens its own bubble instead of gluing onto the
+                    // answer it follows. The turn goes on, so the text is seen.
+                    if is_close_reaction {
+                        let _ = self
+                            .event_tx
+                            .send(AgentMessage::NewGeneration {
+                                round: call_index as u32,
+                                discards_previous,
+                            })
+                            .await;
+                        discards_previous = false;
+                    }
+                    for msg in deferred_chunks.drain(..) {
+                        let _ = self.event_tx.send(msg).await;
+                    }
                     if !full_response.trim().is_empty() || !full_thinking.trim().is_empty() {
                         let ts = now_ts();
                         let steered_content =
@@ -2590,6 +2665,53 @@ impl Agent {
                         call
                     })
                     .collect();
+                // Encargo 265: the call that answers the closing note keeps its
+                // text back until its tool calls are known. A reaction that
+                // only answers again, or that only touches the list, never
+                // reaches the screen, the session or a sub-agent's report: the
+                // first answer stays the final one. Real work shows its text as
+                // always. The reply stays on the wire either way, so the history
+                // the provider gets next keeps its alternation.
+                close_reaction_pending = false;
+                let mut hide_close_reaction = false;
+                let mut close_after_list_only = false;
+                if is_close_reaction {
+                    // An unknown name counts as real work: when in doubt, show.
+                    let only_list_tools = !tool_calls.is_empty()
+                        && tool_calls.iter().all(|call| {
+                            tool_type_from_name(&call.name)
+                                .map(|tool| todo_reminder::touches_the_list(&tool))
+                                .unwrap_or(false)
+                        });
+                    if tool_calls.is_empty() || only_list_tools {
+                        hide_close_reaction = true;
+                        close_after_list_only = only_list_tools;
+                        deferred_chunks.clear();
+                        // Nothing of this generation reached the screen, so
+                        // there is no discarded reply for the next one to
+                        // replace.
+                        discards_previous = false;
+                    } else {
+                        // Real work: the held text goes out now, ahead of the
+                        // tool events, in the order it was written. The
+                        // generation notice goes first, so the text opens its
+                        // own bubble instead of gluing onto the answer it
+                        // follows.
+                        let _ = self
+                            .event_tx
+                            .send(AgentMessage::NewGeneration {
+                                round: call_index as u32,
+                                discards_previous,
+                            })
+                            .await;
+                        discards_previous = false;
+                        for msg in deferred_chunks.drain(..) {
+                            if self.event_tx.send(msg).await.is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
                 let visible_response = strip_model_internal_blocks(&full_response);
                 let internal_only = is_model_internal_only_response(&visible_response);
                 // Stronger evidence than any guess about intent: the model
@@ -2600,8 +2722,10 @@ impl Agent {
                 // Lote 226 — the provider returned nothing at all: no text, no
                 // reasoning, no call. A sub-agent's report was then empty and
                 // its card read as a success. Ask again, twice, with a pause
-                // between; only a third empty answer is believed.
+                // between; only a third empty answer is believed. Not for a
+                // hidden reaction (encargo 265): its first answer is the report.
                 if self.is_subagent
+                    && !hide_close_reaction
                     && tool_calls.is_empty()
                     && effective_native_calls.is_empty()
                     // A nameless native call is not an empty reply: the nudge
@@ -2630,7 +2754,10 @@ impl Agent {
                     .await;
                     continue;
                 }
+                // A hidden reaction (encargo 265) is not nudged either: the
+                // turn closes with the first answer as the final one.
                 if tool_calls.is_empty()
+                    && !hide_close_reaction
                     && (internal_only || malformed_tool_call || nameless_native_call)
                     // A nameless call came with no text at all in the live probe,
                     // so it must not wait for visible content the way prose does.
@@ -2710,8 +2837,11 @@ impl Agent {
                 // Hoisted above the write because the entry's `kind` depends on
                 // it: a reply cut by the output limit is toolless but NOT the
                 // last word of the turn. Read once so the mark and the
-                // continuation below can never disagree about that.
-                let will_continue_after_truncation = should_continue_after_truncation(
+                // continuation below can never disagree about that. A hidden
+                // reaction (encargo 265) is never continued: the turn closes
+                // with the first answer as the final one.
+                let will_continue_after_truncation = !hide_close_reaction
+                    && should_continue_after_truncation(
                     last_finish_reason.as_deref(),
                     !tool_calls.is_empty(),
                     full_response.trim().is_empty(),
@@ -2736,29 +2866,34 @@ impl Agent {
                 } else {
                     canonical_response.clone()
                 };
-                let _ = self.append_session_entry(&SessionEntry::Assistant {
-                    content: transcript_response,
-                    thinking: thinking_opt.clone(),
-                    ts,
-                    input_tokens: (last_call_input_tokens > 0).then_some(last_call_input_tokens),
-                    output_tokens: (last_call_output_tokens > 0).then_some(last_call_output_tokens),
-                    model: self.model_name.clone(),
-                    provider: self.provider_id.clone(),
-                    // A research run writes one of these per batch of tool
-                    // calls; only the toolless last one is the report. The
-                    // output-limit stub keeps a kind of its own so each surface
-                    // can word it, instead of showing the English the model
-                    // needs.
-                    kind: if output_limit_cut {
-                        Some(crate::session::TURN_CUT_OUTPUT_LIMIT_KIND.to_string())
-                    } else {
-                        assistant_message_kind(
-                            self.is_research_turn(),
-                            !tool_calls.is_empty(),
-                            will_continue_after_truncation,
-                        )
-                    },
-                });
+                // Encargo 265: a hidden reaction leaves no row in the
+                // transcript — not on screen, not on disk — but it stays on
+                // the wire below, where the next request needs it.
+                if !hide_close_reaction {
+                    let _ = self.append_session_entry(&SessionEntry::Assistant {
+                        content: transcript_response,
+                        thinking: thinking_opt.clone(),
+                        ts,
+                        input_tokens: (last_call_input_tokens > 0).then_some(last_call_input_tokens),
+                        output_tokens: (last_call_output_tokens > 0).then_some(last_call_output_tokens),
+                        model: self.model_name.clone(),
+                        provider: self.provider_id.clone(),
+                        // A research run writes one of these per batch of tool
+                        // calls; only the toolless last one is the report. The
+                        // output-limit stub keeps a kind of its own so each surface
+                        // can word it, instead of showing the English the model
+                        // needs.
+                        kind: if output_limit_cut {
+                            Some(crate::session::TURN_CUT_OUTPUT_LIMIT_KIND.to_string())
+                        } else {
+                            assistant_message_kind(
+                                self.is_research_turn(),
+                                !tool_calls.is_empty(),
+                                will_continue_after_truncation,
+                            )
+                        },
+                    });
+                }
                 let mut history_msg = ChatMessage::text("assistant", &canonical_response);
                 history_msg.thinking = thinking_opt;
                 history_msg.reasoning_trace = iteration_reasoning.clone();
@@ -2907,6 +3042,11 @@ impl Agent {
                             if native {
                                 self.native_turn_tail.push(ChatMessage::text("user", &note));
                             }
+                            // The next call is the model's reaction to this
+                            // note; its text is held back until its tool calls
+                            // are known (encargo 265).
+                            close_reaction_pending = true;
+                            close_note_history_len = self.history.len();
                             continue;
                         }
                     }
@@ -2954,7 +3094,11 @@ impl Agent {
                         self.session.base_dir(),
                         self.session.session_id(),
                     );
+                    // A hidden reaction (encargo 265) is not reflected on:
+                    // its text never reached the person, so it cannot be the
+                    // answer a proposal is learned from.
                     let qualifies = self.config.skills_enabled
+                        && !hide_close_reaction
                         && skill_reflection_should_run(
                             !self.skills_used_this_turn.is_empty(),
                             self.oracle_used_this_turn,
@@ -4652,6 +4796,27 @@ impl Agent {
 
                 // 9. Post model turn hook
                 let _force = self.capture_post_model_turn_reminders().await;
+
+                // Encargo 265: a reaction that only touched the list has had
+                // its one call. The turn closes here instead of buying another
+                // generation whose answer would be a second final message.
+                // Anything that arrived while the list moved keeps the turn
+                // alive, exactly as the ordinary close does.
+                if close_after_list_only {
+                    self.drain_host_reminders();
+                    let queued = self.deliver_boxed_injections(true).await;
+                    if !self.pending_user_reminders.is_empty()
+                        || queued
+                        || self.wait_for_background_injection(false).await
+                        || self.drain_durable_events().wakeable > 0
+                    {
+                        // Somebody wrote while the list moved: the next call
+                        // reads it, and the turn goes on normally.
+                    } else {
+                        closed_after_list_only_reaction = true;
+                        break 'turn;
+                    }
+                }
             } // end for _iter
 
             // A repetition stop already told the person why the turn ended and
@@ -4688,6 +4853,43 @@ impl Agent {
                         finish_reason: last_finish_reason.clone(),
                     })
                     .await;
+                return Ok(());
+            }
+
+            // Encargo 265: the turn closed after a reaction that only touched
+            // the list. It ends like any clean close — completion event, idle —
+            // with the first answer as the final message on screen and on disk.
+            // The skill reflection and the goal check of the ordinary close are
+            // skipped: this turn's last word was the first answer, and a goal
+            // still active is judged at the next close.
+            if closed_after_list_only_reaction {
+                let _ = self
+                    .event_tx
+                    .send(AgentMessage::ResponseComplete {
+                        tokens_used: total_input_tokens + total_output_tokens,
+                        duration_ms: total_duration_ms.max(elapsed_ms_u64(loop_started)),
+                        estimated_context_tokens: self.estimated_context_tokens_now(None),
+                        max_context_tokens: self.compaction_config.max_context_tokens,
+                        compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
+                        last_input_tokens: last_call_input_tokens,
+                        last_output_tokens: last_call_output_tokens,
+                        estimated_prompt_tokens: last_call_estimated_prompt_tokens,
+                        turn_input_tokens: total_input_tokens as u64,
+                        turn_output_tokens: total_output_tokens as u64,
+                        turn_cached_input_tokens: if cache_split_missing {
+                            None
+                        } else {
+                            turn_cached_input_tokens
+                        },
+                        turn_cache_write_input_tokens: if cache_write_missing {
+                            None
+                        } else {
+                            turn_cache_write_input_tokens
+                        },
+                        finish_reason: last_finish_reason.clone(),
+                    })
+                    .await;
+                let _ = self.set_state(AgentState::Idle).await;
                 return Ok(());
             }
 
@@ -8092,6 +8294,423 @@ pub(crate) mod native_loop_tests {
                 .any(|message| message.content.contains("todo item(s) still open")),
             "plan mode is not asked to finish the open items"
         );
+    }
+
+    /// The events a turn emits, stacked for a test to read once the agent is
+    /// dropped and the channel closes.
+    struct EventLog {
+        collected: Arc<Mutex<Vec<AgentMessage>>>,
+        sink: tokio::task::JoinHandle<()>,
+    }
+
+    impl EventLog {
+        fn channel() -> (mpsc::Sender<AgentMessage>, Self) {
+            let (tx, mut rx) = mpsc::channel(256);
+            let collected = Arc::new(Mutex::new(Vec::new()));
+            let sink = {
+                let collected = Arc::clone(&collected);
+                tokio::spawn(async move {
+                    while let Some(message) = rx.recv().await {
+                        collected.lock().unwrap().push(message);
+                    }
+                })
+            };
+            (tx, Self { collected, sink })
+        }
+
+        /// Waits for the channel to close and returns everything emitted.
+        async fn finish(self) -> Vec<AgentMessage> {
+            let _ = self.sink.await;
+            std::mem::take(&mut *self.collected.lock().unwrap())
+        }
+    }
+
+    /// Every visible word the turn streamed, concatenated: a chunk boundary
+    /// must never decide what a test sees.
+    fn streamed_text(events: &[AgentMessage]) -> String {
+        events
+            .iter()
+            .filter_map(|message| match message {
+                AgentMessage::ResponseChunk(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The work batch every closing-note test opens with: the list is created
+    /// and left open, and a file is read, so the run counts as work.
+    fn work_batch(target: &std::path::Path) -> Vec<StreamEvent> {
+        vec![
+            StreamEvent::ToolCalls(vec![
+                NativeToolCall {
+                    id: "create".into(),
+                    name: "todo_create".into(),
+                    arguments: serde_json::json!({"items": [{"title": "uno"}, {"title": "dos"}]}),
+                },
+                NativeToolCall {
+                    id: "read".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": target.display().to_string()}),
+                },
+            ]),
+            done(),
+        ]
+    }
+
+    fn closing_note_agent(
+        provider: Arc<ScriptedProvider>,
+        dir: &tempfile::TempDir,
+        session: &str,
+        event_tx: mpsc::Sender<AgentMessage>,
+    ) -> Agent {
+        AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(session.into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds")
+    }
+
+    /// The assistant texts saved on disk, and the usage rows next to them.
+    fn saved_transcript(dir: &tempfile::TempDir, session: &str) -> (Vec<String>, usize) {
+        let path = crate::session::session_file_path(dir.path(), session);
+        let entries = crate::session::load_entries_from_path(&path).unwrap();
+        let texts = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                SessionEntry::Assistant { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        let usages = entries
+            .iter()
+            .filter(|entry| matches!(entry, SessionEntry::LlmCallUsage { .. }))
+            .count();
+        (texts, usages)
+    }
+
+    /// Encargo 265, case one: the note buys its call and the model answers it
+    /// with only text — the duplicate summary. That answer must not reach the
+    /// screen or the session: the first answer stays the final one. The call
+    /// still happened, so its tokens are counted and its reply stays on the
+    /// wire, where the next turn needs a valid alternation.
+    #[tokio::test]
+    async fn a_closing_note_answered_with_only_text_keeps_the_first_answer_final() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("work.txt");
+        std::fs::write(&target, "body").unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            work_batch(&target),
+            vec![StreamEvent::Token {
+                content: "primera respuesta".into(),
+            }, done()],
+            vec![StreamEvent::Token {
+                content: "quedan dos sin completar".into(),
+            }, done()],
+        ]));
+        let (event_tx, log) = EventLog::channel();
+        let mut agent =
+            closing_note_agent(provider.clone(), &dir, "close-text-only", event_tx);
+        agent
+            .run_with_images("hazlo".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        // The note still bought its call, and the model read it.
+        {
+            let inputs = provider.inputs.lock().unwrap();
+            assert_eq!(inputs.len(), 3, "work, answer and the reaction, no more");
+            assert!(
+                inputs[2]
+                    .messages
+                    .iter()
+                    .any(|m| m.content.contains("todo item(s) still open")),
+                "the reaction call was made with the note in front of the model"
+            );
+        }
+        // The reply stays on the wire: the next turn must find a valid
+        // alternation, note included.
+        {
+            let history = &agent.history;
+            let n = history.len();
+            assert!(n >= 2, "the note and its answer are on the wire");
+            assert_eq!(history[n - 2].role, "user", "the note is the last user turn");
+            assert!(history[n - 2].content.contains("todo item(s) still open"));
+            assert_eq!(history[n - 1].role, "assistant");
+            assert!(
+                history[n - 1].content.contains("quedan dos sin completar"),
+                "the hidden reply stays on the wire: {:?}",
+                history[n - 1].content
+            );
+        }
+        drop(agent);
+        let events = log.finish().await;
+
+        let text = streamed_text(&events);
+        assert!(
+            text.contains("primera respuesta"),
+            "the first answer streamed: {text:?}"
+        );
+        assert!(
+            !text.contains("quedan dos"),
+            "the reaction's text never reached the screen: {text:?}"
+        );
+        // The suppressed call is still billed: one usage per call, and the
+        // turn total counts all three.
+        let usages = events
+            .iter()
+            .filter(|m| matches!(m, AgentMessage::LlmCallUsage { .. }))
+            .count();
+        assert_eq!(usages, 3, "every call reports its usage, hidden or not");
+        let turn_output = events
+            .iter()
+            .find_map(|m| match m {
+                AgentMessage::ResponseComplete {
+                    turn_output_tokens,
+                    ..
+                } => Some(*turn_output_tokens),
+                _ => None,
+            })
+            .expect("the turn completes");
+        assert_eq!(
+            turn_output, 3,
+            "the hidden call's tokens are in the turn total"
+        );
+
+        let (texts, usage_rows) = saved_transcript(&dir, "close-text-only");
+        assert!(
+            texts.iter().any(|c| c.contains("primera respuesta")),
+            "the first answer is on disk: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|c| c.contains("quedan dos")),
+            "the reaction is not on disk: {texts:?}"
+        );
+        assert_eq!(usage_rows, 3, "the hidden call's cost is on disk too");
+    }
+
+    /// Encargo 265, case two: the reaction only touches the list. The tools
+    /// really run — the list moves — but no second message is shown or saved,
+    /// and the turn closes right there instead of buying another generation
+    /// whose answer would be that second message.
+    #[tokio::test]
+    async fn a_closing_note_answered_touching_only_the_list_closes_without_a_second_message() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("work.txt");
+        std::fs::write(&target, "body").unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            work_batch(&target),
+            vec![StreamEvent::Token {
+                content: "primera respuesta".into(),
+            }, done()],
+            vec![
+                StreamEvent::Token {
+                    content: "marco la que hice".into(),
+                },
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "complete".into(),
+                    name: "todo_complete".into(),
+                    arguments: serde_json::json!({"item_ids": [1]}),
+                }]),
+                done(),
+            ],
+        ]));
+        let (event_tx, log) = EventLog::channel();
+        let mut agent =
+            closing_note_agent(provider.clone(), &dir, "close-list-only", event_tx);
+        agent
+            .run_with_images("hazlo".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        // The list really moved: the reaction's call ran.
+        assert_eq!(
+            agent.todo_list.read()[0].status,
+            crate::todo::TodoStatus::Done,
+            "the list call executed"
+        );
+        // No fourth call: the turn closed after the list moved, instead of
+        // buying a generation whose answer would be the second message.
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            3,
+            "no generation after the list moved"
+        );
+        drop(agent);
+        let events = log.finish().await;
+
+        let text = streamed_text(&events);
+        assert!(text.contains("primera respuesta"), "{text:?}");
+        assert!(
+            !text.contains("marco la que hice"),
+            "the reaction's text is not shown: {text:?}"
+        );
+        assert!(
+            events.iter().any(|m| matches!(
+                m,
+                AgentMessage::ToolRequest { tool_name, .. } if tool_name == "todo_complete"
+            )),
+            "the list call is visible as the tool activity it is"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|m| matches!(m, AgentMessage::ResponseComplete { .. })),
+            "the turn completes"
+        );
+
+        let (texts, usage_rows) = saved_transcript(&dir, "close-list-only");
+        assert!(
+            !texts.iter().any(|c| c.contains("marco la que hice")),
+            "the reaction is not on disk: {texts:?}"
+        );
+        assert_eq!(usage_rows, 3, "the reaction call is billed");
+    }
+
+    /// Encargo 265, case three: the reaction resumes real work. Its text shows
+    /// as always — held back only until the call's tools are known, so it can
+    /// never appear and then be erased — and the turn goes on normally.
+    #[tokio::test]
+    async fn a_closing_note_answered_with_real_work_shows_its_text_and_continues() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+        std::fs::write(&first, "body").unwrap();
+        std::fs::write(&second, "body").unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            work_batch(&first),
+            vec![StreamEvent::Token {
+                content: "primera respuesta".into(),
+            }, done()],
+            vec![
+                StreamEvent::Token {
+                    content: "sigo con el segundo fichero".into(),
+                },
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "read-two".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": second.display().to_string()}),
+                }]),
+                done(),
+            ],
+            vec![StreamEvent::Token {
+                content: "respuesta final de verdad".into(),
+            }, done()],
+        ]));
+        let (event_tx, log) = EventLog::channel();
+        let mut agent =
+            closing_note_agent(provider.clone(), &dir, "close-real-work", event_tx);
+        agent
+            .run_with_images("hazlo".into(), vec![])
+            .await
+            .expect("turn completes");
+        drop(agent);
+        let events = log.finish().await;
+
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            4,
+            "the reaction's work bought its follow-up call"
+        );
+        let text = streamed_text(&events);
+        assert!(
+            text.contains("sigo con el segundo fichero"),
+            "real work shows its text: {text:?}"
+        );
+        assert!(
+            text.contains("respuesta final de verdad"),
+            "the turn goes on normally: {text:?}"
+        );
+        let (texts, _) = saved_transcript(&dir, "close-real-work");
+        assert!(
+            texts.iter().any(|c| c.contains("sigo con el segundo fichero")),
+            "the reaction's text is saved like any other: {texts:?}"
+        );
+    }
+
+    /// Encargo 265, the saved session: after a reload the first answer is
+    /// still the final one on screen, and the wire the next turn sends keeps
+    /// the note and the hidden reply in a valid alternation.
+    #[tokio::test]
+    async fn a_reloaded_session_keeps_the_first_answer_final_and_the_wire_valid() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("work.txt");
+        std::fs::write(&target, "body").unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            work_batch(&target),
+            vec![StreamEvent::Token {
+                content: "primera respuesta".into(),
+            }, done()],
+            vec![StreamEvent::Token {
+                content: "quedan dos sin completar".into(),
+            }, done()],
+        ]));
+        let (event_tx, log) = EventLog::channel();
+        let mut first_turn =
+            closing_note_agent(provider.clone(), &dir, "close-reload", event_tx);
+        first_turn
+            .run_with_images("hazlo".into(), vec![])
+            .await
+            .expect("first turn completes");
+        drop(first_turn);
+        let _ = log.finish().await;
+
+        // The display form on disk: one answer, not two.
+        let (_, messages) = crate::session::load_protocol_session(dir.path(), "close-reload")
+            .unwrap()
+            .expect("the session is on disk");
+        let displayed: String = messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            displayed.contains("primera respuesta"),
+            "the first answer survives the reload: {displayed:?}"
+        );
+        assert!(
+            !displayed.contains("quedan dos"),
+            "the reload shows no second answer: {displayed:?}"
+        );
+
+        // A fresh agent over the same session: the next turn's wire keeps the
+        // note and the hidden reply, in a valid alternation.
+        provider.push_script(vec![
+            StreamEvent::Token {
+                content: "tras recargar".into(),
+            },
+            done(),
+        ]);
+        let (event_tx, log) = EventLog::channel();
+        let mut second_turn =
+            closing_note_agent(provider.clone(), &dir, "close-reload", event_tx);
+        second_turn
+            .run_with_images("sigue".into(), vec![])
+            .await
+            .expect("second turn completes");
+        drop(second_turn);
+        let _ = log.finish().await;
+
+        let inputs = provider.inputs.lock().unwrap();
+        let last = inputs.last().expect("the second turn called the provider");
+        let n = last.messages.len();
+        assert!(n >= 2, "the wire carries the conversation: {last:?}");
+        assert_eq!(
+            last.messages[n - 2].role, "assistant",
+            "the hidden reply is on the reloaded wire"
+        );
+        assert!(
+            last.messages[n - 2].content.contains("quedan dos sin completar"),
+            "{:?}",
+            last.messages[n - 2].content
+        );
+        assert_eq!(
+            last.messages[n - 1].role, "user",
+            "the new message follows it: no two user turns in a row"
+        );
+        assert!(last.messages[n - 1].content.contains("sigue"));
     }
 
     /// Runs `body` on its own current-thread runtime and returns what was
