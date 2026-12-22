@@ -198,23 +198,7 @@ pub fn probe() -> JailStatus {
         "/usr/bin/bash"
     };
     match std::process::Command::new("bwrap")
-        .args([
-            "--die-with-parent",
-            "--unshare-user-try",
-            "--unshare-ipc",
-            "--unshare-uts",
-            "--unshare-cgroup-try",
-            "--ro-bind",
-            "/",
-            "/",
-            "--dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "--",
-        ])
-        .arg(shell)
-        .args(["-c", "true"])
+        .args(probe_jail_argv(shell))
         .output()
     {
         Ok(output) if output.status.success() => JailStatus::Ready,
@@ -228,6 +212,39 @@ pub fn probe() -> JailStatus {
         }
         Err(error) => JailStatus::CannotStart(error.to_string()),
     }
+}
+
+/// The argv of the probe jail.
+///
+/// Deliberately WITHOUT `--unshare-pid` (lote 264): the PID namespace is
+/// best-effort — `blazer_common::sandbox::pid_namespace_supported` decides
+/// once per process whether the preamble asks for it — so a machine that
+/// refuses it (a container where a fresh /proc cannot be mounted) still gets
+/// a working jail and must answer `Ready` here, not `CannotStart`. Marking
+/// that machine broken would run `auto` with no cage at all, which is worse
+/// than a cage that shares the process view.
+fn probe_jail_argv(shell: &str) -> Vec<String> {
+    [
+        "--die-with-parent",
+        "--unshare-user-try",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--unshare-cgroup-try",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--",
+        shell,
+        "-c",
+        "true",
+    ]
+    .iter()
+    .map(|arg| arg.to_string())
+    .collect()
 }
 
 /// The one reading of `BLAZER_AUTO_JAIL`: off, `0` or `false` — anything else
@@ -1364,6 +1381,249 @@ mod tests {
         assert!(
             workspace.join("dentro.txt").exists(),
             "a write inside the folder must work: {clean}"
+        );
+    }
+
+    // --- Lote 264: the jail's own PID namespace, and stopping ------------- //
+
+    /// Lote 264: the probe jail never asks for the PID namespace. A machine
+    /// that refuses one must still come up `Ready` — the isolation is
+    /// best-effort and decided in `blazer_common::sandbox`, not here; marking
+    /// that machine broken would run `auto` with no cage at all.
+    #[test]
+    fn the_probe_jail_does_not_depend_on_a_pid_namespace() {
+        let argv = probe_jail_argv("/bin/bash");
+        assert!(
+            !argv.iter().any(|arg| arg == "--unshare-pid"),
+            "a machine without a PID namespace must not be marked a broken jail: {argv:?}"
+        );
+        assert!(
+            argv.windows(2).any(|w| w[0] == "--proc" && w[1] == "/proc"),
+            "the probe still mounts a fresh /proc: {argv:?}"
+        );
+    }
+
+    /// Every host PID whose argv[0] is `token`. A PID written from inside the
+    /// jail is a namespace PID the host cannot check (lote 264), so a test
+    /// that has to see a jailed process from outside names it with `exec -a`
+    /// and looks for the token here. Only ever used on processes the test
+    /// itself started.
+    #[cfg(target_os = "linux")]
+    fn pids_with_argv0(token: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            if cmdline.split(|byte| *byte == 0).next() == Some(token.as_bytes()) {
+                out.push(pid);
+            }
+        }
+        out
+    }
+
+    /// Whether a PID namespace is there to test. Where the machine refuses
+    /// one, the jail runs as it did before (with a warning in the log) and
+    /// there is no new isolation to prove.
+    #[cfg(target_os = "linux")]
+    fn skips_without_pid_namespace() -> bool {
+        if blazer_common::sandbox::pid_namespace_supported() {
+            return false;
+        }
+        eprintln!(
+            "skipped: this machine refuses a PID namespace inside the jail, so the jail runs \
+             as it did before and there is no process isolation to test."
+        );
+        true
+    }
+
+    /// Polls until `token` names no process, up to `rounds` × 20 ms.
+    #[cfg(target_os = "linux")]
+    async fn wait_until_token_gone(token: &str, rounds: usize) -> Vec<u32> {
+        let mut left = pids_with_argv0(token);
+        for _ in 0..rounds {
+            if left.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            left = pids_with_argv0(token);
+        }
+        left
+    }
+
+    /// Lote 264: with the jail's own PID namespace, cutting a jailed command
+    /// at its budget must still take everything it started. The stop signals
+    /// the bwrap process from the host, and the namespace takes its whole
+    /// tree down with it. The witness is a token in argv[0], because a PID
+    /// written from inside the jail is not one the host can check.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_jailed_command_cut_at_its_budget_takes_its_whole_tree() {
+        if skips_without_bwrap() || skips_without_pid_namespace() {
+            return;
+        }
+        let (_tmp, home) = fixture();
+        let executor = executor(PermissionMode::BypassPermissions, &home);
+        let token = format!("blazer-jail-budget-{}", std::process::id());
+        // A witness that the token process really existed while the command
+        // ran, or the test would prove nothing.
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let monitor = {
+            let seen = seen.clone();
+            let token = token.clone();
+            tokio::spawn(async move {
+                for _ in 0..300 {
+                    if !pids_with_argv0(&token).is_empty() {
+                        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+        };
+        let result = executor
+            .execute(
+                ToolType::Bash,
+                serde_json::json!({
+                    "command": format!("( exec -a {token} sleep 300 ) & wait"),
+                    "timeout_ms": 1000,
+                }),
+            )
+            .await;
+        monitor.abort();
+        let error = result.expect_err("the budget cuts the command");
+        assert!(
+            error.to_string().to_lowercase().contains("timed out"),
+            "expected a timeout error, got: {error}"
+        );
+        assert!(
+            seen.load(std::sync::atomic::Ordering::SeqCst),
+            "the token process must have existed while the command ran"
+        );
+        let left = wait_until_token_gone(&token, 100).await;
+        assert!(
+            left.is_empty(),
+            "nothing the jailed command started may outlive the stop: {left:?}"
+        );
+    }
+
+    /// Lote 264: a jailed background task is stopped through the pid the
+    /// registry recorded — the host-side pid of the bwrap process — and the
+    /// namespace takes everything the command started down with it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_jailed_background_task_dies_with_its_tree() {
+        if skips_without_bwrap() || skips_without_pid_namespace() {
+            return;
+        }
+        let (_tmp, home) = fixture();
+        let executor = executor(PermissionMode::BypassPermissions, &home);
+        let token = format!("blazer-jail-bg-{}", std::process::id());
+        let result = executor
+            .execute(
+                ToolType::Bash,
+                serde_json::json!({
+                    "command": format!("( exec -a {token} sleep 300 ) & wait"),
+                    "background": true,
+                }),
+            )
+            .await
+            .expect("starting a background task must not block");
+        let task_id = result
+            .output
+            .lines()
+            .find_map(|line| line.strip_prefix("task_id: "))
+            .expect("the answer names the task")
+            .trim()
+            .to_string();
+        // The task runs on, with its token process visible from the host.
+        let mut running = false;
+        for _ in 0..150 {
+            if !pids_with_argv0(&token).is_empty() {
+                running = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(running, "the background task must be running inside the jail");
+        let pid = crate::tools::task_registry::global_registry()
+            .get(&task_id)
+            .and_then(|task| task.pid)
+            .expect("the task records the pid it runs under");
+        crate::tools::process_tree::kill_pid(pid);
+        let left = wait_until_token_gone(&token, 100).await;
+        assert!(
+            left.is_empty(),
+            "stopping the task must take its whole tree: {left:?}"
+        );
+    }
+
+    /// Lote 264: a jailed supershell blocked on a foreground process must
+    /// take that process down when it is killed — the kill signals the bwrap
+    /// session from the host, and the namespace takes the whole tree with it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn killing_a_jailed_supershell_takes_its_foreground_process() {
+        if skips_without_bwrap() || skips_without_pid_namespace() {
+            return;
+        }
+        use crate::tools::supershell::{
+            spawn_supershell_in_jail, supershell_kill, supershell_write,
+        };
+        let (_tmp, home) = fixture();
+        let workspace = home.join("proyecto");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let jail = plan(
+            &PermissionMode::BypassPermissions,
+            &JailStatus::Ready,
+            true,
+            Some(&workspace),
+            Some(&workspace),
+            Some(&home),
+        )
+        .expect("auto is jailed");
+        let handle = spawn_supershell_in_jail(None, None, Some(&workspace), None, Some(&jail))
+            .await
+            .expect("the shell spawns");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let token = format!("blazer-jail-pty-{}", std::process::id());
+        supershell_write(
+            &handle.id,
+            &format!("( exec -a {token} sleep 300 )\n"),
+            None,
+            None,
+        )
+        .await
+        .expect("the command is written");
+        let mut running = false;
+        for _ in 0..150 {
+            if !pids_with_argv0(&token).is_empty() {
+                running = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Close the shell before asserting: a failing assertion with the PTY
+        // still open blocks the reader task and hangs the suite.
+        let _ = supershell_kill(&handle.id, None).await;
+        assert!(
+            running,
+            "the foreground process must have existed while the shell ran"
+        );
+        let left = wait_until_token_gone(&token, 100).await;
+        assert!(
+            left.is_empty(),
+            "killing the shell must take its foreground process: {left:?}"
         );
     }
 }
