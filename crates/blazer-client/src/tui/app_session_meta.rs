@@ -266,7 +266,9 @@ impl App {
             self.status,
             AppStatus::WaitingApproval | AppStatus::WaitingUserInput
         ) || self.active_session().is_some_and(|s| {
-            !s.pending_approvals.is_empty() || s.pending_user_question.is_some()
+            !s.pending_approvals.is_empty()
+                || s.pending_user_question.is_some()
+                || s.generation_waits()
         })
     }
 

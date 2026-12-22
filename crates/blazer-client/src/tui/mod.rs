@@ -106,6 +106,7 @@ mod app_ledger_sync;
 mod app_fork;
 mod app_btw;
 mod app_generation_approval;
+mod app_generation_queue;
 mod app_generation_tiers_modal;
 mod app_goal;
 mod app_help;
@@ -937,6 +938,15 @@ pub struct App {
     /// Who owns the keyboard while an approval or ask_user prompt is on
     /// screen — see `prompt_guard`.
     prompt_guard: prompt_guard::PromptGuard,
+    /// Paid generations waiting for their card, in arrival order — see
+    /// `app_generation_queue`. The card on screen is a view of one entry and
+    /// the queue keeps the edits, so a card covered by another window comes
+    /// back as it was left. A generation never waits in `pending_approvals`:
+    /// the plain window must not be able to approve a paid call.
+    generation_queue: Vec<app_generation_approval::GenerationApprovalModal>,
+    /// The tool id of the generation card the last pump saw on screen, for the
+    /// log line of a card that leaves without an answer.
+    generation_visible_tool: Option<String>,
     /// Memoised active-model label for the header, with the instant it was
     /// resolved. See `MODEL_LABEL_TTL` in app_context_metrics: resolving it
     /// re-reads the configuration from disk, and the top bar asked for it
@@ -1466,6 +1476,8 @@ impl Default for App {
             exit_prompt_until: None,
             esc_clear_armed_until: None,
             prompt_guard: Default::default(),
+            generation_queue: Vec::new(),
+            generation_visible_tool: None,
             cached_model_label: std::cell::RefCell::new(None),
             server_model_tool_modes: std::cell::RefCell::new(std::collections::HashMap::new()),
             server_tool_mode_inflight: std::collections::HashSet::new(),
@@ -2257,6 +2269,11 @@ impl App {
     /// Anything that stops a turn early belongs here rather than in a third
     /// copy of these seven lines.
     pub(super) fn abandon_active_turn(&mut self) {
+        // A card left waiting would come back over a turn that is gone, and
+        // approving it there still pays for the generation.
+        if let Some(id) = self.active_session_id.clone() {
+            self.purge_generation_session(&id);
+        }
         let mut finalize_live_segment = false;
         if let Some(s) = self.active_session_mut() {
             if let Some(tx) = &s.agent_host_tx {

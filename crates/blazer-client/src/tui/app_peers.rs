@@ -1153,7 +1153,7 @@ pub fn render_peer_held_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 /// The name a session answers to. Its own title when it has one a person would
 /// use; otherwise a short, stable handle, because two sessions titled "Blazer
 /// Session" are one name too many.
-fn peer_name(id: &str, session: &super::session_state::TuiSessionState) -> String {
+pub(super) fn peer_name(id: &str, session: &super::session_state::TuiSessionState) -> String {
     if let Some(title) = session
         .session
         .as_ref()

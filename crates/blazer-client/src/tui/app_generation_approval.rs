@@ -486,14 +486,15 @@ fn money(usd: f64) -> String {
 
 impl GenerationApprovalModal {
     /// The card for a generation call, with fal's price list already being
-    /// fetched; `None` if the call is not shaped like a generation (the caller
-    /// then falls back to the plain prompt).
+    /// fetched; `Err` with the reason when the call is not shaped like a
+    /// generation — the caller rejects the call with that reason instead of
+    /// offering the plain permission window.
     pub fn open(
         tool_id: String,
         session_id: String,
         tool_name: &str,
         args: &serde_json::Value,
-    ) -> Option<Self> {
+    ) -> Result<Self, String> {
         match Self::new(
             tool_id,
             session_id,
@@ -503,11 +504,11 @@ impl GenerationApprovalModal {
         ) {
             Ok(modal) => {
                 Self::start_price_fetch(&modal);
-                Some(modal)
+                Ok(modal)
             }
             Err(error) => {
                 tracing::warn!(target: "blazer::generation", %error, "approval card could not be built");
-                None
+                Err(error)
             }
         }
     }
@@ -557,6 +558,16 @@ impl App {
     /// Keys while the card is open. Everything is consumed: a card that let a
     /// key through to the chat box behind it would type into the wrong place.
     pub(super) fn handle_generation_approval_key(&mut self, key: KeyEvent) -> bool {
+        let consumed = self.generation_approval_key_inner(key);
+        if consumed {
+            // The card on screen is a view of its queue entry: copy it back,
+            // so a card covered by another window comes back with these edits.
+            self.sync_generation_card_to_queue();
+        }
+        consumed
+    }
+
+    fn generation_approval_key_inner(&mut self, key: KeyEvent) -> bool {
         let Some(AppModal::GenerationApproval(modal)) = self.modal.as_mut() else {
             return false;
         };
@@ -573,7 +584,20 @@ impl App {
                 return true;
             }
             KeyCode::Enter => {
+                // A card that appeared while the person was typing has not
+                // been given the keyboard yet (prompt_guard, the same guard
+                // the plain prompt has): this Enter was meant for the message
+                // and it approves nothing.
+                if !self.prompt_has_keyboard() {
+                    return true;
+                }
                 self.approve_generation_modal();
+                return true;
+            }
+            // «Take the keyboard now»: the way out the plain prompt offers
+            // (F2) for somebody who does not want to sit out the quiet wait.
+            KeyCode::F(2) => {
+                self.prompt_guard.force_arm();
                 return true;
             }
             KeyCode::Char('c') if ctrl => {
@@ -619,6 +643,7 @@ impl App {
             return false;
         };
         modal.insert_text(text);
+        self.sync_generation_card_to_queue();
         true
     }
 
@@ -636,6 +661,9 @@ impl App {
         let Some(AppModal::GenerationApproval(modal)) = self.modal.take() else {
             return;
         };
+        // Answered with the card: its queue entry leaves with it, and the
+        // pump shows the next card waiting, if any.
+        self.generation_queue.retain(|c| c.tool_id != modal.tool_id);
         let tool_id = modal.tool_id.clone();
         let session_id = modal.session_id.clone();
         let server_session_id = self
@@ -643,7 +671,18 @@ impl App {
             .get(&session_id)
             .and_then(|s| s.session.as_ref().map(|e| e.id.clone()))
             .unwrap_or_else(|| session_id.clone());
-        if let Some(s) = self.sessions.get(&session_id) {
+        if let Some(s) = self.sessions.get_mut(&session_id) {
+            // Answered: from here on it works, it does not wait.
+            if let Some(tool) = s
+                .streaming_response
+                .as_mut()
+                .and_then(|stream| stream.tool_results.iter_mut().find(|t| t.id == tool_id))
+            {
+                tool.status = ToolStatus::Running {
+                    percent: 0,
+                    elapsed_ms: 0,
+                };
+            }
             if let Some(tx) = &s.agent_host_tx {
                 let _ = tx.send(HostMessage::ApproveToolWithPayload {
                     tool_id: tool_id.clone(),
@@ -666,12 +705,15 @@ impl App {
             }
         }
         self.status = AppStatus::Generating;
+        self.pump_generation_queue();
     }
 
     pub(super) fn reject_generation_modal(&mut self) {
         let Some(AppModal::GenerationApproval(modal)) = self.modal.take() else {
             return;
         };
+        // Answered with the card: its queue entry leaves with it.
+        self.generation_queue.retain(|c| c.tool_id != modal.tool_id);
         if let Some(s) = self.sessions.get_mut(&modal.session_id) {
             if let Some(tx) = &s.agent_host_tx {
                 let _ = tx.send(HostMessage::RejectTool {
@@ -699,6 +741,7 @@ impl App {
             }
         }
         self.status = AppStatus::Generating;
+        self.pump_generation_queue();
     }
 }
 
@@ -1457,6 +1500,16 @@ mod tests {
         app.handle_generation_approval_key(KeyEvent::new(code, KeyModifiers::NONE));
     }
 
+    /// The run loop gives the card the keyboard through the prompt guard
+    /// before its keys are dispatched; a test that presses keys directly has
+    /// to do the same, or Enter correctly approves nothing.
+    fn arm_card(app: &mut App) {
+        let id = app.pending_prompt_id();
+        let now = std::time::Instant::now();
+        app.prompt_guard.observe(id.as_deref(), now);
+        app.prompt_guard.force_arm();
+    }
+
     fn type_text(app: &mut App, text: &str) {
         for c in text.chars() {
             press(app, KeyCode::Char(c));
@@ -1712,6 +1765,7 @@ mod tests {
         .unwrap();
         app.modal = Some(AppModal::GenerationApproval(m));
         type_text(&mut app, "!");
+        arm_card(&mut app);
         press(&mut app, KeyCode::Enter);
         assert!(app.modal.is_none());
         match rx.try_recv().expect("a message to the agent") {
@@ -1749,6 +1803,7 @@ mod tests {
         m.proposal.prompt.clear();
         m.prompt_cursor = 0;
         let mut app = app_with(m);
+        arm_card(&mut app);
         press(&mut app, KeyCode::Enter);
         let m = open(&app);
         assert!(
@@ -2081,5 +2136,61 @@ mod tests {
         ));
         assert!(!consumed, "the repaint chord has to reach the run loop");
         assert_eq!(open(&app).focus, Field::Prompt, "and stay where it was");
+    }
+
+    /// Encargo 275: the click that takes the person back to the terminal used
+    /// to close this card through the generic «click outside means Esc» path,
+    /// which has no branch for it — the card disappeared without an answer and
+    /// the paid call was left in front of the plain permission window. A click
+    /// outside must not close this card nor answer for the person.
+    #[test]
+    fn a_click_outside_the_card_does_not_close_it() {
+        let mut app = app_with(modal());
+        app.modal_rendered_area = Some(ratatui::layout::Rect::new(10, 5, 60, 30));
+        app.handle_click(2, 2);
+        assert!(
+            matches!(app.modal, Some(AppModal::GenerationApproval(_))),
+            "a click outside must leave the card open"
+        );
+    }
+
+    /// Encargo 275 (6): a card that appears while the person is typing must
+    /// not be approved by the Enter that was meant for the message — the same
+    /// guard `note_key_for_prompt_guard` gives the plain prompt.
+    #[test]
+    fn an_enter_meant_for_the_chat_does_not_approve_a_card_that_just_appeared() {
+        use std::time::{Duration, Instant};
+        let mut app = App::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sid = app.active_session_id.clone().unwrap();
+        app.sessions.get_mut(&sid).unwrap().agent_host_tx = Some(tx);
+        // The person is typing a message: keys land before the card exists.
+        let t0 = Instant::now();
+        app.note_key_for_prompt_guard(t0);
+        // The card appears mid-sentence.
+        let m = GenerationApprovalModal::new(
+            "tool-9".into(),
+            sid,
+            "generate_image",
+            &call(),
+            GenerationTiersConfig::default(),
+        )
+        .unwrap();
+        app.modal = Some(AppModal::GenerationApproval(m));
+        // The frame tick sees it inside the quiet window: not armed yet.
+        let id = app.pending_prompt_id();
+        app.prompt_guard
+            .observe(id.as_deref(), t0 + Duration::from_millis(300));
+        // The Enter that was meant for the chat.
+        app.note_key_for_prompt_guard(t0 + Duration::from_millis(400));
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(app.modal, Some(AppModal::GenerationApproval(_))),
+            "the card is still open, unanswered"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing was approved with an Enter meant for the message"
+        );
     }
 }

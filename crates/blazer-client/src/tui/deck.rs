@@ -423,7 +423,7 @@ impl App {
                         risk_warning: None,
                     })
             });
-        let status = if !session.pending_approvals.is_empty() {
+        let status = if !session.pending_approvals.is_empty() || session.generation_waits() {
             "waiting_permission"
         } else if session.pending_user_question.is_some() {
             "waiting_question"
@@ -809,6 +809,7 @@ impl App {
             self.abandon_active_turn();
             return;
         }
+        self.purge_generation_session(session_id);
         let Some(session) = self.sessions.get_mut(session_id) else {
             return;
         };

@@ -1367,7 +1367,7 @@ impl App {
         if session.pending_user_question.is_some() {
             return RemoteSessionState::WaitingAnswer;
         }
-        if !session.pending_approvals.is_empty() {
+        if !session.pending_approvals.is_empty() || session.generation_waits() {
             return RemoteSessionState::WaitingPermission;
         }
         if session.is_agent_running {
