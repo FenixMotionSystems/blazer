@@ -135,6 +135,12 @@ export interface CardView {
     default_effort: string | null;
   };
   warnings: string[];
+  /**
+   * Inputs the chosen endpoint has no field for, as the call names them. The
+   * card warns before the person approves: they would be dropped and paid for
+   * all the same.
+   */
+  dropped?: { slot: string; count: number }[];
   /** The call the tool runs if the person says yes. Echoed back untouched. */
   payload: Record<string, unknown>;
   /**
@@ -163,8 +169,13 @@ export interface CardPrice {
     | 'fetching'
     | 'failed'
     | 'no_key';
-  cost?: { usd: number; basis: string; how: string; detail?: PriceDetail | null };
+  cost?: { usd: number; basis: string; how: string; floor?: boolean; detail?: PriceDetail | null };
   detail?: PriceDetail | null;
+  /**
+   * The closest published figure at or below the asked quality, when the asked
+   * one has none: a floor the card shows as «from», never as the price.
+   */
+  floor_usd?: number | null;
   why?: string;
 }
 
@@ -179,7 +190,11 @@ export function priceSentence(
   switch (price.state) {
     case 'estimated': {
       if (!price.cost) return en ? 'fetching the price…' : 'consultando el precio…';
-      const money = `≈ ${formatUsd(price.cost.usd)}`;
+      // A figure that does not cover what was asked (a shape that is not the
+      // canonical 1024×1024, a quality a single listed rate cannot reflect) is
+      // a floor: said as «from», never as the price.
+      const from = price.cost.floor ? (en ? 'from ' : 'desde ') : '';
+      const money = `${from}≈ ${formatUsd(price.cost.usd)}`;
       if (!detail || detail.width === undefined || detail.height === undefined) {
         // No table to phrase it from: the server's own words («1 image × $0.011»).
         return `${money} — ${price.cost.how}`;
@@ -194,9 +209,15 @@ export function priceSentence(
     case 'unknown_quality': {
       const quality = detail?.quality ?? '';
       const size = detail ? `${detail.width}×${detail.height}` : '';
-      return en
+      const unknown = en
         ? `unknown: fal's price page publishes no ${quality} price for ${size}`
         : `no lo sé: la página de precios de fal no publica la calidad ${quality} para ${size}`;
+      // The closest published figure below the asked quality is a floor.
+      if (price.floor_usd != null) {
+        const from = en ? 'from' : 'desde';
+        return `${from} ≈ ${formatUsd(price.floor_usd)} — ${unknown}`;
+      }
+      return unknown;
     }
     case 'fetching':
       return en ? 'fetching the price…' : 'consultando el precio…';
@@ -218,6 +239,22 @@ export function priceSentence(
         ? "unknown: fal's published rate does not say what this call will cost"
         : 'desconocido: la tarifa publicada de fal no dice cuánto costará esta llamada';
   }
+}
+
+/**
+ * The warning for an input the chosen endpoint has no field for, in the
+ * reader's language: it would be dropped and paid for all the same, so the
+ * card says so before the person approves.
+ */
+export function droppedSentence(
+  dropped: { slot: string; count: number },
+  model: string,
+  locale: string | undefined,
+): string {
+  const en = locale === 'en';
+  return en
+    ? `${model} has no field for «${dropped.slot}» (${dropped.count}); it will not reach the model and you are charged either way`
+    : `${model} no tiene campo para «${dropped.slot}» (${dropped.count}); no llegará al modelo y se cobra igual`;
 }
 
 /** The two things the card cannot invent, or nothing to worry about. */

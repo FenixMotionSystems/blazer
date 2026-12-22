@@ -9,10 +9,12 @@
 
 use super::catalog::GenerationCatalog;
 use super::describe::{model_extra_options, model_options, ModelOption};
+use super::fal_input::{required_fields_covered, schema_takes_slot};
 use super::pricing::{
     cached_fal_price, estimate, placeholder_rate_estimate, EstimateInput, GenerationCost,
     PricePageEstimate,
 };
+use super::schema::endpoint_schema;
 use super::tiers::GenerationTiersConfig;
 use super::types::{GenerationKind, GenerationOperation, GenerationProvider, GenerationSlot};
 use serde_json::{json, Map, Value};
@@ -78,6 +80,77 @@ pub fn infer_operation(
             }
         }
     })
+}
+
+/// The argument name a slot travels under in a call (`image`, `references`…):
+/// the name the model gave it, which a card repeats in its warnings.
+pub fn slot_arg_name(slot: GenerationSlot) -> &'static str {
+    slot_args(GenerationKind::Image)
+        .iter()
+        .chain(slot_args(GenerationKind::Video))
+        .find(|(_, s)| *s == slot)
+        .map(|(name, _)| *name)
+        .unwrap_or("input")
+}
+
+/// The operation a call really runs with `model`: the inferred one, unless its
+/// endpoint has no field for an input the call carries and another operation
+/// of the same family takes them all (references with a create endpoint that
+/// admits no image, say). A raw endpoint id or an OpenRouter model is left
+/// alone: what was named is what runs.
+///
+/// Without this, a call with references and no image chose «create», the
+/// create endpoint silently dropped the references, and the person paid for a
+/// generation that never saw them.
+pub fn effective_operation(
+    catalog: &GenerationCatalog,
+    model: &str,
+    kind: GenerationKind,
+    inferred: GenerationOperation,
+    inputs: &BTreeMap<GenerationSlot, Vec<String>>,
+) -> GenerationOperation {
+    let given: Vec<GenerationSlot> = inputs
+        .iter()
+        .filter(|(_, values)| !values.is_empty())
+        .map(|(slot, _)| *slot)
+        .collect();
+    if given.is_empty() {
+        return inferred;
+    }
+    let model = model.trim();
+    // A family name or alias, not a raw endpoint id: an id names one endpoint
+    // and runs exactly there.
+    let family = catalog.families_for(kind).find(|f| {
+        f.id.eq_ignore_ascii_case(model)
+            || f.display_name.eq_ignore_ascii_case(model)
+            || f.aliases.iter().any(|a| a.eq_ignore_ascii_case(model))
+    });
+    let Some(family) = family else {
+        return inferred;
+    };
+    let takes_all = |endpoint: &str| {
+        endpoint_schema(endpoint).is_some_and(|schema| {
+            given.iter().all(|slot| schema_takes_slot(&schema, *slot))
+                && required_fields_covered(&schema, inputs)
+        })
+    };
+    let Some(endpoint) = family.endpoints.get(&inferred) else {
+        return inferred;
+    };
+    if takes_all(endpoint) {
+        return inferred;
+    }
+    for operation in GenerationOperation::all_for_kind(kind) {
+        if *operation == inferred {
+            continue;
+        }
+        if let Some(other) = family.endpoints.get(operation) {
+            if takes_all(other) {
+                return *operation;
+            }
+        }
+    }
+    inferred
 }
 
 fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -153,6 +226,9 @@ pub struct ResolvedChoice {
     pub display_name: String,
     pub provider: GenerationProvider,
     pub endpoint: String,
+    /// The operation really running: the inferred one, or the one it moved to
+    /// so no input is dropped (`effective_operation`).
+    pub operation: GenerationOperation,
     /// "Bolt · velocidad" when the call named a tier.
     pub tier_label: Option<String>,
     pub default_effort: Option<String>,
@@ -282,7 +358,8 @@ impl GenerationProposal {
     }
 
     /// Resolve the model the way the tool will: a tier nickname points at its
-    /// model; the family picks the endpoint for this operation.
+    /// model; the family picks the endpoint for this operation — moved to the
+    /// operation that takes every input when the inferred one would drop one.
     pub fn resolve(
         &self,
         tiers: &GenerationTiersConfig,
@@ -292,16 +369,33 @@ impl GenerationProposal {
         let model_name = tier
             .map(|t| t.model.clone())
             .unwrap_or_else(|| self.model.clone());
-        let resolved = catalog.resolve(&model_name, self.operation)?;
+        let operation =
+            effective_operation(catalog, &model_name, self.kind, self.operation, &self.inputs);
+        let resolved = catalog.resolve(&model_name, operation)?;
         Ok(ResolvedChoice {
             display_name: resolved.display_name,
             provider: resolved.provider,
             endpoint: resolved.target,
+            operation,
             tier_label: tier.map(|t| t.display_label()),
             default_effort: tier.and_then(|t| t.default_effort.clone()),
             model_name,
             price_by_quality: resolved.price_by_quality,
         })
+    }
+
+    /// The operation this call runs once the model is resolved (tiers
+    /// included): what the card titles and prices.
+    pub fn resolved_operation(
+        &self,
+        tiers: &GenerationTiersConfig,
+        catalog: &GenerationCatalog,
+    ) -> GenerationOperation {
+        let model_name = tiers
+            .find_by_nick_or_id(self.kind, &self.model)
+            .map(|t| t.model.clone())
+            .unwrap_or_else(|| self.model.clone());
+        effective_operation(catalog, &model_name, self.kind, self.operation, &self.inputs)
     }
 
     /// Tiers first (with the model each one is today), then every other model,
@@ -311,7 +405,12 @@ impl GenerationProposal {
         tiers: &GenerationTiersConfig,
         catalog: &GenerationCatalog,
     ) -> Vec<ModelChoice> {
-        let can = |name: &str| catalog.resolve(name, self.operation).is_ok();
+        // A model is usable when it can run the operation this call really
+        // runs with it — which is not always the inferred one.
+        let operation_for = |name: &str| {
+            effective_operation(catalog, name, self.kind, self.operation, &self.inputs)
+        };
+        let can = |name: &str| catalog.resolve(name, operation_for(name)).is_ok();
         let mut choices: Vec<ModelChoice> = Vec::new();
         for tier in tiers.tiers_for_kind(self.kind) {
             let target = catalog
@@ -328,7 +427,9 @@ impl GenerationProposal {
             choices.push(ModelChoice {
                 value: family.id.clone(),
                 label: family.display_name.clone(),
-                enabled: family.endpoints.contains_key(&self.operation),
+                enabled: family
+                    .endpoints
+                    .contains_key(&operation_for(&family.id)),
             });
         }
         if !choices
@@ -389,29 +490,91 @@ impl GenerationProposal {
             .effort
             .as_deref()
             .or(resolved.default_effort.as_deref());
-        estimate(
+        // fal's listed rate: one figure per endpoint, its cheapest
+        // configuration — a floor when the call asks for a shape or a quality
+        // a single rate cannot reflect.
+        if let Some(mut cost) = estimate(
             &price,
             &EstimateInput {
                 count: self.count,
                 duration_secs: seconds,
             },
-        )
+        ) {
+            cost.floor = self.listed_rate_is_a_floor(resolved, &values);
+            return Some(cost);
+        }
         // A rate fal lists as «1 unit = $1» is a placeholder: the family's
-        // per-quality table is what decides the price (GPT Image 2.6).
-        .or_else(|| {
-            self.price_page_estimate(resolved)
-                .and_then(|estimate| estimate.cost())
-        })
+        // per-quality table is what decides the price (GPT Image 2.6). The
+        // table prices the canonical 1024×1024; another shape costs more.
+        if let Some(mut cost) = self.price_page_estimate(resolved).and_then(|e| e.cost()) {
+            cost.floor = self.aspect_is_not_canonical();
+            return Some(cost);
+        }
         // Token-priced video (Seedance): resolution and length decide it.
-        .or_else(|| {
-            super::pricing::token_priced_estimate(
-                &resolved.endpoint,
-                &price,
-                effort,
-                seconds,
-                self.count,
-            )
-        })
+        super::pricing::token_priced_estimate(
+            &resolved.endpoint,
+            &price,
+            effort,
+            seconds,
+            self.count,
+        )
+    }
+
+    /// The call asks for a shape other than the canonical 1024×1024 the price
+    /// tables publish.
+    fn aspect_is_not_canonical(&self) -> bool {
+        self.aspect_ratio
+            .as_deref()
+            .is_some_and(|ratio| ratio.trim() != "1:1")
+    }
+
+    /// A single listed rate cannot reflect a quality the model offers, nor a
+    /// shape that is not the canonical one: the figure is a floor then.
+    fn listed_rate_is_a_floor(&self, resolved: &ResolvedChoice, values: &OptionValues) -> bool {
+        if self.kind != GenerationKind::Image {
+            // A per-second video rate already says in its own words that a
+            // higher resolution can cost more.
+            return false;
+        }
+        if self.aspect_is_not_canonical() {
+            return true;
+        }
+        let effort_set = self.effort.is_some() || resolved.default_effort.is_some();
+        effort_set && !values.efforts.is_empty()
+    }
+
+    /// The closest figure the family publishes at or below what was asked,
+    /// when the asked quality has no figure of its own: a floor the card can
+    /// show as «from», never as the price. `None` when nothing known prices at
+    /// or below the ask — a floor nobody can promise is not shown.
+    pub fn known_floor(&self, resolved: &ResolvedChoice) -> Option<f64> {
+        if self.kind != GenerationKind::Image || resolved.provider != GenerationProvider::Fal {
+            return None;
+        }
+        let table = &resolved.price_by_quality;
+        if table.is_empty() {
+            return None;
+        }
+        let values = self.option_values(resolved);
+        let asked = self
+            .effort
+            .as_deref()
+            .or(resolved.default_effort.as_deref())
+            .unwrap_or("high")
+            .trim()
+            .to_ascii_lowercase();
+        let rank = |quality: &str| {
+            values
+                .efforts
+                .iter()
+                .position(|e| e.eq_ignore_ascii_case(quality))
+        };
+        let asked_rank = rank(&asked)?;
+        table
+            .iter()
+            .filter(|(quality, _)| rank(quality).is_some_and(|r| r <= asked_rank))
+            .map(|(_, usd)| *usd)
+            .reduce(f64::max)
     }
 
     /// The family's price-page data even when the quality has no published
@@ -806,6 +969,141 @@ mod tests {
             warnings.iter().any(|w| w.contains("ignored")),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn references_without_an_image_resolve_to_the_endpoint_that_takes_them() {
+        let call = json!({"prompt": "p", "output_path": "o.png", "model": "muse", "references": ["a.png", "b.png"]});
+        let proposal = GenerationProposal::from_args(GenerationKind::Image, &call).unwrap();
+        assert_eq!(
+            proposal.operation,
+            GenerationOperation::CreateImage,
+            "as inferred from the inputs"
+        );
+        let resolved = proposal.resolve(&tiers(), &catalog()).unwrap();
+        assert_eq!(resolved.operation, GenerationOperation::EditImage);
+        assert_eq!(resolved.endpoint, "meta/muse-image-2/edit");
+        assert_eq!(
+            proposal.resolved_operation(&tiers(), &catalog()),
+            GenerationOperation::EditImage,
+            "the card titles what will really run"
+        );
+        // The same for a family whose create endpoint takes no image either.
+        let call = json!({"prompt": "p", "output_path": "o.png", "model": "flare", "references": ["a.png"]});
+        let proposal = GenerationProposal::from_args(GenerationKind::Image, &call).unwrap();
+        let resolved = proposal.resolve(&tiers(), &catalog()).unwrap();
+        assert_eq!(resolved.endpoint, "openai/gpt-image-2.6/flare/edit");
+        // A raw endpoint id is left alone: what was named is what runs.
+        let call = json!({"prompt": "p", "output_path": "o.png", "model": "meta/muse-image-2", "references": ["a.png"]});
+        let proposal = GenerationProposal::from_args(GenerationKind::Image, &call).unwrap();
+        let resolved = proposal.resolve(&tiers(), &catalog()).unwrap();
+        assert_eq!(resolved.endpoint, "meta/muse-image-2");
+        assert_eq!(resolved.operation, GenerationOperation::CreateImage);
+        // An image to edit keeps the edit operation it already had.
+        let call = json!({"prompt": "p", "output_path": "o.png", "model": "muse", "image": "a.png", "references": ["b.png"]});
+        let proposal = GenerationProposal::from_args(GenerationKind::Image, &call).unwrap();
+        let resolved = proposal.resolve(&tiers(), &catalog()).unwrap();
+        assert_eq!(resolved.operation, GenerationOperation::EditImage);
+        assert_eq!(resolved.endpoint, "meta/muse-image-2/edit");
+    }
+
+    #[test]
+    fn an_input_the_endpoint_cannot_take_is_reported_before_approving() {
+        use crate::generation::fal_input::dropped_slots;
+        let mut inputs = BTreeMap::new();
+        inputs.insert(
+            GenerationSlot::RefImg,
+            vec!["a.png".to_string(), "b.png".to_string()],
+        );
+        assert_eq!(
+            dropped_slots("meta/muse-image-2", &inputs),
+            vec![(GenerationSlot::RefImg, 2)],
+            "the create endpoint has no field for references"
+        );
+        assert!(
+            dropped_slots("meta/muse-image-2/edit", &inputs).is_empty(),
+            "the edit endpoint takes them"
+        );
+        assert!(
+            dropped_slots("meta/muse-image-2", &BTreeMap::new()).is_empty(),
+            "nothing given, nothing dropped"
+        );
+        assert_eq!(slot_arg_name(GenerationSlot::RefImg), "references");
+        assert_eq!(slot_arg_name(GenerationSlot::Src), "image");
+    }
+
+    #[test]
+    fn a_model_that_takes_the_inputs_through_another_operation_is_selectable() {
+        let call = json!({"prompt": "p", "output_path": "o.png", "model": "muse", "references": ["a.png"]});
+        let proposal = GenerationProposal::from_args(GenerationKind::Image, &call).unwrap();
+        let choices = proposal.model_choices(&tiers(), &catalog());
+        let muse = choices.iter().find(|c| c.value == "muse").unwrap();
+        assert!(
+            muse.enabled,
+            "muse runs this call through its edit endpoint: {choices:?}"
+        );
+    }
+
+    #[test]
+    fn a_figure_that_does_not_cover_the_asked_shape_or_quality_is_a_floor() {
+        let _guard = crate::generation::pricing::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use crate::generation::pricing::{
+            forget_fal_prices, parse_fal_pricing, seed_fal_prices_for_tests,
+        };
+        forget_fal_prices();
+        let rate = parse_fal_pricing(&json!({"prices": [
+            {"endpoint_id": "openai/gpt-image-2.6/sunburst/text-to-image", "unit_price": 1.0, "unit": "units"},
+            {"endpoint_id": "meta/muse-image-2", "unit_price": 0.011, "unit": "image"}
+        ]}));
+        seed_fal_prices_for_tests(&rate);
+
+        // The price page prices high at 1024×1024; 16:9 costs more.
+        let call = json!({"prompt": "p", "output_path": "o.png", "model": "sunburst", "quality": "high", "aspect_ratio": "16:9"});
+        let proposal = GenerationProposal::from_args(GenerationKind::Image, &call).unwrap();
+        let resolved = proposal.resolve(&tiers(), &catalog()).unwrap();
+        let cost = proposal.estimate(&resolved).unwrap();
+        assert!((cost.usd - 0.053).abs() < 1e-9, "{cost:?}");
+        assert!(cost.floor, "16:9 is not the canonical 1024×1024: {cost:?}");
+
+        // 1:1 is the shape the table prices: the figure is the price.
+        let call = json!({"prompt": "p", "output_path": "o.png", "model": "sunburst", "quality": "high", "aspect_ratio": "1:1"});
+        let proposal = GenerationProposal::from_args(GenerationKind::Image, &call).unwrap();
+        let resolved = proposal.resolve(&tiers(), &catalog()).unwrap();
+        let cost = proposal.estimate(&resolved).unwrap();
+        assert!(!cost.floor, "1:1 is what the table prices: {cost:?}");
+
+        // A quality with no published figure gives no price, but the closest
+        // known figure below it is a floor the card can show as «from».
+        let call = json!({"prompt": "p", "output_path": "o.png", "model": "sunburst", "quality": "max"});
+        let proposal = GenerationProposal::from_args(GenerationKind::Image, &call).unwrap();
+        let resolved = proposal.resolve(&tiers(), &catalog()).unwrap();
+        assert!(
+            proposal.estimate(&resolved).is_none(),
+            "fal publishes no max price: nothing is invented"
+        );
+        assert_eq!(proposal.known_floor(&resolved), Some(0.053));
+        // A quality below every published one has no floor anybody can promise.
+        let call = json!({"prompt": "p", "output_path": "o.png", "model": "sunburst", "quality": "low"});
+        let proposal = GenerationProposal::from_args(GenerationKind::Image, &call).unwrap();
+        let resolved = proposal.resolve(&tiers(), &catalog()).unwrap();
+        assert_eq!(proposal.known_floor(&resolved), None);
+
+        // A single listed per-image rate is a floor when the shape is not the
+        // canonical one, and the price when it is.
+        let call = json!({"prompt": "p", "output_path": "o.png", "model": "muse", "aspect_ratio": "16:9"});
+        let proposal = GenerationProposal::from_args(GenerationKind::Image, &call).unwrap();
+        let resolved = proposal.resolve(&tiers(), &catalog()).unwrap();
+        let cost = proposal.estimate(&resolved).unwrap();
+        assert!((cost.usd - 0.011).abs() < 1e-9, "{cost:?}");
+        assert!(cost.floor, "a listed rate cannot reflect the shape: {cost:?}");
+        let call = json!({"prompt": "p", "output_path": "o.png", "model": "muse"});
+        let proposal = GenerationProposal::from_args(GenerationKind::Image, &call).unwrap();
+        let resolved = proposal.resolve(&tiers(), &catalog()).unwrap();
+        let cost = proposal.estimate(&resolved).unwrap();
+        assert!(!cost.floor, "muse has no quality setting and no shape was asked");
+        forget_fal_prices();
     }
 
     #[test]

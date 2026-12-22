@@ -4,6 +4,7 @@
   import { effectiveServerUrl, serverFetch } from '$lib/stores/connection.svelte';
   import {
     canGenerate,
+    droppedSentence,
     parseCallArgs,
     priceSentence,
     withField,
@@ -333,6 +334,13 @@
 
   {#each view?.warnings ?? [] as warning}
     <div class="gen-warning">⚠ {warning}</div>
+  {/each}
+  {#each view?.dropped ?? [] as dropped}
+    <!-- An input the endpoint has no field for would be dropped and paid for
+         all the same: said here, before the person approves. -->
+    <div class="gen-warning">
+      ⚠ {droppedSentence(dropped, view?.resolved?.display_name ?? '', app.locale)}
+    </div>
   {/each}
   {#if view?.can_cancel === false}
     <!-- A provider that cannot take a cancellation keeps working after Stop and

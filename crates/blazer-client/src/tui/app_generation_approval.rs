@@ -515,7 +515,9 @@ impl GenerationApprovalModal {
     /// Fetch fal's price list for every endpoint this operation could use, so
     /// the cost on the card follows the model as it is changed.
     fn start_price_fetch(modal: &GenerationApprovalModal) {
-        let op = modal.proposal.operation;
+        let op = modal
+            .proposal
+            .resolved_operation(&modal.tiers, &modal.catalog);
         let mut endpoints: Vec<String> = modal
             .catalog
             .families_for(modal.proposal.kind)
@@ -706,34 +708,95 @@ fn label(app: &App, key: &str) -> String {
     format!("{:<20}", i18n::t_simple(&app.lang, key))
 }
 
-/// Hard-wrap `text` at `width` columns, returning the lines and where the
-/// cursor (a byte offset) falls. Hard wrapping, not word wrapping, so the
-/// cursor position is exact.
+/// Wrap `text` at `width` display cells, breaking at word boundaries — a word
+/// is split only when it does not fit a line whole — and return the lines and
+/// where the cursor (a byte offset) falls, in display cells. Accents, emoji
+/// and wide characters are measured as the terminal draws them, so the cursor
+/// lands under the right glyph while editing.
 fn wrap_with_cursor(text: &str, cursor: usize, width: usize) -> (Vec<String>, (usize, usize)) {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
     let width = width.max(1);
-    let mut lines = vec![String::new()];
+    // Byte offset where each line starts; the first line starts at 0.
+    let mut starts: Vec<usize> = vec![0];
+    let mut line_start = 0usize;
     let mut column = 0usize;
-    let mut position = (0usize, 0usize);
-    for (index, ch) in text.char_indices() {
-        if index == cursor {
-            position = (lines.len() - 1, column);
-        }
-        if column == width {
-            lines.push(String::new());
+    // Byte offset just past the last space on the line: a word-wrap break.
+    let mut break_after: Option<usize> = None;
+    for (byte, ch) in text.char_indices() {
+        if ch == '\n' {
+            // A line break in the text is a line break on screen.
+            starts.push(byte + 1);
+            line_start = byte + 1;
             column = 0;
-            if index == cursor {
-                position = (lines.len() - 1, 0);
+            break_after = None;
+            continue;
+        }
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if column + w > width && byte > line_start {
+            if ch == ' ' {
+                // The space itself is the break: the next line starts after it.
+                starts.push(byte + 1);
+                line_start = byte + 1;
+                column = 0;
+                break_after = None;
+                continue;
+            }
+            loop {
+                match break_after {
+                    Some(brk) if brk > line_start => {
+                        // Word wrap: the next line starts after the last space.
+                        starts.push(brk);
+                        let tail = &text[brk..byte];
+                        line_start = brk;
+                        column = UnicodeWidthStr::width(tail);
+                        break_after = tail.rfind(' ').map(|p| brk + p + 1);
+                    }
+                    _ => {
+                        // The word itself is too long for a line: split it.
+                        starts.push(byte);
+                        line_start = byte;
+                        column = 0;
+                        break_after = None;
+                        break;
+                    }
+                }
+                if column + w <= width || byte <= line_start {
+                    break;
+                }
             }
         }
-        lines.last_mut().unwrap().push(ch);
-        column += 1;
+        if ch == ' ' {
+            break_after = Some(byte + 1);
+        }
+        column += w;
+    }
+    let mut lines: Vec<String> = Vec::with_capacity(starts.len());
+    for (i, start) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).copied().unwrap_or(text.len());
+        lines.push(text[*start..end].to_string());
+    }
+    // The cursor falls on the last line that starts at or before it, at the
+    // display width of what precedes it inside that line.
+    let cursor = cursor.min(text.len());
+    let mut position = (0usize, 0usize);
+    for (i, start) in starts.iter().enumerate() {
+        if *start <= cursor {
+            position = (i, UnicodeWidthStr::width(&text[*start..cursor]));
+        } else {
+            break;
+        }
     }
     if cursor >= text.len() {
-        if column == width {
+        // At the very end, a line exactly full needs a cell of its own for
+        // the cursor, or it is drawn past the edge and never seen.
+        let last = lines.len() - 1;
+        let last_width = UnicodeWidthStr::width(lines[last].as_str());
+        if last_width >= width {
             lines.push(String::new());
-            column = 0;
+            position = (lines.len() - 1, 0);
+        } else {
+            position = (last, last_width);
         }
-        position = (lines.len() - 1, column);
     }
     (lines, position)
 }
@@ -797,15 +860,25 @@ fn option_label(app: &App, option: &ModelOption) -> String {
     }
 }
 
-fn cost_line(
+/// The cost of the call as the card shows it: one or more lines, because the
+/// sentence is long and a single line was cut off at the right edge. A figure
+/// that is only a lower bound (the call asks for a shape or a quality the
+/// known tariff does not cover) is said as «from», never as the price.
+fn cost_lines(
     app: &App,
     theme: &Theme,
     modal: &GenerationApprovalModal,
     view: &View,
-) -> Line<'static> {
-    let name = Span::styled(label(app, "genapp-cost"), Style::default().fg(theme.fg_dim));
-    let body = match &view.cost {
+    inner: usize,
+) -> Vec<Line<'static>> {
+    let mut paragraphs: Vec<(String, Style)> = Vec::new();
+    match &view.cost {
         Some(cost) => {
+            let from = if cost.floor {
+                format!("{} ", tr!(app, "genapp-cost-from"))
+            } else {
+                String::new()
+            };
             let sign = if cost.basis == CostBasis::Estimated {
                 "≈ "
             } else {
@@ -832,12 +905,17 @@ fn cost_line(
                 }
                 None => cost.how.clone(),
             };
-            Span::styled(
-                format!("{sign}{}  ({how})", money(cost.usd)),
+            let style = if cost.floor {
+                // A floor is not the price: it reads as a caution, not a quote.
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD)
+            } else {
                 Style::default()
                     .fg(theme.success)
-                    .add_modifier(Modifier::BOLD),
-            )
+                    .add_modifier(Modifier::BOLD)
+            };
+            paragraphs.push((format!("{from}{sign}{}  ({how})", money(cost.usd)), style));
         }
         None => {
             // The family knows this quality has no published figure: say
@@ -857,7 +935,25 @@ fn cost_line(
                 })
             });
             if let Some(text) = unknown {
-                Span::styled(text, Style::default().fg(theme.warning))
+                // The closest published figure at or below the asked quality
+                // is a floor the card can show as «from» — never as the price.
+                let floor = view
+                    .resolved
+                    .as_ref()
+                    .ok()
+                    .and_then(|r| modal.proposal.known_floor(r));
+                match floor {
+                    Some(usd) => {
+                        paragraphs.push((
+                            format!("{} ≈ {}", tr!(app, "genapp-cost-from"), money(usd)),
+                            Style::default()
+                                .fg(theme.warning)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                        paragraphs.push((text, Style::default().fg(theme.fg_dim)));
+                    }
+                    None => paragraphs.push((text, Style::default().fg(theme.warning))),
+                }
             } else {
                 let status = modal
                     .prices
@@ -877,11 +973,31 @@ fn cost_line(
                     (_, true) => tr!(app, "genapp-cost-unknown").to_string(),
                     (_, false) => tr!(app, "genapp-cost-not-published").to_string(),
                 };
-                Span::styled(text, Style::default().fg(theme.warning))
+                paragraphs.push((text, Style::default().fg(theme.warning)));
             }
         }
-    };
-    Line::from(vec![name, body])
+    }
+    // The label takes the first line; the rest indent under the text, so a
+    // long sentence occupies several lines instead of being cut off.
+    let name = Span::styled(label(app, "genapp-cost"), Style::default().fg(theme.fg_dim));
+    let wrap_width = inner.saturating_sub(22).max(1);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (pi, (text, style)) in paragraphs.iter().enumerate() {
+        for (ci, chunk) in wrap_with_cursor(text, 0, wrap_width).0.iter().enumerate() {
+            if pi == 0 && ci == 0 {
+                lines.push(Line::from(vec![
+                    name.clone(),
+                    Span::styled(chunk.clone(), *style),
+                ]));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    format!("{}{chunk}", " ".repeat(22)),
+                    *style,
+                )));
+            }
+        }
+    }
+    lines
 }
 
 fn build_lines(
@@ -1107,16 +1223,41 @@ fn build_lines(
         ),
     ]));
 
-    // The material the model attached (read-only here).
-    if !proposal.inputs.is_empty() {
-        let parts: Vec<String> = proposal
-            .inputs
-            .iter()
-            .map(|(slot, values)| format!("{}: {}", slot_name(*slot), values.join(", ")))
-            .collect();
+    // The material the model attached (read-only here): the slots and the
+    // file-valued switches. The card shows the path, never the bytes — the
+    // tool inlines a local file only when it runs, after this approval.
+    let mut material: Vec<String> = proposal
+        .inputs
+        .iter()
+        .map(|(slot, values)| format!("{}: {}", slot_name(*slot), values.join(", ")))
+        .collect();
+    if let Some(options) = proposal
+        .extras
+        .get("model_options")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (name, value) in options {
+            if !name.ends_with("_url") && !name.ends_with("_urls") {
+                continue;
+            }
+            let shown = match value {
+                serde_json::Value::String(one) => one.clone(),
+                serde_json::Value::Array(items) => items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                _ => continue,
+            };
+            if !shown.trim().is_empty() {
+                material.push(format!("{name}: {shown}"));
+            }
+        }
+    }
+    if !material.is_empty() {
         lines.push(Line::from(vec![
             Span::styled(label(app, "genapp-material"), dim),
-            Span::styled(parts.join(" · "), Style::default().fg(theme.fg)),
+            Span::styled(material.join(" · "), Style::default().fg(theme.fg)),
         ]));
     }
     lines.push(Line::default());
@@ -1126,6 +1267,30 @@ fn build_lines(
             format!("⚠ {warning}"),
             Style::default().fg(theme.warning),
         )));
+    }
+    // An input the chosen endpoint has no field for would be dropped and
+    // paid for all the same: say so here, before the person approves.
+    if let Ok(resolved) = &view.resolved {
+        for (slot, count) in
+            blazer_common::generation::fal_input::dropped_slots(&resolved.endpoint, &proposal.inputs)
+        {
+            let text = i18n::t(
+                &app.lang,
+                "genapp-material-dropped",
+                &[
+                    ("model", &resolved.display_name),
+                    ("slot", &blazer_common::generation::proposal::slot_arg_name(slot)),
+                    ("count", &count),
+                ],
+            )
+            .to_string();
+            for chunk in wrap_with_cursor(&text, 0, inner).0 {
+                lines.push(Line::from(Span::styled(
+                    format!("⚠ {chunk}"),
+                    Style::default().fg(theme.warning),
+                )));
+            }
+        }
     }
     if let Err(reason) = &view.resolved {
         lines.push(Line::from(Span::styled(
@@ -1139,7 +1304,7 @@ fn build_lines(
             Style::default().fg(theme.error),
         )));
     }
-    lines.push(cost_line(app, theme, modal, &view));
+    lines.extend(cost_lines(app, theme, modal, &view, inner));
     lines.push(Line::from(Span::styled(
         tr!(app, "genapp-always-asks").to_string(),
         dim,
@@ -1199,9 +1364,17 @@ pub fn render_generation_approval_modal(f: &mut Frame, app: &mut App, theme: &Th
     f.render_widget(Clear, area);
     // The operation named in the person's language (the gen-op-* keys the
     // tiers modal uses too), not the Spanish-only label the tool result reads.
+    // It is the operation that will really run: a call whose inferred
+    // operation would drop an input titles the one it moved to.
+    let operation = modal
+        .view()
+        .resolved
+        .ok()
+        .map(|r| r.operation)
+        .unwrap_or(modal.proposal.operation);
     let op = i18n::t_simple(
         &app.lang,
-        super::app_generation_tiers_modal::operation_key(modal.proposal.operation),
+        super::app_generation_tiers_modal::operation_key(operation),
     )
     .to_string();
     let title = match modal.proposal.kind {
@@ -1597,6 +1770,47 @@ mod tests {
         assert_eq!(pos, (1, 0));
     }
 
+    #[test]
+    fn the_prompt_wraps_at_word_boundaries_and_splits_only_a_word_too_long() {
+        // Words stay whole; the break falls on the space.
+        let (lines, _) = wrap_with_cursor("one two three four", 0, 11);
+        assert_eq!(lines, vec!["one two ", "three four"], "{lines:?}");
+        // A word that cannot fit a line whole is split, and only that one.
+        let (lines, _) = wrap_with_cursor("aa bbbbbbbb cc", 0, 5);
+        assert_eq!(lines, vec!["aa ", "bbbbb", "bbb ", "cc"], "{lines:?}");
+        // The cursor follows its word down to the next line.
+        let text = "one two three";
+        let cursor = text.find("three").unwrap();
+        let (lines, (row, col)) = wrap_with_cursor(text, cursor, 7);
+        assert_eq!(lines, vec!["one two ", "three"], "{lines:?}");
+        assert_eq!((row, col), (1, 0), "the cursor starts the word's line");
+        let (lines, (row, col)) = wrap_with_cursor(text, cursor + 2, 7);
+        assert_eq!((row, col), (1, 2), "{lines:?}");
+    }
+
+    #[test]
+    fn the_wrap_measures_accents_emoji_and_wide_characters_as_the_terminal_does() {
+        use unicode_width::UnicodeWidthStr;
+        // «é» is one cell, an emoji two, a CJK ideograph two.
+        let text = "café 🎉 x";
+        let cursor = text.find('🎉').unwrap();
+        // Width 7: «café » (5 cells) and the emoji (2) fit on one line.
+        let (lines, (row, col)) = wrap_with_cursor(text, cursor, 7);
+        assert_eq!(lines, vec!["café 🎉 ", "x"], "{lines:?}");
+        assert_eq!((row, col), (0, 5));
+        // Width 6: the emoji no longer fits and moves whole to the next line.
+        let (lines, (row, col)) = wrap_with_cursor(text, cursor, 6);
+        assert_eq!(lines, vec!["café ", "🎉 x"], "{lines:?}");
+        assert_eq!((row, col), (1, 0), "the cursor follows the emoji down");
+        // A wide character never lands half-drawn on a line edge.
+        let (lines, _) = wrap_with_cursor("ab世紀cd", 0, 4);
+        assert!(
+            lines.iter().all(|l| UnicodeWidthStr::width(l.as_str()) <= 4),
+            "{lines:?}"
+        );
+        assert_eq!(lines, vec!["ab世", "紀cd"], "{lines:?}");
+    }
+
     fn draw(app: &mut App, w: u16, h: u16) -> String {
         let theme = Theme::default();
         let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
@@ -1687,10 +1901,17 @@ mod tests {
             screen.contains("Esfuerzo de razonamiento"),
             "the new 2.6 switch is translated too: {screen}"
         );
+        // The price sentence is Spanish and comes from the .ftl. It occupies
+        // two lines now (encargo 274: it was cut off at the right edge), so
+        // each half is asserted where it lands.
         assert!(
             screen.contains("1 imagen en calidad high")
-                && screen.contains("según la página de precios de fal"),
+                && screen.contains("según la página de precios de"),
             "the price sentence is Spanish and comes from the .ftl: {screen}"
+        );
+        assert!(
+            screen.contains("fal — imágenes más grandes"),
+            "the sentence continues on the next line: {screen}"
         );
         for english in ["image at", "per fal's price page", "bigger images"] {
             assert!(!screen.contains(english), "{english} leaked: {screen}");

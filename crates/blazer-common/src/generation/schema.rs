@@ -491,3 +491,15 @@ impl FalSchemaReader {
         Ok(Some(response.text().await?))
     }
 }
+
+/// An endpoint's input schema without touching the network: the one that
+/// ships inside Blazer, or the one an imported model cached next to
+/// `generation-models.json`. `None` when neither has it — callers that need
+/// to know what an endpoint takes then fall back to what they already know.
+pub fn endpoint_schema(endpoint: &str) -> Option<ExtractedFalSchema> {
+    super::bundled::bundled_parsed(endpoint).or_else(|| {
+        FalSchemaReader::new(FalSchemaReader::default_cache_dir())
+            .cached_text(endpoint)
+            .and_then(|text| FalSchemaReader::parse_schema_str(&text).ok())
+    })
+}

@@ -887,20 +887,13 @@ fn shortcut_text(app: &App, _width: u16) -> String {
     } else if !app.command_queue().is_empty() {
         // A held order is not a broken queue: the bar says what it is waiting
         // for, or «N en cola» over a modal reads as if nothing would ever leave.
-        let hint = if app.queue_waits_for_the_modal() {
-            tr!(app, "queue-modal-hint")
+        // The count itself is painted by the status bar at the end of the row;
+        // saying it here too put «N en cola» twice on the same bar.
+        if app.queue_waits_for_the_modal() {
+            tr!(app, "queue-modal-hint").to_string()
         } else {
-            tr!(app, "queue-edit-hint")
-        };
-        format!(
-            "{} {}",
-            i18n::t(
-                &app.lang,
-                "queue-count",
-                &[("count", &app.command_queue().len())]
-            ),
-            hint
-        )
+            tr!(app, "queue-edit-hint").to_string()
+        }
     } else {
         // The keys that work in the state you are in, most useful first: the
         // footer used to say `/help` whatever was happening, which teaches
@@ -1767,6 +1760,22 @@ mod narrow_header_tests {
             .iter()
             .map(|c| c.symbol())
             .collect()
+    }
+
+    /// Encargo 274: with a message in the queue the bottom bar said «1 en
+    /// cola» twice — once inside the shortcuts and once at the end of the row.
+    #[test]
+    fn a_queued_message_is_counted_once_on_the_bar() {
+        use blazer_core::command_queue::{CommandPriority, QueuedCommand};
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.command_queue().push(
+            QueuedCommand::SlashCommand("/lang en".into()),
+            CommandPriority::Normal,
+        );
+        let bar = status_bar(&mut app, 120);
+        let count = bar.matches("en cola").count();
+        assert_eq!(count, 1, "the queue is counted once, not twice: {bar:?}");
     }
 }
 

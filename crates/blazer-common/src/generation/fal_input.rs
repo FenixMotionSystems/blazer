@@ -12,6 +12,7 @@ use super::request::{GenerationRequest, TranslationNotes};
 use super::schema::ExtractedFalSchema;
 use super::types::GenerationSlot;
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 
 /// The input body for the endpoint, and what could not be carried over.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,6 +51,55 @@ fn slot_for_field(field: &str) -> Option<GenerationSlot> {
         .iter()
         .copied()
         .find(|slot| slot_fields(*slot).contains(&field))
+}
+
+/// Every slot that can fill `field`: a list field takes the image to edit or
+/// the references, whichever the call gave.
+fn slots_for_field<'a>(field: &'a str) -> impl Iterator<Item = GenerationSlot> + 'a {
+    GenerationSlot::all()
+        .iter()
+        .copied()
+        .filter(move |slot| slot_fields(*slot).contains(&field))
+}
+
+/// Whether the endpoint's schema has a field that carries `slot`.
+pub fn schema_takes_slot(schema: &ExtractedFalSchema, slot: GenerationSlot) -> bool {
+    slot_fields(slot)
+        .iter()
+        .any(|field| schema.properties.contains_key(*field))
+}
+
+/// The slots of `inputs` an endpoint has no field for, with how many files
+/// each carries: what a call sent there as is would lose. Empty when the
+/// endpoint's schema is not known — nobody can promise what an unread schema
+/// takes.
+pub fn dropped_slots(
+    endpoint: &str,
+    inputs: &BTreeMap<GenerationSlot, Vec<String>>,
+) -> Vec<(GenerationSlot, usize)> {
+    let Some(schema) = super::schema::endpoint_schema(endpoint) else {
+        return Vec::new();
+    };
+    inputs
+        .iter()
+        .filter(|(slot, values)| !values.is_empty() && !schema_takes_slot(&schema, **slot))
+        .map(|(slot, values)| (*slot, values.len()))
+        .collect()
+}
+
+/// Whether every required field of the schema is covered by the prompt or by
+/// one of the given slots. Moving a call to another operation is only safe
+/// when the target endpoint would not refuse it for a missing field.
+pub fn required_fields_covered(
+    schema: &ExtractedFalSchema,
+    given: &BTreeMap<GenerationSlot, Vec<String>>,
+) -> bool {
+    schema.properties.iter().all(|(field, info)| {
+        !info.required
+            || info.default_value.is_some()
+            || field == "prompt"
+            || slots_for_field(field).any(|slot| given.get(&slot).is_some_and(|v| !v.is_empty()))
+    })
 }
 
 /// fal's named sizes, by the ratio people ask for.
@@ -355,10 +405,22 @@ pub fn build_fal_input(
                 Some(choice) if info.enum_values.iter().any(|v| v == choice) => {
                     b.body.insert(name.clone(), value.clone());
                 }
-                _ => b.notes.dropped.push(format!(
-                    "opción {name} = {value} (este modelo acepta: {})",
-                    info.enum_values.join(", ")
-                )),
+                _ => {
+                    // A file-valued switch never echoes its value into the
+                    // notes: inlined, that value is a whole image, and the
+                    // notes reach the tool result and the session history.
+                    if name.ends_with("_url") || name.ends_with("_urls") {
+                        b.notes.dropped.push(format!(
+                            "opción {name} (este modelo acepta: {})",
+                            info.enum_values.join(", ")
+                        ));
+                    } else {
+                        b.notes.dropped.push(format!(
+                            "opción {name} = {value} (este modelo acepta: {})",
+                            info.enum_values.join(", ")
+                        ));
+                    }
+                }
             },
             Some(_) => {
                 b.body.insert(name.clone(), value.clone());
@@ -831,5 +893,38 @@ mod tests {
         assert_eq!(input.body["negative_prompt"], "blur");
         assert!(input.body.get("elements").is_none());
         assert_eq!(input.notes.dropped.len(), 1, "{:?}", input.notes);
+    }
+
+    #[test]
+    fn a_dropped_file_valued_switch_never_echoes_its_content_into_the_notes() {
+        // Inlined, a file-valued switch is a whole image; the notes reach the
+        // tool result and the session history, so they must never carry it.
+        let mut model_options = BTreeMap::new();
+        model_options.insert(
+            "markup_image_url".into(),
+            json!("data:image/png;base64,QUJDREVGRw=="),
+        );
+        let input = build_fal_input(
+            &schema("meta/muse-image-2/edit"),
+            &request(
+                GenerationOperation::EditImage,
+                &[(GenerationSlot::Src, &["https://x/src.png"])],
+                GenerationOptions {
+                    model_options,
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+        assert!(
+            input.body.get("markup_image_url").is_none(),
+            "muse has no such field"
+        );
+        let notes = input.notes.dropped.join(" | ");
+        assert!(notes.contains("markup_image_url"), "{notes}");
+        assert!(
+            !notes.contains("QUJDREVGRw"),
+            "the inline image never reaches the notes: {notes}"
+        );
     }
 }
