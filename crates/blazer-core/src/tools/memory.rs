@@ -782,17 +782,159 @@ pub fn extract_h1_title(content: &str) -> Option<String> {
     None
 }
 
+// =============================================================================
+// Note descriptions — one line, in the note's frontmatter and in the index
+// =============================================================================
+
+/// Longest a note's description can be. It rides in the frontmatter of the
+/// note and in its MEMORY.md index line, so it stays one short line.
+pub const MAX_DESCRIPTION_CHARS: usize = 200;
+
+/// Collapse a raw description to the one line that gets stored: every
+/// whitespace run (newlines included) becomes a single space, and the text is
+/// cut at [`MAX_DESCRIPTION_CHARS`]. What is stored can therefore never break
+/// the frontmatter line or the index line it is shown in.
+pub fn sanitize_description(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_DESCRIPTION_CHARS)
+        .collect()
+}
+
+/// The byte range of a note's frontmatter fields: the lines between the
+/// opening `---` and the closing one. `None` when the content does not open
+/// with a frontmatter we recognise — an opening delimiter without its closing
+/// one is body text, not a header.
+fn frontmatter_fields(content: &str) -> Option<(usize, usize)> {
+    let open = if content.starts_with("---\r\n") {
+        5
+    } else if content.starts_with("---\n") {
+        4
+    } else {
+        return None;
+    };
+    let rest = &content[open..];
+    let mut pos = 0;
+    loop {
+        let end = rest[pos..].find('\n').map(|i| pos + i).unwrap_or(rest.len());
+        if rest[pos..end].trim_end_matches('\r') == "---" {
+            return Some((open, open + pos));
+        }
+        if end == rest.len() {
+            return None;
+        }
+        pos = end + 1;
+    }
+}
+
+/// Quote a description as a YAML double-quoted scalar. After
+/// [`sanitize_description`] the only characters that could break the line are
+/// the quote and the backslash, and both are escaped here.
+fn quote_description(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The inverse of [`quote_description`]; a value that is not quoted is taken
+/// as it is, so a hand-written frontmatter still reads.
+fn unquote_description(value: &str) -> String {
+    let value = value.trim();
+    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+        value[1..value.len() - 1]
+            .replace("\\\\", "\\")
+            .replace("\\\"", "\"")
+    } else {
+        value.to_string()
+    }
+}
+
+/// The description a note carries in its frontmatter, if any.
+pub fn note_description(content: &str) -> Option<String> {
+    let (start, end) = frontmatter_fields(content)?;
+    content[start..end].lines().find_map(|line| {
+        let value = line.trim().strip_prefix("description:")?.trim();
+        Some(unquote_description(value))
+    })
+}
+
+/// The content to write for a note, with its description where it belongs.
+///
+/// * `description` is the tool argument. When it is given it wins: it is
+///   merged into the frontmatter the content already has (the other fields
+///   are kept), or a frontmatter is opened when the content has none.
+/// * When the argument is absent, a content that already carries its own
+///   frontmatter is left byte for byte as it is — that header was written on
+///   purpose — and any other content gets `previous` back, so updating a note
+///   without passing the argument does not lose the description it had.
+pub fn merge_note_description(
+    content: &str,
+    description: Option<&str>,
+    previous: Option<&str>,
+) -> String {
+    let argument = description
+        .map(sanitize_description)
+        .filter(|d| !d.is_empty());
+    match frontmatter_fields(content) {
+        Some((start, end)) => {
+            let Some(d) = argument else {
+                return content.to_string();
+            };
+            let line = format!("description: {}\n", quote_description(&d));
+            let mut merged = String::with_capacity(content.len() + line.len());
+            merged.push_str(&content[..start]);
+            let mut replaced = false;
+            for field in content[start..end].split_inclusive('\n') {
+                if !replaced && field.trim_start().starts_with("description:") {
+                    merged.push_str(&line);
+                    replaced = true;
+                } else {
+                    merged.push_str(field);
+                }
+            }
+            if !replaced {
+                merged.push_str(&line);
+            }
+            merged.push_str(&content[end..]);
+            merged
+        }
+        None => {
+            let d = argument.or_else(|| {
+                previous
+                    .map(sanitize_description)
+                    .filter(|d| !d.is_empty())
+            });
+            match d {
+                Some(d) => format!(
+                    "---\ndescription: {}\n---\n{}",
+                    quote_description(&d),
+                    content
+                ),
+                None => content.to_string(),
+            }
+        }
+    }
+}
+
 /// Add or update an entry in `<scope_dir>/MEMORY.md`.
-/// Entry format: `- [rel_path](rel_path) — title`
+/// Entry format: `- [rel_path](rel_path) — text`, where the text is the
+/// note's description when it has one and its H1 title otherwise: the index
+/// is what the model reads to choose which note to open, and a title alone
+/// did not say what the note was for.
 /// If MEMORY.md doesn't exist, creates it with a header.
-/// If the entry for `rel_path` already exists, updates its title in-place (no duplicate).
+/// If the entry for `rel_path` already exists, updates its line in-place (no duplicate).
 pub fn upsert_memory_index_entry(
     scope_dir: &std::path::Path,
     rel_path: &str,
     title: &str,
+    description: Option<&str>,
 ) -> anyhow::Result<()> {
     let memory_md_path = scope_dir.join("MEMORY.md");
-    let entry_line = format!("- [{}]({}) — {}", rel_path, rel_path, title);
+    let text = match description.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) => d,
+        None => title,
+    };
+    let entry_line = format!("- [{}]({}) — {}", rel_path, rel_path, text);
 
     let existing = if memory_md_path.exists() {
         std::fs::read_to_string(&memory_md_path)
@@ -1066,12 +1208,18 @@ pub async fn memory_save(
         .and_then(|c| c.as_str())
         .ok_or_else(|| anyhow::anyhow!("missing 'content' argument"))?;
 
+    let description = args.get("description").and_then(|d| d.as_str());
+
     // Check if this scope is remote
     let remote = remote_memory_from_manifest(manifest);
     if is_remote_scope(scope, &remote) {
         let remote = remote.unwrap();
         let client = HttpMemoryRemote::for_linked_project(&remote, remote_token);
-        client.put(scope, rel_path, content).await?;
+        // The server reads the note it is about to overwrite, so the
+        // description an update does not pass is preserved there; here only
+        // the argument is merged into the content's own frontmatter.
+        let merged = merge_note_description(content, description, None);
+        client.put(scope, rel_path, &merged).await?;
         return Ok(format!(
             "Memory saved to the project on the server [{scope}] {}. The web and every machine \
              linked to this project see it; this folder's own notes are in [project].",
@@ -1088,12 +1236,31 @@ pub async fn memory_save(
         })?;
     }
 
-    std::fs::write(&target, content)
+    // The description an update does not pass is the one the note already
+    // has: read it before the overwrite, so saving again without the
+    // argument does not lose it.
+    let previous = std::fs::read_to_string(&target)
+        .ok()
+        .and_then(|old| note_description(&old));
+    // A content with a header of its own that says nothing about the
+    // description has not dropped it either: the old one goes into that header.
+    let description = description
+        .filter(|d| !d.trim().is_empty())
+        .or_else(|| previous.as_deref().filter(|_| note_description(content).is_none()));
+    let merged = merge_note_description(content, description, previous.as_deref());
+
+    std::fs::write(&target, &merged)
         .map_err(|e| anyhow::anyhow!("cannot write '{}': {}", target.display(), e))?;
 
-    // Auto-update MEMORY.md index with this file's H1 title
-    if let Some(title) = extract_h1_title(content) {
-        let _ = upsert_memory_index_entry(&base_dir, rel_path, &title);
+    // Auto-update MEMORY.md index: the note's description when it has one,
+    // its H1 title otherwise.
+    if let Some(title) = extract_h1_title(&merged) {
+        let _ = upsert_memory_index_entry(
+            &base_dir,
+            rel_path,
+            &title,
+            note_description(&merged).as_deref(),
+        );
     }
 
     Ok(format!("Memory saved to [{scope}] {}", target.display()))
@@ -1107,8 +1274,8 @@ mod tests {
         // file, and it removed the file while leaving MEMORY.md advertising it.
         // The agent trusts that index to know what it remembers.
         let dir = tempfile::tempdir().unwrap();
-        upsert_memory_index_entry(dir.path(), "notes/one.md", "Primera").unwrap();
-        upsert_memory_index_entry(dir.path(), "notes/two.md", "Segunda").unwrap();
+        upsert_memory_index_entry(dir.path(), "notes/one.md", "Primera", None).unwrap();
+        upsert_memory_index_entry(dir.path(), "notes/two.md", "Segunda", None).unwrap();
 
         remove_memory_index_entry(dir.path(), "notes/one.md").unwrap();
 
@@ -1141,7 +1308,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(remove_memory_index_entry(dir.path(), "ghost.md").is_ok());
 
-        upsert_memory_index_entry(dir.path(), "real.md", "Real").unwrap();
+        upsert_memory_index_entry(dir.path(), "real.md", "Real", None).unwrap();
         assert!(remove_memory_index_entry(dir.path(), "ghost.md").is_ok());
         let index = std::fs::read_to_string(dir.path().join("MEMORY.md")).unwrap();
         assert!(index.contains("real.md"), "an unrelated entry is untouched");
@@ -1452,7 +1619,7 @@ mod tests {
     #[test]
     fn upsert_creates_memory_md_when_absent() {
         let dir = TempDir::new().unwrap();
-        upsert_memory_index_entry(dir.path(), "feature.md", "My Feature").unwrap();
+        upsert_memory_index_entry(dir.path(), "feature.md", "My Feature", None).unwrap();
         let content = fs::read_to_string(dir.path().join("MEMORY.md")).unwrap();
         assert!(content.contains("- [feature.md](feature.md) — My Feature"));
     }
@@ -1466,7 +1633,7 @@ mod tests {
             "# MEMORY.md\n\n- [old.md](old.md) — Old thing\n",
         )
         .unwrap();
-        upsert_memory_index_entry(dir.path(), "new.md", "New thing").unwrap();
+        upsert_memory_index_entry(dir.path(), "new.md", "New thing", None).unwrap();
         let content = fs::read_to_string(&memory_md).unwrap();
         assert!(content.contains("- [old.md](old.md) — Old thing"));
         assert!(content.contains("- [new.md](new.md) — New thing"));
@@ -1481,7 +1648,7 @@ mod tests {
             "# MEMORY.md\n\n- [feature.md](feature.md) — Old title\n",
         )
         .unwrap();
-        upsert_memory_index_entry(dir.path(), "feature.md", "New title").unwrap();
+        upsert_memory_index_entry(dir.path(), "feature.md", "New title", None).unwrap();
         let content = fs::read_to_string(&memory_md).unwrap();
         assert_eq!(
             content.lines().filter(|l| l.contains("feature.md")).count(),
@@ -1889,6 +2056,322 @@ mod tests {
     fn is_remote_scope_returns_none_without_remote() {
         assert!(!is_remote_scope("workspace", &None));
         assert!(!is_remote_scope("global", &None));
+    }
+
+    // --- Note descriptions (encargo 273) ---
+
+    fn manifest_with_workspace(dir: &Path) -> String {
+        serde_json::json!({
+            "memory": { "workspace": dir.display().to_string() }
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_note_saved_with_a_description_carries_it_in_frontmatter_and_in_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = manifest_with_workspace(dir.path());
+        memory_save(
+            &serde_json::json!({
+                "scope": "project",
+                "path": "riego.md",
+                "content": "# Riego\n\nPor la mañana.\n",
+                "description": "Cuándo regar los tomates"
+            }),
+            Some(&manifest),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let note = std::fs::read_to_string(dir.path().join("riego.md")).unwrap();
+        assert!(
+            note.starts_with("---\ndescription: \"Cuándo regar los tomates\"\n---\n# Riego\n"),
+            "{note}"
+        );
+        assert_eq!(
+            note_description(&note).as_deref(),
+            Some("Cuándo regar los tomates")
+        );
+
+        let index = std::fs::read_to_string(dir.path().join("MEMORY.md")).unwrap();
+        assert!(
+            index.contains("- [riego.md](riego.md) — Cuándo regar los tomates"),
+            "{index}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_update_with_a_header_of_its_own_keeps_the_description_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = manifest_with_workspace(dir.path());
+        for args in [
+            serde_json::json!({"scope": "project", "path": "riego.md",
+                "content": "# Riego\n", "description": "Cuándo regar"}),
+            serde_json::json!({"scope": "project", "path": "riego.md",
+                "content": "---\ntags: [huerto]\n---\n# Riego\n\nPor la tarde.\n"}),
+        ] {
+            memory_save(&args, Some(&manifest), None).await.unwrap();
+        }
+        let note = std::fs::read_to_string(dir.path().join("riego.md")).unwrap();
+        assert_eq!(note_description(&note).as_deref(), Some("Cuándo regar"), "{note}");
+        assert!(note.contains("tags: [huerto]") && note.contains("Por la tarde"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn a_note_saved_without_a_description_keeps_the_old_shape() {
+        // Without the argument nothing changes: no frontmatter, and the index
+        // line keeps showing the title.
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = manifest_with_workspace(dir.path());
+        memory_save(
+            &serde_json::json!({
+                "scope": "project",
+                "path": "riego.md",
+                "content": "# Riego\n\nPor la mañana.\n"
+            }),
+            Some(&manifest),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let note = std::fs::read_to_string(dir.path().join("riego.md")).unwrap();
+        assert_eq!(note, "# Riego\n\nPor la mañana.\n");
+        assert_eq!(note_description(&note), None);
+
+        let index = std::fs::read_to_string(dir.path().join("MEMORY.md")).unwrap();
+        assert!(index.contains("- [riego.md](riego.md) — Riego"), "{index}");
+    }
+
+    #[tokio::test]
+    async fn updating_a_note_without_the_argument_keeps_its_description() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = manifest_with_workspace(dir.path());
+        for (content, description) in [
+            ("# Riego\n\nPor la mañana.\n", Some("Cuándo regar")),
+            ("# Riego\n\nPor la tarde, desde junio.\n", None),
+        ] {
+            let mut args = serde_json::json!({
+                "scope": "project",
+                "path": "riego.md",
+                "content": content,
+            });
+            if let Some(d) = description {
+                args["description"] = serde_json::json!(d);
+            }
+            memory_save(&args, Some(&manifest), None).await.unwrap();
+        }
+
+        let note = std::fs::read_to_string(dir.path().join("riego.md")).unwrap();
+        assert_eq!(
+            note_description(&note).as_deref(),
+            Some("Cuándo regar"),
+            "{note}"
+        );
+        assert!(note.contains("Por la tarde"), "{note}");
+        // One frontmatter only.
+        assert_eq!(note.matches("---").count(), 2, "{note}");
+        let index = std::fs::read_to_string(dir.path().join("MEMORY.md")).unwrap();
+        assert!(index.contains("— Cuándo regar"), "{index}");
+        assert_eq!(
+            index.lines().filter(|l| l.contains("riego.md")).count(),
+            1,
+            "{index}"
+        );
+    }
+
+    #[test]
+    fn a_content_with_its_own_frontmatter_is_merged_not_duplicated() {
+        // The content brings a header of its own with other fields: the
+        // argument is merged into it and nothing else is lost.
+        let content = "---\ntags: [huerto]\ndescription: \"vieja\"\n---\n# Riego\n\nTexto.\n";
+        let merged = merge_note_description(content, Some("nueva: para qué sirve"), None);
+        assert_eq!(merged.matches("---").count(), 2, "{merged}");
+        assert!(merged.contains("tags: [huerto]"), "{merged}");
+        assert!(
+            merged.contains("description: \"nueva: para qué sirve\""),
+            "{merged}"
+        );
+        assert!(!merged.contains("vieja"), "{merged}");
+        assert_eq!(
+            note_description(&merged).as_deref(),
+            Some("nueva: para qué sirve")
+        );
+
+        // Without the argument the content is left byte for byte as it is.
+        let untouched = merge_note_description(content, None, Some("la de antes"));
+        assert_eq!(untouched, content);
+    }
+
+    #[test]
+    fn difficult_characters_cannot_break_the_header_or_the_index() {
+        // Newlines, quotes, colons and backslashes in the argument.
+        let raw = "línea uno\nlínea dos con \"comillas\" y: dos puntos \\ y más";
+        let clean = sanitize_description(raw);
+        assert!(!clean.contains('\n'), "{clean}");
+        let merged = merge_note_description("# T\n", Some(raw), None);
+        // The header is exactly three lines and the description round-trips.
+        let header: Vec<&str> = merged.lines().take(3).collect();
+        assert_eq!(header[0], "---");
+        assert!(header[1].starts_with("description: \""), "{header:?}");
+        assert_eq!(header[2], "---");
+        assert_eq!(note_description(&merged).as_deref(), Some(clean.as_str()));
+
+        // And it is cut at the maximum length.
+        let long = "x".repeat(MAX_DESCRIPTION_CHARS + 50);
+        assert_eq!(
+            sanitize_description(&long).chars().count(),
+            MAX_DESCRIPTION_CHARS
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_note_without_frontmatter_and_an_old_index_still_work() {
+        // Notes and indexes written before descriptions exist are read and
+        // updated as they are; nothing is migrated.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("vieja.md"), "# Vieja\n\nSyntaxis de antes.\n").unwrap();
+        std::fs::write(
+            dir.path().join("MEMORY.md"),
+            "# MEMORY.md\n\n- [vieja.md](vieja.md) — Vieja\n",
+        )
+        .unwrap();
+        let manifest = manifest_with_workspace(dir.path());
+
+        let read = memory_read(
+            &serde_json::json!({ "path": dir.path().join("vieja.md").display().to_string() }),
+            Some(&manifest),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(read.contains("Syntaxis de antes."));
+
+        // Updating it without the argument adds no frontmatter.
+        memory_save(
+            &serde_json::json!({
+                "scope": "project",
+                "path": "vieja.md",
+                "content": "# Vieja\n\nSyntaxis de antes, revisada.\n"
+            }),
+            Some(&manifest),
+            None,
+        )
+        .await
+        .unwrap();
+        let note = std::fs::read_to_string(dir.path().join("vieja.md")).unwrap();
+        assert_eq!(note_description(&note), None, "{note}");
+        assert!(!note.starts_with("---"), "{note}");
+        let index = std::fs::read_to_string(dir.path().join("MEMORY.md")).unwrap();
+        assert!(index.contains("- [vieja.md](vieja.md) — Vieja"), "{index}");
+    }
+
+    #[tokio::test]
+    async fn a_note_with_frontmatter_indexes_and_slices_as_before() {
+        // The header must not bother the readers: the H1 is still found, the
+        // sections still parse, and a section read still slices the body.
+        let dir = tempfile::tempdir().unwrap();
+        let content = "---\ndescription: \"Para qué sirve\"\n---\n# Nota\n\n## Precios\n\n45 EUR\n";
+        std::fs::write(dir.path().join("nota.md"), content).unwrap();
+        let manifest = manifest_with_workspace(dir.path());
+
+        assert_eq!(extract_h1_title(content).as_deref(), Some("Nota"));
+
+        let out = memory_index(&serde_json::json!({ "scope": "project" }), Some(&manifest), None)
+            .await
+            .unwrap();
+        assert!(out.contains("Precios"), "{out}");
+
+        let read = memory_read(
+            &serde_json::json!({
+                "path": dir.path().join("nota.md").display().to_string(),
+                "section": "Precios"
+            }),
+            Some(&manifest),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(read.contains("45 EUR"), "{read}");
+        assert!(!read.contains("description"), "{read}");
+    }
+
+    #[tokio::test]
+    async fn the_shared_scope_sends_the_description_to_the_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (server, seen) = fake_server("{}");
+        let manifest = linked_manifest(&workspace, &server);
+
+        memory_save(
+            &serde_json::json!({
+                "scope": "shared",
+                "path": "precios.md",
+                "content": "# Precios\n\n45 EUR.\n",
+                "description": "Precios acordados con el cliente"
+            }),
+            Some(&manifest),
+            Some("t0k"),
+        )
+        .await
+        .unwrap();
+
+        let (head, body) = seen.recv().unwrap();
+        assert!(
+            head.starts_with("PUT /api/memory/project:simracing/precios.md "),
+            "{head}"
+        );
+        // The frontmatter travels inside the JSON content string.
+        let sent: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let sent_content = sent["content"].as_str().unwrap();
+        assert_eq!(
+            note_description(sent_content).as_deref(),
+            Some("Precios acordados con el cliente"),
+            "{sent_content}"
+        );
+
+        // Without the argument nothing is invented here: the server keeps the
+        // old one, and the content travels exactly as it was given.
+        memory_save(
+            &serde_json::json!({
+                "scope": "shared",
+                "path": "precios.md",
+                "content": "# Precios\n\n50 EUR.\n"
+            }),
+            Some(&manifest),
+            Some("t0k"),
+        )
+        .await
+        .unwrap();
+        let (_, body) = seen.recv().unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(sent["content"].as_str().unwrap(), "# Precios\n\n50 EUR.\n");
+    }
+
+    #[test]
+    fn the_index_line_shows_the_description_instead_of_only_the_title() {
+        let dir = tempfile::tempdir().unwrap();
+        upsert_memory_index_entry(dir.path(), "a.md", "Título", Some("Para qué sirve")).unwrap();
+        let index = std::fs::read_to_string(dir.path().join("MEMORY.md")).unwrap();
+        assert!(index.contains("- [a.md](a.md) — Para qué sirve"), "{index}");
+
+        // Without one, the line is what it always was.
+        upsert_memory_index_entry(dir.path(), "b.md", "Otro título", None).unwrap();
+        let index = std::fs::read_to_string(dir.path().join("MEMORY.md")).unwrap();
+        assert!(index.contains("- [b.md](b.md) — Otro título"), "{index}");
+
+        // Updating keeps one line per note.
+        upsert_memory_index_entry(dir.path(), "a.md", "Título nuevo", Some("Otra descripción"))
+            .unwrap();
+        let index = std::fs::read_to_string(dir.path().join("MEMORY.md")).unwrap();
+        assert_eq!(
+            index.lines().filter(|l| l.contains("a.md")).count(),
+            1,
+            "{index}"
+        );
+        assert!(index.contains("— Otra descripción"), "{index}");
     }
 }
 #[cfg(test)]

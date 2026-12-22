@@ -11,12 +11,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::files::{global_memory_dir, platform_memory_dir, workspace_memory_dir};
+use blazer_core::tools::memory::{merge_note_description, note_description};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryIndexEntry {
     pub scope: String,
     pub name: String,
     pub title: Option<String>,
+    /// What the note is for and when to open it, when the note carries one
+    /// in its frontmatter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,6 +135,17 @@ pub(crate) fn extract_title(content: &str) -> Option<String> {
     })
 }
 
+/// One note as the index lists it: its title and, when the note carries one,
+/// the description that says what it is for and when to open it.
+fn memory_entry(scope: &str, name: &str, content: &str) -> MemoryIndexEntry {
+    MemoryIndexEntry {
+        scope: scope.to_string(),
+        name: name.to_string(),
+        title: extract_title(content),
+        description: note_description(content),
+    }
+}
+
 /// GET /api/memory — Index of all memory files across scopes.
 pub async fn index_handler(State(state): State<Arc<crate::AppState>>) -> impl IntoResponse {
     let mut entries = Vec::new();
@@ -150,15 +166,17 @@ pub async fn index_handler(State(state): State<Arc<crate::AppState>>) -> impl In
                             continue;
                         }
 
-                        let title = std::fs::read_to_string(&path)
-                            .ok()
-                            .and_then(|content| extract_title(&content));
-
-                        entries.push(MemoryIndexEntry {
-                            scope: scope.to_string(),
-                            name,
-                            title,
-                        });
+                        let content = std::fs::read_to_string(&path).ok();
+                        let entry = match content.as_deref() {
+                            Some(content) => memory_entry(scope, &name, content),
+                            None => MemoryIndexEntry {
+                                scope: scope.to_string(),
+                                name: name.clone(),
+                                title: None,
+                                description: None,
+                            },
+                        };
+                        entries.push(entry);
                     }
                 }
             }
@@ -191,6 +209,40 @@ pub async fn get_handler(
     }
 }
 
+/// Write one note and keep its MEMORY.md entry in step.
+///
+/// The description an update does not carry is the one the note already has:
+/// it is read before the overwrite and put back when the new content brings
+/// no frontmatter of its own, so neither the panel nor a linked machine loses
+/// it by saving. The index line shows the description when there is one, and
+/// the title otherwise, exactly as the agent's own memory_save does.
+fn write_note(dir: &std::path::Path, name: &str, content: &str) -> Result<(), StatusCode> {
+    let path = dir.join(name);
+    let previous = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|old| note_description(&old));
+    let merged = merge_note_description(content, None, previous.as_deref());
+
+    // Atomic write: write to a temp file then rename
+    let temp_path = path.with_extension(".md.tmp");
+    std::fs::write(&temp_path, &merged).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    std::fs::rename(&temp_path, &path).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    // The mirror of the delete case: a note written from the panel and left
+    // out of the index is one the agent never learns exists.
+    let title = extract_title(&merged).unwrap_or_else(|| name.to_string());
+    let description = note_description(&merged);
+    if let Err(error) = blazer_core::tools::memory::upsert_memory_index_entry(
+        dir,
+        name,
+        &title,
+        description.as_deref(),
+    ) {
+        tracing::warn!(error = %error, name = %name, "MEMORY.md not updated after write");
+    }
+    Ok(())
+}
+
 /// PUT /api/memory/:scope/:name — Create or update a memory file.
 pub async fn put_handler(
     State(state): State<Arc<crate::AppState>>,
@@ -211,31 +263,9 @@ pub async fn put_handler(
         }
     }
 
-    let path = dir.join(name);
-
-    // Atomic write: write to a temp file then rename
-    let temp_path = path.with_extension(".md.tmp");
-    match std::fs::write(&temp_path, &payload.content) {
-        Ok(_) => {
-            if std::fs::rename(&temp_path, &path).is_err() {
-                return Err(StatusCode::INTERNAL_SERVER_ERROR);
-            }
-            // The mirror of the delete case: a note written from the panel and
-            // left out of the index is one the agent never learns exists. The
-            // agent's own memory_save has always maintained this; the panel
-            // simply never did.
-            //
-            // Title from the same H1 the listing uses, so the index and the
-            // list agree on what a file is called.
-            let title = extract_title(&payload.content).unwrap_or_else(|| name.to_string());
-            if let Err(error) =
-                blazer_core::tools::memory::upsert_memory_index_entry(&dir, name, &title)
-            {
-                tracing::warn!(error = %error, name = %name, "MEMORY.md not updated after write");
-            }
-            Ok(StatusCode::OK)
-        }
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    match write_note(&dir, name, &payload.content) {
+        Ok(()) => Ok(StatusCode::OK),
+        Err(status) => Err(status),
     }
 }
 
@@ -399,5 +429,59 @@ mod tests {
     fn an_unknown_scope_is_still_refused() {
         let base = std::path::Path::new("/tmp/blazer-memtest");
         assert!(scope_dir_in(base, "web", "invented").is_err());
+    }
+
+    // --- Note descriptions (encargo 273) ---
+
+    #[test]
+    fn saving_over_a_note_keeps_the_description_it_had() {
+        // The panel edits the whole file, but a linked machine's memory_save
+        // may send a content with no frontmatter at all: the description the
+        // note already had is put back, in the file and in the index line.
+        let dir = tempfile::tempdir().unwrap();
+        let with_description = "---\ndescription: \"Cuándo regar\"\n---\n# Riego\n\nPor la mañana.\n";
+        write_note(dir.path(), "riego.md", with_description).unwrap();
+        write_note(dir.path(), "riego.md", "# Riego\n\nPor la tarde.\n").unwrap();
+
+        let note = std::fs::read_to_string(dir.path().join("riego.md")).unwrap();
+        assert_eq!(note_description(&note).as_deref(), Some("Cuándo regar"), "{note}");
+        assert!(note.contains("Por la tarde"), "{note}");
+        assert_eq!(note.matches("---").count(), 2, "{note}");
+
+        let index = std::fs::read_to_string(dir.path().join("MEMORY.md")).unwrap();
+        assert!(index.contains("- [riego.md](riego.md) — Cuándo regar"), "{index}");
+        assert_eq!(
+            index.lines().filter(|l| l.contains("riego.md")).count(),
+            1,
+            "{index}"
+        );
+    }
+
+    #[test]
+    fn saving_a_content_with_its_own_frontmatter_does_not_duplicate_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = "---\ntags: [huerto]\ndescription: \"La suya\"\n---\n# Riego\n\nTexto.\n";
+        write_note(dir.path(), "riego.md", content).unwrap();
+
+        let note = std::fs::read_to_string(dir.path().join("riego.md")).unwrap();
+        assert_eq!(note, content, "a content with its own header is kept as it is");
+        let index = std::fs::read_to_string(dir.path().join("MEMORY.md")).unwrap();
+        assert!(index.contains("— La suya"), "{index}");
+    }
+
+    #[test]
+    fn the_index_entry_carries_the_description_when_there_is_one() {
+        let entry = memory_entry(
+            "workspace",
+            "riego.md",
+            "---\ndescription: \"Cuándo regar\"\n---\n# Riego\n\nTexto.\n",
+        );
+        assert_eq!(entry.title.as_deref(), Some("Riego"));
+        assert_eq!(entry.description.as_deref(), Some("Cuándo regar"));
+
+        // A note old enough to have no frontmatter lists as it always did.
+        let old = memory_entry("workspace", "vieja.md", "# Vieja\n\nTexto.\n");
+        assert_eq!(old.title.as_deref(), Some("Vieja"));
+        assert_eq!(old.description, None);
     }
 }

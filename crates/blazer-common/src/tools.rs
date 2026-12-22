@@ -1004,7 +1004,7 @@ impl ToolType {
             Self::ProposePlan => "Put the research plan you just wrote in front of the user for approval, and wait for their verdict",
             Self::MemoryIndex => "Build a JSON index of memory files with section headers and line ranges for a scope",
             Self::MemoryRead => "Read a memory file, optionally scoped to a specific section by header text",
-            Self::MemorySave => "Write or update a markdown file in a memory scope. Choose the scope by who the fact is for: project (this project's notes, kept in ~/.blazer/workspaces/<project>/memory/, never inside the repository), platform (this Blazer install's preferences), global (notes that belong to every project). Save durable facts, decisions and preferences — not transient state or anything re-derivable from the code. Run memory_index first and update an existing file rather than writing a near-duplicate",
+            Self::MemorySave => "Save one fact per note in a memory scope; run memory_index first and update an existing note instead of writing a near-duplicate. Choose the scope by who the fact is for: project (this project's notes, in ~/.blazer/workspaces/<project>/memory/, never inside the repository), platform (this install's preferences), global (notes for every project). Open the note with a `# Title`; when it records a decision or a correction from the person, say why and how to apply it, with absolute dates, never 'yesterday'. Save what the person decides or corrects and what the code does not show; never save what is already in the repository, transient state, or keys and passwords. `description` is one line: what the note is for and when to open it",
             Self::SkillIndex => "Build an index of available skills in a given scope",
             Self::SkillRead => "Read the full contents of a skill by name",
             Self::SkillWrite => "Write or overwrite a skill procedural markdown file",
@@ -3439,15 +3439,19 @@ impl ToolType {
                             "project",
                             "shared"
                         ],
-                        "description": "Memory scope. Three levels, each with one home on this machine: project (~/.blazer/workspaces/<project>/memory/) holds this project's notes and is never inside the repository, platform (~/.blazer/memory/platform/<surface>/) this instalment's preferences, global (~/.blazer/memory/) the notes that belong to every project. Notes move between levels with the tools, not by hand: memory_index lists what is where, memory_read opens a note, memory_save writes it in the scope you want. The loader reads AGENTS.md/CLAUDE.md from the project root, ~/.blazer/ and <project_root>/.blazer/ on its own; those are instructions, not notes. A fourth scope, 'shared', is the project's memory on the server and exists only when this folder is linked to a server project: it does not replace 'project', it extends it to the web and to every other linked machine, so a note that must be seen there goes to 'shared' and one that belongs to this machine stays in 'project'."
+                        "description": "Memory scope: project (~/.blazer/workspaces/<project>/memory/) holds this project's notes, never inside the repository; platform (~/.blazer/memory/platform/<surface>/) this install's preferences; global (~/.blazer/memory/) the notes that belong to every project. memory_index lists what is where, memory_read opens a note, memory_save writes it in the scope you want. AGENTS.md and CLAUDE.md are read as instructions on their own, not as notes. 'shared' is the project's memory on the server and exists only when this folder is linked to a server project: it extends 'project' to the web and every linked machine, it does not replace it"
                     },
                     "path": {
                         "type": "string",
-                        "description": "Filename or subpath within the scope (e.g. 'stack.md', 'auth/decisions.md'). The scope's folder is created for you and a note is read back by its full path, but the index in the system prompt lists only the files at the root of each memory folder: a note filed under a subfolder is saved and readable, and stays out of that index. For user/project/local scopes the loader only auto-includes AGENTS.md and CLAUDE.md; other files are still saved and indexable but won't be auto-loaded into the system prompt."
+                        "description": "Filename or subpath within the scope (e.g. 'stack.md', 'auth/decisions.md'). The scope's folder is created for you, but the index in the system prompt lists only the files at the root of each memory folder: a note under a subfolder is saved and readable, and stays out of that index"
                     },
                     "content": {
                         "type": "string",
                         "description": "Full markdown content to write"
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Optional, one line: what the note is for and when to open it. Saved in the note's frontmatter and shown in its MEMORY.md index line; an update that omits it keeps the existing one. No line breaks, 200 characters at most"
                     }
                 },
                 "required": ["scope", "path", "content"]
@@ -4893,7 +4897,7 @@ impl ToolType {
             Self::CopyFile => "from: str, to: str",
             Self::MemoryIndex => "scope?: str",
             Self::MemoryRead => "path: str, section?: str",
-            Self::MemorySave => "scope: str, path: str, content: str",
+            Self::MemorySave => "scope: str, path: str, content: str, description?: str",
             Self::SkillIndex => "scope?: str",
             Self::SkillRead => "name: str, scope?: str",
             Self::SkillWrite => "name: str, description: str, body: str, category?: str, scope?: str",
@@ -5044,7 +5048,7 @@ impl ToolType {
             Self::CopyFile => "from: str, to: str",
             Self::MemoryIndex => "scope?: str",
             Self::MemoryRead => "path: str, section?: str",
-            Self::MemorySave => "scope: str, path: str, content: str",
+            Self::MemorySave => "scope: str, path: str, content: str, description?: str",
             Self::SkillIndex => "scope?: str",
             Self::SkillRead => "name: str, scope?: str",
             Self::SkillWrite => "name: str, description: str, body: str, category?: str, scope?: str",
@@ -6336,6 +6340,62 @@ mod tests {
                 !desc.contains(old),
                 "description still teaches an old scope {old:?}: {desc}"
             );
+        }
+    }
+
+    /// Encargo 273: the how-to `memory_save` gained (one fact per note, why
+    /// and how, absolute dates, what not to save) had to be paid for inside
+    /// the same budget, because this text rides in EVERY request. 2227 bytes
+    /// is what the tool measured before the change — description 489 plus
+    /// serialized schema 1738 — and the total may not grow past it.
+    #[test]
+    fn memory_save_tool_text_does_not_grow() {
+        const BEFORE_ENCARGO_273: usize = 2227;
+        let description = ToolType::MemorySave.description();
+        let schema = serde_json::to_string(&ToolType::MemorySave.parameters_schema()).unwrap();
+        let total = description.len() + schema.len();
+        assert!(
+            total <= BEFORE_ENCARGO_273,
+            "memory_save's text is {total} bytes (description {} + schema {}); \
+             it measured {BEFORE_ENCARGO_273} before encargo 273 and may not grow",
+            description.len(),
+            schema.len()
+        );
+    }
+
+    /// Encargo 273: `description` is optional, so it is not in `required`,
+    /// and the short parameter lists name it too.
+    #[test]
+    fn memory_save_offers_an_optional_description() {
+        let schema = ToolType::MemorySave.parameters_schema();
+        let props = schema["properties"].as_object().expect("properties");
+        assert!(props.contains_key("description"), "{props:?}");
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .expect("required")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(!required.contains(&"description"), "{required:?}");
+        assert!(ToolType::MemorySave.args_hint().contains("description?: str"));
+        assert!(ToolType::MemorySave.prompt_description().contains("description?: str"));
+    }
+
+    /// Encargo 273: what the description now teaches, in the words the test
+    /// pins so a later edit cannot quietly drop one of the rules.
+    #[test]
+    fn memory_save_description_teaches_how_to_write_a_note() {
+        let desc = ToolType::MemorySave.description();
+        for needle in [
+            "one fact per note",
+            "update an existing note",
+            "`# Title`",
+            "why and how to apply it",
+            "absolute dates",
+            "keys and passwords",
+            "what the code does not show",
+        ] {
+            assert!(desc.contains(needle), "description lacks {needle:?}: {desc}");
         }
     }
 
