@@ -89,6 +89,10 @@ mod personalization;
 mod pieces;
 mod push;
 mod relay;
+#[cfg(test)]
+mod relay_test_support;
+mod relay_anthropic;
+mod relay_responses;
 mod remote;
 mod research;
 mod runner;
@@ -2728,6 +2732,22 @@ async fn main() -> Result<()> {
         .route(
             "/v1/chat/completions",
             post(relay::relay_chat_completions).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
+        // The same relay speaking the other two model formats: Anthropic's
+        // /v1/messages (Claude Code and friends) and OpenAI's /v1/responses
+        // (Codex and friends). Same credential, same provider/model naming,
+        // same 128 MB body limit for inline images.
+        .route(
+            "/v1/messages",
+            post(relay_anthropic::relay_messages).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
+        .route(
+            "/v1/messages/count_tokens",
+            post(relay_anthropic::count_tokens).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
+        .route(
+            "/v1/responses",
+            post(relay_responses::relay_responses).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
         )
         .route("/v1/audio/speech", post(speech_relay::relay_audio_speech))
         .route("/api/tools", get(tools_handler))
