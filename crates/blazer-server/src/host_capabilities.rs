@@ -831,7 +831,7 @@ pub fn build_host_capabilities_manifest(
             // spelling of `project`, still answered when a conversation that
             // learned it asks, and no longer taught here.
             json!("Three memory levels: `project` for this project's shared context, `platform` for app/surface-level preferences, and `global` only when the user explicitly wants cross-surface carry-over."),
-            json!("Call memory_index(scope) to browse files with section line ranges. Call memory_read(path, section?) to load a file or a specific section. Call memory_save(scope, path, content) to persist notes."),
+            json!("Call memory_index(scope) to browse files with section line ranges. Call memory_read(path, section?) to load a file or a specific section. Call memory_save(scope, path, content, description?) to persist notes — description is one line: what the note is for and when to open it."),
             json!("Only the scopes listed in memory.dirs above exist on this surface. `user` and `local` are LOCAL-runtime scope names and index nothing here — do not use them, and never read an empty result from one as evidence that nothing is stored."),
         ];
         if let Some(slug) = session_project_scope.as_deref() {

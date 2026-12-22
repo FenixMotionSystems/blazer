@@ -29,6 +29,8 @@ export interface MemoryIndexEntry {
   scope: string;
   name: string;
   title: string | null;
+  /** What the note is for and when to open it, when it carries one. */
+  description?: string | null;
 }
 
 export interface McpServerView {

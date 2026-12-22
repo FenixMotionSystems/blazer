@@ -698,4 +698,38 @@ mod tests {
         assert!(prompt.contains("`project`"), "{prompt}");
         assert!(prompt.contains("`shared`"), "{prompt}");
     }
+
+    #[test]
+    fn a_note_with_a_description_header_loads_as_it_always_did() {
+        // Encargo 273: the description lives in the note's frontmatter. The
+        // prompt loader already strips a frontmatter, so the header must not
+        // leak into the body nor hide the H1 the index line is titled with.
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let memory = temp.path().join("memory");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(&memory).unwrap();
+        std::fs::write(
+            memory.join("riego.md"),
+            "---\ndescription: \"Cuándo regar\"\n---\n# Riego\n\nPor la mañana.\n",
+        )
+        .unwrap();
+
+        // claude_memory off: the test must not read the person's real home.
+        let files = load_all_memory_files_with_options(
+            Some(&project),
+            &[MemoryRoot::new(memory, MemoryScope::Workspace)],
+            false,
+        );
+        let note = files
+            .iter()
+            .find(|file| file.path.ends_with("riego.md"))
+            .expect("the note is loaded");
+        assert!(!note.content.contains("description:"), "{}", note.content);
+        assert!(note.content.contains("# Riego"), "{}", note.content);
+
+        let prompt = render_memory_prompt(files, &[]);
+        assert!(prompt.contains("Riego"), "{prompt}");
+        assert!(!prompt.contains("Cuándo regar"), "{prompt}");
+    }
 }

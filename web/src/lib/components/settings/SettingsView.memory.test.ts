@@ -20,6 +20,7 @@ const scopeUrl = (scope: string, name: string) =>
 
 let calls: string[] = [];
 let mounted: unknown = null;
+let store: Map<string, string> = new Map();
 
 function ok(body: unknown = {}): Response {
   return new Response(JSON.stringify(body), { status: 200 });
@@ -70,7 +71,7 @@ beforeEach(() => {
   // The honest mock: a tiny store that remembers what the calls did, the way
   // the server does — a note the move deletes stops being there, and the one
   // it writes starts to be.
-  const store = new Map<string, string>([[`workspace/${NOTE}`, CONTENT]]);
+  store = new Map<string, string>([[`workspace/${NOTE}`, CONTENT]]);
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const call = `${init?.method ?? 'GET'} ${String(input).replace('http://localhost:8097', '')}`;
     calls.push(call);
@@ -90,7 +91,15 @@ beforeEach(() => {
         return ok({ content: store.get(key) });
       }
       if (call.startsWith('PUT')) {
-        store.set(key, CONTENT);
+        // Store what was actually sent, not a constant: a save that lost part
+        // of the note would look green otherwise.
+        let body: { content?: unknown } = {};
+        try {
+          body = JSON.parse(String(init?.body ?? '{}'));
+        } catch {
+          // A body that is not JSON stores nothing new.
+        }
+        store.set(key, typeof body.content === 'string' ? body.content : CONTENT);
         return ok();
       }
       store.delete(key);
@@ -196,5 +205,43 @@ describe('mover una nota', () => {
     expect(document.body.textContent).toContain('Devuelta');
     // The undo is spent: no second «Deshacer» for the undo itself.
     expect(buttonByText('Deshacer')).toBeUndefined();
+  });
+});
+
+// Encargo 273: la descripción de una nota vive en la cabecera de la nota y se
+// enseña en la lista. Guardar desde el panel no debe perderla.
+describe('la descripción de una nota', () => {
+  const DESCRIBED = '---\ndescription: "Riego y poda"\n---\n# Tomates\nRiego por la mañana.';
+
+  test('Guardar desde el panel no la pierde', async () => {
+    store.set(`workspace/${NOTE}`, DESCRIBED);
+    settingsData.memoryEntries = [
+      { scope: 'workspace', name: NOTE, title: 'Tomates', description: 'Riego y poda' },
+    ];
+    render();
+    // Enter the scope, then open the note: the editor holds the whole file.
+    document.querySelector<HTMLButtonElement>('.mem-main')?.click();
+    await settle();
+    document.querySelector<HTMLButtonElement>('.mem-main')?.click();
+    await settle();
+    const editor = document.querySelector<HTMLTextAreaElement>('#memory-editor');
+    expect(editor?.value).toContain('description: "Riego y poda"');
+
+    buttonByText('Guardar')?.click();
+    await settle();
+    expect(calls).toContain(`PUT ${scopeUrl('workspace', NOTE)}`);
+    expect(store.get(`workspace/${NOTE}`)).toContain('description: "Riego y poda"');
+    expect(store.get(`workspace/${NOTE}`)).toContain('Riego por la mañana.');
+  });
+
+  test('la lista enseña la descripción además del título', async () => {
+    settingsData.memoryEntries = [
+      { scope: 'workspace', name: NOTE, title: 'Tomates', description: 'Riego y poda' },
+    ];
+    render();
+    document.querySelector<HTMLButtonElement>('.mem-main')?.click();
+    await settle();
+    expect(document.body.textContent).toContain('Tomates');
+    expect(document.body.textContent).toContain('Riego y poda');
   });
 });

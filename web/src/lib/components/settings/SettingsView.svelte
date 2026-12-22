@@ -728,6 +728,7 @@
                       <span class="mem-body">
                         <span class="mem-name">{entry.name}</span>
                         {#if entry.title}<span class="mem-meta">{entry.title}</span>{/if}
+                        {#if entry.description}<span class="mem-meta">{entry.description}</span>{/if}
                       </span>
                       <span class="mem-chev" aria-hidden="true">›</span>
                     </button>
