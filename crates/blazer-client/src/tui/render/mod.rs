@@ -1535,6 +1535,54 @@ mod mode_line_tests {
             "on a 30-row screen the line is row 28, above the status bar"
         );
     }
+
+    /// Encargo 265 B: at the bottom the mode is painted once, not twice in a
+    /// row. The line under the composer keeps the mode and its Shift+Tab hint;
+    /// the status bar keeps the status and the keys, without the mode again.
+    #[test]
+    fn the_mode_is_painted_once_at_the_bottom_in_both_languages() {
+        // A wide emoji leaves a blank cell behind, so rows are compared with
+        // their whitespace collapsed.
+        fn squashed(row: &str) -> String {
+            row.split_whitespace().collect::<Vec<_>>().join(" ")
+        }
+        for (lang, hint, ready) in [
+            (crate::tui::i18n::lang_es(), "Shift+Tab para cambiar", "Listo"),
+            (crate::tui::i18n::lang_en(), "Shift+Tab to cycle", "Ready"),
+        ] {
+            for (width, height) in [(120u16, 30u16), (80, 24), (80, 12)] {
+                let mut app = app_in(lang.clone(), "auto");
+                app.status = crate::tui::models::AppStatus::Ready;
+                let terminal = draw(&mut app, width, height);
+                let rows: Vec<String> = rows(&terminal).iter().map(|r| squashed(r)).collect();
+                let label = "⚡ auto";
+                let bottom = &rows[rows.len() - 2..];
+                let painted = bottom.iter().filter(|row| row.contains(label)).count();
+                assert_eq!(
+                    painted, 1,
+                    "the mode is painted {painted} times in the last two rows at \
+                     {width}x{height}:\n{}",
+                    rows.join("\n")
+                );
+                let line = rows.iter().find(|row| row.contains(hint)).unwrap_or_else(|| {
+                    panic!("no hint at {width}x{height}:\n{}", rows.join("\n"))
+                });
+                assert!(
+                    line.contains(label),
+                    "the line keeps the mode next to its hint: {line:?}"
+                );
+                let status = rows.last().expect("the status bar row");
+                assert!(
+                    !status.contains(label),
+                    "the status bar does not repeat the mode: {status:?}"
+                );
+                assert!(
+                    status.contains(ready),
+                    "the status bar keeps the status: {status:?}"
+                );
+            }
+        }
+    }
 }
 
 /// The branch of the folder rides the mode line, under the composer (13-12:

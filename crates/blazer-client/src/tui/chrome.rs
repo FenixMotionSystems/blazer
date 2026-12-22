@@ -419,29 +419,11 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &mut Ap
     // signal is set.
     let is_running = app.active_session().is_some_and(|s| s.is_agent_running);
 
-    let mode = app
-        .active_session()
-        .map_or("chat".to_string(), |s| s.mode.clone());
-    let mode_label = match mode.as_str() {
-        "ask" => tr!(app, "mode-ask"),
-        "edit" => tr!(app, "mode-edit"),
-        "auto" => tr!(app, "mode-auto"),
-        "yolo" => tr!(app, "mode-yolo"),
-        "plan" => tr!(app, "mode-plan"),
-        _ => tr!(app, "mode-chat"),
-    };
-
+    // The mode is not painted on this row: it lives on the line under the
+    // composer, next to the key that changes it, and painting it here too put
+    // it twice in a row at the bottom of the screen (encargo 265). The top bar
+    // still names it, so no view loses it.
     let mut status_spans: Vec<Span<'static>> = vec![
-        Span::styled(
-            format!(" {} ", mode_label),
-            Style::default()
-                .fg(if mode == "yolo" {
-                    theme.error
-                } else {
-                    theme.accent
-                })
-                .add_modifier(Modifier::BOLD),
-        ),
         // P5b — status icon pulses while the agent is running (the
         // icon already changes glyph by state; we add a slow
         // brightness pulse to read "alive" at a glance, reusing the
@@ -1219,6 +1201,8 @@ mod narrow_header_tests {
 
     /// Lote 135g — the status bar is short and the legend on the right gives
     /// way whole: a key that no longer fits is not painted half a word.
+    /// Encargo 265 took the mode span out of this bar, so the legend fits at
+    /// 20 columns now; 16 is where the room runs out.
     #[test]
     fn the_shortcuts_go_whole_when_the_room_runs_out() {
         let mut app = App::default();
@@ -1227,7 +1211,7 @@ mod narrow_header_tests {
         let wide = status_bar(&mut app, 120);
         assert!(wide.contains("/help"), "there is room for the legend: {wide}");
 
-        let narrow = status_bar(&mut app, 20);
+        let narrow = status_bar(&mut app, 16);
         assert!(!narrow.contains("/help"), "the legend gave way: {narrow}");
     }
 
