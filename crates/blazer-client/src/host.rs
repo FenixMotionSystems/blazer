@@ -7943,6 +7943,9 @@ mod tests {
     /// works, and nothing is deleted when the agent finishes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_start_with_worktree_puts_the_agent_in_its_own_worktree() {
+        // The worktree goes under Blazer's base folder: without owning it, a
+        // sibling test's temporary home can vanish halfway through the checkout.
+        let _home = crate::tui::test_env::HomeGuard::new();
         let Some(repo) = git_repo() else { return };
         let dir = tempfile::tempdir().unwrap();
         let host = host_with(dir.path());
@@ -8010,6 +8013,8 @@ mod tests {
     /// reused or overwritten.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_repeated_worktree_name_is_refused_and_nothing_is_overwritten() {
+        // Owns the base folder the worktree goes under, as the test above does.
+        let _home = crate::tui::test_env::HomeGuard::new();
         let Some(repo) = git_repo() else { return };
         let dir = tempfile::tempdir().unwrap();
         let host = host_with(dir.path());

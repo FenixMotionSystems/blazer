@@ -1948,6 +1948,9 @@ mod token_factor_in_status_tests {
 
     #[test]
     fn a_learned_correction_scales_the_estimate_and_says_which_it_is() {
+        // Two reports are compared, and the prompt they weigh reads the home:
+        // it must be the same home both times.
+        let _home = crate::tui::test_env::HomeGuard::new();
         let dir = tempfile::tempdir().unwrap();
         let book = dir.path().join("token_factors.json");
         token_factor::record(&book, "qwen4-35b", 10_000, 17_000);

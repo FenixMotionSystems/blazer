@@ -1888,6 +1888,9 @@ mod tests {
     /// window's.
     #[test]
     fn the_sessions_another_machine_offers_are_destinations_by_machine_and_name() {
+        // The install id lives in the home: a sibling test that swaps it
+        // halfway would make our own announcement look like someone else's.
+        let _home = crate::tui::test_env::HomeGuard::new();
         let mut app = App::default();
         let own = blazer_common::client_identity::install_id();
         let here = blazer_common::client_identity::machine_name();
