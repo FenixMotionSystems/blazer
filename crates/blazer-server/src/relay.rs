@@ -183,7 +183,7 @@ impl OpenAiToolCall {
 
 /// The way in has to agree with the way out (`native_call_to_openai_tool_call`):
 /// arguments that are not JSON survive as the raw text, never dropped.
-fn parse_tool_arguments_relayed(raw: &str, tool_name: &str) -> serde_json::Value {
+pub(crate) fn parse_tool_arguments_relayed(raw: &str, tool_name: &str) -> serde_json::Value {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return serde_json::json!({});
@@ -367,16 +367,6 @@ static LAST_REQUEST_BY_SESSION: std::sync::LazyLock<
     Mutex<HashMap<String, (blazer_common::cache_diag::PromptFingerprint, std::time::Instant)>>,
 > = std::sync::LazyLock::new(Default::default);
 const LAST_REQUESTS_KEPT: usize = 256;
-
-/// The conversation a request names, trimmed and with blanks dropped: the same
-/// rule the slot fields and the booking use.
-fn session_id_of(request: &OpenAiChatRequest) -> Option<&str> {
-    request
-        .blazer_session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-}
 
 /// Fingerprint this request and compare it with the conversation's previous
 /// one. `None` for a request that names no conversation (nothing to compare
@@ -687,14 +677,11 @@ pub async fn relay_chat_completions(
         .filter(|tools| !tools.is_empty());
     // Read before anything moves out of the request: the slot fields are the
     // reason a llama-server conversation comes back to its own cache.
-    let (slot_session, slot_kind) = blazer_slot_fields(&request);
+    let (session_id, slot_kind) = blazer_slot_fields(&request);
     // Lifted here, with the other Blazer fields, and before the literal below
     // takes `request` apart: `messages`, `chat_template_kwargs` and `extra` are
     // moved out of it, so borrowing the whole struct later does not compile.
     let session_parent = parent_session(&request);
-    // The conversation, lifted here with the other Blazer fields because the
-    // literal below takes `request` apart and the cache note needs it after.
-    let cache_session = session_id_of(&request).map(str::to_string);
     // The turn's routing token, seeded with whatever the caller already knows:
     // the cell is what the provider layer reads the token from.
     let turn_state = turn_state_cell(&request);
@@ -705,14 +692,46 @@ pub async fn relay_chat_completions(
         return (StatusCode::BAD_REQUEST, "no messages").into_response();
     }
 
-    let (provider, request_options, limits, slot_handle, resolved) = match resolve_relay_provider(
+    // Everything after the translation — routing, retries, the ledger, the
+    // cache note, the cancellation turn — is the one path every wire format
+    // shares (see `run_relay_call`).
+    let call = match run_relay_call(
         &state,
-        request.provider_id.as_deref(),
-        request.model.as_deref(),
+        &headers,
+        RelayCallRequest {
+            provider_id: request.provider_id,
+            model: request.model,
+            session_id,
+            session_parent,
+            book_as: None,
+            call_kind: slot_kind,
+            turn_state,
+            input: ChatInput {
+                system,
+                messages,
+                tools,
+                tool_choice,
+                temperature: request.temperature,
+                top_p: request.top_p,
+                top_k: request.top_k,
+                presence_penalty: request.presence_penalty,
+                min_p: request.min_p,
+                max_tokens: request.max_tokens,
+                chat_template_kwargs: request.chat_template_kwargs,
+                // `reasoning_effort` arrives in the flatten map like any unrecognised
+                // key, and would then travel only in the opaque `extra_body` — which
+                // the provider layer treats as a managed key and refuses to pass
+                // through, so the effort a caller asked for was dropped on this path.
+                // It is a typed field; lift it.
+                reasoning_effort: effort_from_request_extra(&request.extra),
+                ..Default::default()
+            },
+            extra: request.extra,
+        },
     )
     .await
     {
-        Ok(resolved) => resolved,
+        Ok(call) => call,
         // A request that named no route is the CALLER's mistake, not a broken
         // backend: it gets 400 and a sentence saying what is missing.
         Err(error) if error.names_a_missing_pair => {
@@ -726,107 +745,11 @@ pub async fn relay_chat_completions(
                 .into_response();
         }
     };
-
-    let mut input = ChatInput {
-        system,
-        messages,
-        tools,
-        tool_choice,
-        temperature: request.temperature,
-        top_p: request.top_p,
-        top_k: request.top_k,
-        presence_penalty: request.presence_penalty,
-        min_p: request.min_p,
-        max_tokens: request.max_tokens,
-        chat_template_kwargs: request.chat_template_kwargs,
-        // `reasoning_effort` arrives in the flatten map like any unrecognised
-        // key, and would then travel only in the opaque `extra_body` — which
-        // the provider layer treats as a managed key and refuses to pass
-        // through, so the effort a caller asked for was dropped on this path.
-        // It is a typed field; lift it.
-        reasoning_effort: effort_from_request_extra(&request.extra),
-        // The conversation and its kind travel to whatever pins llama-server
-        // slots, and nowhere else: they are Blazer's, not the provider's.
-        session_id: slot_session,
-        // The conversation a sub-agent was launched from. It is Blazer's field
-        // too — the provider never sees it — but the provider DOES see the
-        // cache key derived from it (see `responses::prompt_cache_key`), and
-        // without it here a relayed sub-agent looked like a brand-new
-        // conversation to the endpoint and re-read the whole prefix.
-        session_parent,
-        slot_call_kind: slot_kind,
-        turn_state: Some(turn_state.clone()),
-        ..Default::default()
-    };
-    // TOML `request_options` form the BASE layer under the request params:
-    // only fields the request left unset are filled, so the explicit request
-    // (TUI, last writer) still wins over the file.
-    apply_request_options_to_chat_input(&mut input, &request_options);
-    // The FULL raw map also travels in extra_body so keys ChatInput cannot
-    // type (vendor-specific params) reach the wire. The request's own raw
-    // keys are superimposed over the provider's TOML layer — the TUI wins
-    // key by key. Managed keys are filtered downstream (merge_extra_body).
-    input.extra_body = compose_extra_body(&request_options, request.extra);
-    let provider = match slot_handle {
-        // Reserved slots exist for this provider: every request goes through
-        // the scheduler, which decides its `id_slot` (or makes it wait for
-        // one). With no slots declared this is skipped entirely and the
-        // request is byte-for-byte what it was before.
-        Some(handle) => slot_pinned(provider, &handle),
-        None => provider,
-    };
-    // One call per conversation, and the previous one is cancelled when this
-    // one starts: a stop or a second answer has to reach the provider, or a
-    // local model keeps the slot busy writing into a stream nobody reads.
-    let turn = state.relay_turns.begin(
-        request
-            .blazer_session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty()),
-        // And what it is for: a one-shot that names this conversation must not
-        // displace its turn, nor the turn it.
-        slot_kind,
-    );
-    // What this request looked like next to the conversation's previous call.
-    // `input` is what the provider is about to be handed, so this is the only
-    // side of a server-mode turn that can say where the prefix broke — and the
-    // only one whose word ends up in a ledger: the client deliberately books
-    // nothing for a call the relay already booked.
-    let cache_note = relay_cache_note(cache_session.as_deref(), &input);
-    let rx = stream_with_retry(
-        provider,
-        input,
-        relay_backstop(limits),
-        turn.cancel_token(),
-    )
-    .await;
-    // Book this call in the server's ledger as it ends. The wrap is invisible
-    // downstream: every event reaches the drain untouched, and the accounting
-    // happens once, on the last one, whichever path drains it.
-    // Who pays. The relay is the one door a TUI in server mode comes through
-    // with its own account, so the token on the request names the person whose
-    // money this call costs; the book keeps the line under that name.
-    let payer = crate::api_auth::user_name(&state.accounts, &headers).await;
-    let rx = booked_stream(
+    let RelayCall {
         rx,
-        request
-            .blazer_session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_string),
-        request
-            .blazer_session_parent
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_string),
-        payer,
-        resolved.provider,
-        resolved.model,
-        cache_note,
-    );
+        turn,
+        turn_state,
+    } = call;
 
     if aggregate {
         let response = aggregate_completion(rx).await;
@@ -854,6 +777,149 @@ pub async fn relay_chat_completions(
         })
 }
 
+/// Everything a relayed call needs once a wire format has translated its
+/// request into provider-agnostic parts. Chat Completions (this module),
+/// Anthropic (`relay_anthropic`) and OpenAI Responses (`relay_responses`)
+/// each parse their own shape and hand this over; everything after this
+/// point — routing, retries, the spending ledger, the cache note, the
+/// cancellation turn — is ONE path, so a format cannot drift from the others.
+///
+/// `session_id` and `session_parent` arrive already trimmed, blanks dropped:
+/// the same rule the slot fields and the booking have always used.
+pub(crate) struct RelayCallRequest {
+    /// The route the caller named: a provider id, a model, or
+    /// "provider/model". A pair that does not resolve is an error, never
+    /// another model in its place.
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+    /// The conversation this call belongs to, when the caller names one.
+    /// Without it the call displaces nothing: it is cancelled only by its own
+    /// surface leaving. How it is booked then is `book_as`'s business.
+    pub session_id: Option<String>,
+    pub session_parent: Option<String>,
+    /// The name the ledger books a call under when it names no conversation.
+    /// Clients of the other formats never do, and their spending has to show.
+    /// It is only a label: it takes no part in turn-taking, or two parallel
+    /// calls of one client would cancel each other.
+    pub book_as: Option<&'static str>,
+    pub call_kind: CallKind,
+    /// The cell the turn's sticky-routing token lives in, seeded with whatever
+    /// the caller already holds.
+    pub turn_state: Arc<blazer_common::llm::TurnState>,
+    /// The translated conversation. Sampling fields the request named are
+    /// already set; the provider's TOML `request_options` are laid UNDER them
+    /// here, and `extra` travels as the raw passthrough layer.
+    pub input: ChatInput,
+    /// Raw keys the format does not declare, superimposed over the provider's
+    /// TOML options key by key.
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A relayed call in flight: the provider's events, already retried and
+/// booked, and the turn that cancels them when it is dropped.
+pub(crate) struct RelayCall {
+    pub rx: mpsc::Receiver<StreamEvent>,
+    pub turn: RelayTurn,
+    /// Read by the answer's terminal frame: once the stream began, that frame
+    /// is the only place left to hand the turn's routing token back.
+    pub turn_state: Arc<blazer_common::llm::TurnState>,
+}
+
+/// The one path every relayed call runs: resolve the pair, lay the provider's
+/// options under the request's, pin the slot, begin the turn, retry, and book
+/// the call in the ledger as its stream ends.
+pub(crate) async fn run_relay_call(
+    state: &Arc<AppState>,
+    headers: &axum::http::HeaderMap,
+    request: RelayCallRequest,
+) -> Result<RelayCall, RelayResolveError> {
+    let (provider, request_options, limits, slot_handle, resolved) =
+        resolve_relay_provider(state, request.provider_id.as_deref(), request.model.as_deref())
+            .await?;
+
+    let mut input = request.input;
+    // The conversation and its kind travel to whatever pins llama-server
+    // slots, and nowhere else: they are Blazer's, not the provider's. The
+    // parent is Blazer's field too, but the provider DOES see the cache key
+    // derived from it (see `responses::prompt_cache_key`), and without it a
+    // relayed sub-agent looked like a brand-new conversation and re-read the
+    // whole prefix.
+    input.session_id = request.session_id.clone();
+    input.session_parent = request.session_parent.clone();
+    input.slot_call_kind = request.call_kind;
+    input.turn_state = Some(request.turn_state.clone());
+    // TOML `request_options` form the BASE layer under the request params:
+    // only fields the request left unset are filled, so the explicit request
+    // still wins over the file.
+    apply_request_options_to_chat_input(&mut input, &request_options);
+    // The FULL raw map also travels in extra_body so keys ChatInput cannot
+    // type (vendor-specific params) reach the wire. Managed keys are filtered
+    // downstream (merge_extra_body).
+    input.extra_body = compose_extra_body(&request_options, request.extra);
+    let provider = match slot_handle {
+        // Reserved slots exist for this provider: every request goes through
+        // the scheduler, which decides its `id_slot` (or makes it wait for
+        // one). With no slots declared this is skipped entirely.
+        Some(handle) => slot_pinned(provider, &handle),
+        None => provider,
+    };
+    // One call per conversation, and the previous one is cancelled when this
+    // one starts: a stop or a second answer has to reach the provider, or a
+    // local model keeps the slot busy writing into a stream nobody reads.
+    let turn = state
+        .relay_turns
+        .begin(request.session_id.as_deref(), request.call_kind);
+    // What this request looked like next to the conversation's previous call.
+    // `input` is what the provider is about to be handed, so this is the only
+    // side that can say where the prefix broke — and the only one whose word
+    // ends up in a ledger.
+    let cache_note = relay_cache_note(request.session_id.as_deref(), &input);
+    let rx = stream_with_retry(
+        provider,
+        input,
+        relay_backstop(limits),
+        turn.cancel_token(),
+    )
+    .await;
+    // Book this call in the server's ledger as it ends. The wrap is invisible
+    // downstream: every event reaches the drain untouched, and the accounting
+    // happens once, on the last one, whichever path drains it.
+    // Who pays: the credential on the request names the person whose money
+    // this call costs; the book keeps the line under that name.
+    let payer = crate::api_auth::user_name_with_api_key(&state.accounts, headers).await;
+    let rx = booked_stream(
+        rx,
+        booking_name(request.session_id, request.book_as),
+        request.session_parent,
+        payer,
+        resolved.provider,
+        resolved.model,
+        cache_note,
+    );
+    Ok(RelayCall {
+        rx,
+        turn,
+        turn_state: request.turn_state,
+    })
+}
+
+/// What a call is booked under: its conversation, or else its format's label.
+fn booking_name(session_id: Option<String>, book_as: Option<&str>) -> Option<String> {
+    session_id.or_else(|| book_as.map(str::to_string))
+}
+
+/// Resolve the route a request names without starting a call: for a format
+/// that has to validate the pair on its own (count_tokens).
+pub(crate) async fn resolve_pair(
+    state: &AppState,
+    provider_id: Option<&str>,
+    model: Option<&str>,
+) -> Result<(), RelayResolveError> {
+    resolve_relay_provider(state, provider_id, model)
+        .await
+        .map(|_| ())
+}
+
 /// What the relay says when a request names no route at all.
 ///
 /// Two languages in one string, like the rest of what the server writes to a
@@ -862,11 +928,11 @@ pub async fn relay_chat_completions(
 pub(crate) const NO_PAIR_NOTICE: &str = "la petición no nombra proveedor ni modelo: este servidor es un relay y no elige por ti. Manda el proveedor y el modelo de la sesión. / the request names neither a provider nor a model: this server is a relay and does not choose for you. Send the session's provider and model.";
 
 /// Why a relay request could not be routed, and whose fault that is.
-struct RelayResolveError {
-    message: String,
+pub(crate) struct RelayResolveError {
+    pub message: String,
     /// The caller named something that does not exist — or named nothing at
     /// all — so the answer is a 400 and a sentence, not a 500.
-    names_a_missing_pair: bool,
+    pub names_a_missing_pair: bool,
 }
 
 impl RelayResolveError {
@@ -1050,13 +1116,18 @@ fn parent_session(request: &OpenAiChatRequest) -> Option<String> {
 /// direct connection and continues through the relay keeps its route — and left
 /// empty otherwise, so the provider's answer can set it.
 fn turn_state_cell(request: &OpenAiChatRequest) -> Arc<blazer_common::llm::TurnState> {
+    turn_state_cell_for(request.blazer_turn_state.as_deref())
+}
+
+/// The cell a relayed request reads and writes the turn's routing token in,
+/// for a format that carries the token as a plain string.
+///
+/// Seeded with the caller's token when it sent one — a turn that started on a
+/// direct connection and continues through the relay keeps its route — and
+/// left empty otherwise, so the provider's answer can set it.
+pub(crate) fn turn_state_cell_for(token: Option<&str>) -> Arc<blazer_common::llm::TurnState> {
     let cell = blazer_common::llm::TurnState::new();
-    if let Some(token) = request
-        .blazer_turn_state
-        .as_deref()
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-    {
+    if let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) {
         cell.remember(token);
     }
     cell
@@ -1836,8 +1907,9 @@ async fn stream_with_retry(
 
 /// Build a new receiver that yields what was peeked from an attempt (`leading`,
 /// then `extra` when the attempt ended on an error) and then everything left in
-/// `rest`.
-fn splice_attempt(
+/// `rest`. Also used by the other wire formats to put back the first event
+/// they peeked at before committing to a streaming response.
+pub(crate) fn splice_attempt(
     leading: Vec<StreamEvent>,
     extra: Option<StreamEvent>,
     mut rest: mpsc::Receiver<StreamEvent>,
@@ -2049,9 +2121,115 @@ fn attach_native_reasoning(
     }
 }
 
+/// Splits a provider's token stream into thinking and answer segments.
+///
+/// The provider clients wrap plain reasoning in `<think>…</think>` Token
+/// events so every surface renders it the same way; the wire formats that
+/// have a reasoning block of their own (Anthropic thinking blocks, Responses
+/// reasoning items) read the tags back out here instead of delivering the
+/// same text twice. A tag can arrive split across two events, so the last
+/// few characters are held back until more text — or the end of the stream —
+/// proves they are not the start of one.
+pub(crate) struct ThinkSplitter {
+    buffer: String,
+    in_thinking: bool,
+}
+
+const THINK_OPEN: &str = "<think>";
+const THINK_CLOSE: &str = "</think>";
+
+impl Default for ThinkSplitter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ThinkSplitter {
+    pub(crate) fn new() -> Self {
+        Self {
+            buffer: String::new(),
+            in_thinking: false,
+        }
+    }
+    /// Feed one token's content; returns the `(is_thinking, text)` segments
+    /// in order. Empty segments are never returned.
+    pub(crate) fn push(&mut self, content: &str) -> Vec<(bool, String)> {
+        self.buffer.push_str(content);
+        self.drain(false)
+    }
+
+    /// Flush what is left when the stream ends: a held-back tail that never
+    /// completed a tag is text, not a tag.
+    pub(crate) fn finish(&mut self) -> Vec<(bool, String)> {
+        self.drain(true)
+    }
+
+    fn drain(&mut self, flush: bool) -> Vec<(bool, String)> {
+        let mut segments: Vec<(bool, String)> = Vec::new();
+        loop {
+            let found = match (self.buffer.find(THINK_OPEN), self.buffer.find(THINK_CLOSE)) {
+                (Some(a), Some(b)) => {
+                    if a <= b {
+                        Some((a, THINK_OPEN, true))
+                    } else {
+                        Some((b, THINK_CLOSE, false))
+                    }
+                }
+                (Some(a), None) => Some((a, THINK_OPEN, true)),
+                (None, Some(b)) => Some((b, THINK_CLOSE, false)),
+                (None, None) => None,
+            };
+            match found {
+                Some((at, tag, opens)) => {
+                    if at > 0 {
+                        segments.push((self.in_thinking, self.buffer[..at].to_string()));
+                    }
+                    self.buffer.drain(..at + tag.len());
+                    self.in_thinking = opens;
+                }
+                None => {
+                    // Hold back a tail that could still grow into a tag.
+                    let hold = if flush { 0 } else { tag_prefix_len(&self.buffer) };
+                    let keep = self.buffer.len() - hold;
+                    if keep > 0 {
+                        segments.push((self.in_thinking, self.buffer[..keep].to_string()));
+                        self.buffer.drain(..keep);
+                    }
+                    break;
+                }
+            }
+        }
+        segments.retain(|(_, text)| !text.is_empty());
+        segments
+    }
+}
+
+/// How many trailing characters of `text` could still grow into `<think>` or
+/// `</think>`: the longest suffix that is a prefix of either tag.
+fn tag_prefix_len(text: &str) -> usize {
+    let longest_tag = THINK_OPEN.len().max(THINK_CLOSE.len());
+    let start = text.len().saturating_sub(longest_tag - 1);
+    (start..text.len())
+        .find(|&i| THINK_OPEN.starts_with(&text[i..]) || THINK_CLOSE.starts_with(&text[i..]))
+        .map(|i| text.len() - i)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A client of the other formats names no conversation; its spending is
+    /// booked under the format, and a named conversation always wins.
+    #[test]
+    fn a_call_without_a_conversation_is_booked_under_its_format() {
+        assert_eq!(
+            booking_name(None, Some("api:/v1/messages")).as_deref(),
+            Some("api:/v1/messages")
+        );
+        assert_eq!(booking_name(Some("s".into()), Some("api")).as_deref(), Some("s"));
+        assert_eq!(booking_name(None, None), None, "the chat wire is unchanged");
+    }
     use blazer_common::llm::NativeToolCall;
     use std::sync::atomic::AtomicUsize;
 

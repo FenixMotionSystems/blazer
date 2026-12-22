@@ -12,7 +12,7 @@ use axum::{
     extract::{Request, State},
     http::{header::AUTHORIZATION, HeaderMap, StatusCode},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use blazer_common::accounts::AccountStore;
 use tokio::sync::RwLock;
@@ -87,16 +87,73 @@ fn internal_token_allowed(req: &Request) -> bool {
     req.method() == axum::http::Method::POST && req.uri().path() == "/api/tools/execute"
 }
 
+/// The credential Anthropic's clients send instead of a bearer: `x-api-key`.
+///
+/// Accepted ONLY on the Anthropic-format routes (`/v1/messages*`): everywhere
+/// else the header is ignored, so it cannot become a second door into the
+/// server. The token is checked against the same accounts store, with the
+/// same call, as a bearer.
+fn api_key_token(req: &Request) -> Option<String> {
+    if !req.uri().path().starts_with("/v1/messages") {
+        return None;
+    }
+    req.headers()
+        .get("x-api-key")
+        .and_then(|header| header.to_str().ok())
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+}
+
+/// The refusal a route gets when the credential is missing, wrong, or the
+/// server has no accounts yet.
+///
+/// The two model-relay formats speak their own error shape — an Anthropic
+/// client reads `error.type`, an OpenAI one reads `error.message` — so those
+/// routes answer with their format's body; every other route keeps the bare
+/// status it has always returned. The message never quotes the token.
+fn refusal(req: &Request, status: StatusCode, message: &str) -> Result<Response, StatusCode> {
+    let path = req.uri().path();
+    if path.starts_with("/v1/messages") {
+        let kind = if status == StatusCode::FORBIDDEN {
+            "permission_error"
+        } else {
+            "authentication_error"
+        };
+        return Ok((
+            status,
+            axum::Json(crate::relay_anthropic::error_body(kind, message)),
+        )
+            .into_response());
+    }
+    if path.starts_with("/v1/responses") {
+        let kind = if status == StatusCode::FORBIDDEN {
+            "permission_error"
+        } else {
+            "authentication_error"
+        };
+        return Ok((
+            status,
+            axum::Json(crate::relay_responses::error_body(kind, message)),
+        )
+            .into_response());
+    }
+    Err(status)
+}
+
 /// Middleware over the `protected` router. The internal s2s token only passes
 /// on the one callback endpoint; every other route requires an account token.
 /// In setup mode -> 403 for everyone else. Otherwise the bearer (or asset query
-/// token) must authenticate against the accounts store.
+/// token, or the Anthropic `x-api-key` on its own routes) must authenticate
+/// against the accounts store.
 pub async fn require_token(
     State(accounts): State<Accounts>,
     req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let token = bearer_token(&req).or_else(|| asset_query_token(&req));
+    let token = bearer_token(&req)
+        .or_else(|| asset_query_token(&req))
+        .or_else(|| api_key_token(&req));
 
     // Server-to-server internal token bypasses the account check (and setup mode).
     if let Some(t) = token.as_deref() {
@@ -110,17 +167,29 @@ pub async fn require_token(
     // Setup not done -> the server has no accounts; refuse protected access until
     // the admin is created (the setup/status routes are outside this layer).
     if store.setup_required() {
-        return Err(StatusCode::FORBIDDEN);
+        return refusal(
+            &req,
+            StatusCode::FORBIDDEN,
+            "the server has no accounts yet: create the admin account first",
+        );
     }
 
     let Some(token) = token else {
-        return Err(StatusCode::UNAUTHORIZED);
+        return refusal(
+            &req,
+            StatusCode::UNAUTHORIZED,
+            "missing credential: send the account's token as a bearer (or as x-api-key on /v1/messages)",
+        );
     };
     if store.authenticate(&token).is_some() {
         drop(store);
         Ok(next.run(req).await)
     } else {
-        Err(StatusCode::UNAUTHORIZED)
+        refusal(
+            &req,
+            StatusCode::UNAUTHORIZED,
+            "the credential was not accepted: check the account's token",
+        )
     }
 }
 
@@ -134,6 +203,28 @@ pub async fn user_name(accounts: &Accounts, headers: &HeaderMap) -> Option<Strin
         .read()
         .await
         .authenticate(token.trim())
+        .map(|account| account.username)
+}
+
+/// The account behind a relayed call, whichever credential shape it came in:
+/// the bearer first, then the Anthropic `x-api-key`.
+///
+/// `require_token` has already authenticated whichever header it found, so
+/// this only puts a name to the line the ledger books. On the routes that do
+/// not accept `x-api-key` the header never reaches a handler without a valid
+/// bearer beside it, and the bearer wins here exactly as it always did.
+pub async fn user_name_with_api_key(accounts: &Accounts, headers: &HeaderMap) -> Option<String> {
+    if let Some(name) = user_name(accounts, headers).await {
+        return Some(name);
+    }
+    let token = headers.get("x-api-key")?.to_str().ok()?.trim();
+    if token.is_empty() {
+        return None;
+    }
+    accounts
+        .read()
+        .await
+        .authenticate(token)
         .map(|account| account.username)
 }
 

@@ -95,6 +95,9 @@ in the project's private repository, and nothing below points at them.
   attachment is
 - [`ocr-endpoint.md`](ocr-endpoint.md) — `POST /api/ocr` for images and PDFs,
   with no agent loop
+- [`relay-formats.md`](relay-formats.md) — the model relay speaking Anthropic's
+  `/v1/messages` and OpenAI's `/v1/responses` besides `/v1/chat/completions`:
+  credential, model naming, and what each format does not admit
 - [`terminal-keyboard-support.md`](terminal-keyboard-support.md) — what
   Shift+Enter, Ctrl+V, Ctrl+Shift+V, Alt+V, text paste and image paste do in
   kitty, WezTerm, Windows Terminal, conhost, VS Code, Warp, GNOME Terminal/VTE,
