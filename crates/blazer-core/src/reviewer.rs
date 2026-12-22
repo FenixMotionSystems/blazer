@@ -544,6 +544,17 @@ fn child_verdict_from_response(
     }
 }
 
+/// Why the run loop ends up asking the person instead of running the call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskPersonCause {
+    /// The decision model did not answer: none is configured, or the call
+    /// failed or timed out. The card must say the question is because of
+    /// that, not paint the action as dangerous (encargo 270, 3).
+    ReviewerSilent,
+    /// Too many blocks already: `auto` escalates to the person.
+    Escalated,
+}
+
 /// What the run loop does with a High action once the reviewer has spoken.
 #[derive(Debug, Clone)]
 pub enum ReviewOutcome {
@@ -556,8 +567,21 @@ pub enum ReviewOutcome {
     /// question instead (lote 168), and `reason` is then what they get if they
     /// say no.
     Block { reason: String, note: String },
-    /// Ask the person: too many blocks already, or the reviewer failed closed.
-    AskPerson,
+    /// Ask the person. `cause` says why, so a question that exists because the
+    /// decision model stayed silent can say so instead of wearing the level's
+    /// danger warning.
+    AskPerson { cause: AskPersonCause },
+}
+
+/// The sentence a card paints when the question exists because the decision
+/// model did not answer (encargo 270, 3). Both languages, like the level's
+/// own warnings: the surfaces paint the string whole.
+pub fn reviewer_silent_note() -> String {
+    "El modelo de decisiones no respondió, así que te pregunto a ti antes de \
+     ejecutar esta acción.\n\
+     The decision model did not respond, so I am asking you before running \
+     this action."
+        .to_string()
 }
 
 /// One reviewer call, hard-capped at [`REVIEW_TIMEOUT`]. The reviewer is a

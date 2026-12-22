@@ -1043,6 +1043,16 @@ pub struct App {
     /// The pointer, not the keyboard, last steered the open modal. Only then
     /// does hovering move the highlight.
     modal_pointer: bool,
+    /// A provider → model → effort picker flow has applied a change whose
+    /// notice is being held back (encargo 270, 4): the steps used to push one
+    /// line each, and the flow now says ONE line when its last modal closes,
+    /// built from the pair and effort actually in force — so a cancel says
+    /// what is really set. False means no flow is holding a notice.
+    picker_flow_changed: bool,
+    /// Set only while the provider picker drives `/provider <id>`, so the
+    /// command's success notice is held back for the flow's single closing
+    /// line. Errors are never held back.
+    defer_provider_notice: bool,
 
     // Mouse text selection / copy
     // P10a — endpoints are stored in content-space (the chat's
@@ -1482,6 +1492,8 @@ impl Default for App {
             modal_list: None,
             modal_list_seen: None,
             modal_pointer: false,
+            picker_flow_changed: false,
+            defer_provider_notice: false,
             selection_anchor: None,
             selection_focus: None,
             selection_text: String::new(),

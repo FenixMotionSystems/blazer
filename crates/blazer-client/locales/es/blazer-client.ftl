@@ -345,6 +345,7 @@ server-toast-title = Servidor
 server-restarting-bar = servidor reiniciándose, reintento en { $secs } s
 server-restarting-hold = El servidor se está reiniciando. Tu mensaje queda guardado y sale solo en cuanto vuelva (próximo intento en { $secs } s).
 server-turn-cut = El servidor se reinició a mitad del turno y el turno se cortó. Lo que llevaba está arriba; el servidor vuelve en unos { $secs } s y tu siguiente mensaje sale solo.
+server-subagent-turn-cut = El servidor se reinició a mitad del turno y este subagente quedó cortado. Lo que llevaba está arriba.
 server-back = El servidor ha vuelto tras { $secs } s.
 create-config-hint = Crea blazer-client.toml, ~/.blazer/client.toml o blazer-server.toml
 compact-failed = No se pudo compactar automáticamente: { $error }
@@ -1388,6 +1389,7 @@ model-no-active-provider = No se pudo saber qué proveedor tiene activo el servi
 model-active-saved = Modelo activo: { $model }  —  guardado en { $path }
 model-active-session = Modelo de esta sesión: { $model }
 provider-active-session = Proveedor de esta sesión: { $provider }  ·  modelo: { $model }
+session-config-current = Configuración de esta sesión: proveedor { $provider } · modelo { $model } · esfuerzo { $effort }
 session-model-defaulted = Esta sesión no guardaba modelo; se usará { $model }. Puedes cambiarlo con /model.
 effort-dropped-for-model = Esfuerzo de razonamiento quitado: { $model } no acepta '{ $effort }'. Vuelve a elegirlo con /effort.
 # El selector de /effort y los avisos de la orden (app_model_selection.rs). Los

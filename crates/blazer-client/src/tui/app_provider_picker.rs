@@ -357,7 +357,14 @@ impl App {
                 }
             }
             self.close_modal();
+            // Encargo 270 (4): the provider → model → effort flow says ONE
+            // line when its last modal closes, not one per step. The
+            // command's own notice is held back while it runs; a refusal is
+            // never held back.
+            self.picker_flow_changed = false;
+            self.defer_provider_notice = true;
             self.handle_command("/provider chatgpt");
+            self.defer_provider_notice = false;
             self.open_model_picker_after_provider("chatgpt");
             return true;
         }
@@ -367,7 +374,13 @@ impl App {
         }
 
         self.close_modal();
+        // Encargo 270 (4): the provider → model → effort flow says ONE line
+        // when its last modal closes, not one per step. The command's own
+        // notice is held back while it runs; a refusal is never held back.
+        self.picker_flow_changed = false;
+        self.defer_provider_notice = true;
         self.handle_command(&format!("/provider {}", entry.provider_id));
+        self.defer_provider_notice = false;
         self.open_model_picker_after_provider(&entry.provider_id);
         true
     }

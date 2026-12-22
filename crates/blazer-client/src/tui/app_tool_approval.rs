@@ -271,6 +271,19 @@ impl App {
     }
 
     pub(super) fn close_modal(&mut self) {
+        // Encargo 270 (4): a provider → model → effort picker flow says ONE
+        // line when its last modal closes — the pair and effort actually in
+        // force, so a cancel says what is really set — instead of one line
+        // per step. Only the flow's own modals end it; a borrowed `/models`
+        // picker never started one.
+        let flow_ended = self.picker_flow_changed
+            && match &self.modal {
+                Some(AppModal::ProviderPicker(_)) => true,
+                Some(AppModal::ModelPicker(m)) => {
+                    m.target == crate::tui::modals::PickerTarget::Active
+                }
+                _ => false,
+            };
         self.modal = None;
         self.modal_scroll = 0;
         self.modal_rendered_area = None;
@@ -282,6 +295,11 @@ impl App {
         self.parked_task_models = None;
         self.task_picker_row = None;
         self.task_picker_provider = None;
+        if flow_ended {
+            self.picker_flow_changed = false;
+            let line = self.session_config_summary();
+            self.push_system_message(line);
+        }
     }
 
     /// Move the cursor inside the batch swarm-spawn approval modal.

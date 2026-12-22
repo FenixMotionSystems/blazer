@@ -2305,14 +2305,18 @@ impl Agent {
         tool_name: &str,
         arguments: &serde_json::Value,
     ) -> crate::reviewer::ReviewOutcome {
-        use crate::reviewer::ReviewOutcome;
+        use crate::reviewer::{AskPersonCause, ReviewOutcome};
         let Some(reviewer) = self.action_reviewer.clone() else {
-            return ReviewOutcome::AskPerson;
+            return ReviewOutcome::AskPerson {
+                cause: AskPersonCause::ReviewerSilent,
+            };
         };
         if self.reviewer_state.should_escalate() {
             self.reviewer_state.record_escalation();
             self.reviewer_store.save(&self.reviewer_state);
-            return ReviewOutcome::AskPerson;
+            return ReviewOutcome::AskPerson {
+                cause: AskPersonCause::Escalated,
+            };
         }
         let person_messages = self
             .session
@@ -2337,7 +2341,9 @@ impl Agent {
                     tool = %tool_name,
                     "auto-mode reviewer failed closed to the person: {error:#}"
                 );
-                return ReviewOutcome::AskPerson;
+                return ReviewOutcome::AskPerson {
+                    cause: AskPersonCause::ReviewerSilent,
+                };
             }
         };
         let entry = SessionEntry::ReviewDecision {
@@ -2395,18 +2401,22 @@ impl Agent {
         tool_name: &str,
         arguments: &serde_json::Value,
     ) -> crate::reviewer::ReviewOutcome {
-        use crate::reviewer::ReviewOutcome;
+        use crate::reviewer::{AskPersonCause, ReviewOutcome};
         let brief = self
             .task_brief
             .clone()
             .filter(|brief| !brief.trim().is_empty());
         let (Some(brief), Some(reviewer)) = (brief, self.action_reviewer.clone()) else {
-            return ReviewOutcome::AskPerson;
+            return ReviewOutcome::AskPerson {
+                cause: AskPersonCause::ReviewerSilent,
+            };
         };
         if self.reviewer_state.should_escalate() {
             self.reviewer_state.record_escalation();
             self.reviewer_store.save(&self.reviewer_state);
-            return ReviewOutcome::AskPerson;
+            return ReviewOutcome::AskPerson {
+                cause: AskPersonCause::Escalated,
+            };
         }
         let ctx = crate::reviewer::ReviewContext::for_child(tool_name, arguments.clone(), &brief)
             .with_workspace(self.workspace_dir.as_deref());
@@ -2417,7 +2427,9 @@ impl Agent {
                     tool = %tool_name,
                     "the brief reviewer did not answer; the child fails closed: {error:#}"
                 );
-                return ReviewOutcome::AskPerson;
+                return ReviewOutcome::AskPerson {
+                    cause: AskPersonCause::ReviewerSilent,
+                };
             }
         };
         let entry = SessionEntry::ReviewDecision {
