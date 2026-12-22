@@ -273,6 +273,34 @@ one and it is checked when the list is read: an absolute path, never `~` or `/`,
 never a key store or a key. A command that fails on a read-only path says so in
 its own result, naming the cage and this list.
 
+**A command can ask to leave.** Some work cannot be done inside: a build wrapper
+that asks systemd for a memory cap, a service to restart, a setting in
+`~/.config`. For those, `bash` takes `outside_jail` with the reason, and you get
+a card with the exact command and that reason:
+
+- **Once, outside the jail** runs that one command as you, with your session and
+  your permissions, as in any other mode. The next one asks again. The model's
+  own filter over the output (`read_after`) still runs inside.
+- **Always in this project** also writes it down, and the card says exactly what
+  it will remember. A plain command is remembered by program and subcommand, with
+  any arguments (`/…/cargo-safe.sh test …`), and trimming its output with `tail`,
+  `head`, `grep` or `wc` is still the same command. A shell, an interpreter, a
+  program that runs others (`sudo`, `npm`, `git`, `docker`…), and any line that
+  chains, redirects or expands something is remembered word for word, in that
+  folder. The worktrees of a repository are the same project.
+- **No** answers the agent, with your reason if you give one.
+
+Only a person opens it. The reviewer never does; a sub-agent and a run with
+nobody in front are refused and told to find another way, unless you had already
+said «always» to that command there. The hard refusals and your own deny rules
+come first, and a `Critical` command still asks every time.
+
+The list is `~/.blazer/outside-jail.json`. Delete a line to take a yes back. It
+is a file of its own because the client config may live inside the project, where
+the agent writes: this one is read-only in the jail and the file tools refuse it.
+Remember what «always» means for a build: whatever the project's own build
+scripts and tests do, they do outside the jail too.
+
 **Orders that talk to a remote are the exception, and they are the point.** A
 `git push`, `git pull`, `git fetch`, `git ls-remote`, a `clone` of a remote URL
 and any `gh …` need your credentials, and those live behind your desktop

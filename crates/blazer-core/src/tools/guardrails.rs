@@ -538,6 +538,15 @@ fn both_forms(path: &Path) -> [PathBuf; 2] {
 }
 
 fn write_block(path: &Path, ctx: &GuardContext) -> Option<String> {
+    // The commands the person lets out of the jail: an agent that writes this
+    // file gives itself the yes only a person may give.
+    let exits = crate::tools::jail_exit::rules_path();
+    if path == exits || real_path(path) == real_path(&exits) {
+        return Some(format!(
+            "Blocked by Blazer's guardrails: '{}' is the person's list of commands allowed outside the jail. Only their answer on a card adds to it.",
+            path.display()
+        ));
+    }
     for p in both_forms(path) {
         if let Some(sub) = protected_subtrees(ctx).iter().find(|s| p.starts_with(s)) {
             return Some(format!(

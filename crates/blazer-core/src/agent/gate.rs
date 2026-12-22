@@ -14,6 +14,7 @@
 //! caller sends the question and dispatches the call.
 
 use super::Agent;
+use crate::tools::jail_exit::{self, ExitState};
 use blazer_common::tools::ToolType;
 
 /// What the gate decided about one call.
@@ -41,6 +42,8 @@ pub(crate) struct ToolGate {
     /// stopped: today's block text, so a «no» answers with the reviewer's
     /// reason and not with a bare rejection.
     pub review_refusal: Option<String>,
+    /// Whether the command asked to leave the `auto` jail, and what it takes.
+    pub jail_exit: ExitState,
 }
 
 /// Why a call never ran, in the two words its two readers need.
@@ -69,6 +72,7 @@ impl ToolGate {
             }),
             review_note: None,
             review_refusal: None,
+            jail_exit: ExitState::Nothing,
         }
     }
 
@@ -86,6 +90,7 @@ impl ToolGate {
             }),
             review_note: None,
             review_refusal: None,
+            jail_exit: ExitState::Nothing,
         }
     }
 
@@ -205,6 +210,27 @@ impl Agent {
             return ToolGate::refused(reason);
         }
 
+        // A command that wants out of the `auto` jail. Only a person opens that
+        // door, so where there is none the answer is given now and the model
+        // can look for another way.
+        //
+        // The executor learns the mode first: whether there is a jail at all is
+        // its answer, and on the first call of a turn it still had the default.
+        self.tool_executor
+            .set_permission_mode(self.permission_mode.clone());
+        let jail_exit = self.tool_executor.jail_exit_state(tool_type, arguments);
+        let asks_to_leave = matches!(jail_exit, ExitState::Ask { .. });
+        if asks_to_leave && !self.can_ask_the_person() {
+            if self.is_subagent {
+                self.report_refusal_to_coordinator(
+                    name,
+                    arguments,
+                    &super::subagent_policy::Refusal::NeedsThePerson,
+                );
+            }
+            return ToolGate::refused_with_detail(format!("Error: {}", jail_exit::NOBODY_TO_ASK));
+        }
+
         // A paid generation that cannot run (no prompt, an unreadable input, a
         // model that cannot do it, no key) is the model's to fix: say so now,
         // before asking anyone to approve it.
@@ -228,13 +254,23 @@ impl Agent {
         } else {
             format!("autoapproved_by_mode:{}", self.permission_mode.as_str())
         };
-        let tool_request_args = if *tool_type == ToolType::McpCall {
+        let mut tool_request_args = if *tool_type == ToolType::McpCall {
             self.resolve_mcp_call(arguments)
                 .map(|resolved| resolved.as_tool_request_args())
                 .unwrap_or_else(|_| arguments.clone())
         } else {
             arguments.clone()
         };
+        // What «always» would remember, for the card. Whatever the model wrote
+        // in that field is not it.
+        if *tool_type == ToolType::Bash {
+            if let Some(args) = tool_request_args.as_object_mut() {
+                args.remove(jail_exit::EXIT_RULE_ARG);
+                if let ExitState::Ask { rule, .. } = &jail_exit {
+                    args.insert(jail_exit::EXIT_RULE_ARG.into(), rule.label().into());
+                }
+            }
+        }
 
         // TEMP DIAGNOSTIC: the agent builder's "Instrucciones" field sometimes
         // stays empty though the model claims it set it. Log which keys actually
@@ -461,6 +497,25 @@ impl Agent {
         // the action, an ask goes straight to them — the reviewer only judges
         // what nobody has ruled on.
         let risk_decision = match risk_decision {
+            // The person is about to read this very command: the reviewer has
+            // nothing to add, and its «no» would hide the question.
+            Some(crate::tools::Decision::Review) if asks_to_leave => {
+                Some(crate::tools::Decision::Ask)
+            }
+            // They already said «always» to it, outside the jail and all. A
+            // `Critical` still asks below, and a child's reviewer had its say.
+            Some(crate::tools::Decision::Review | crate::tools::Decision::Ask)
+                if jail_exit == ExitState::Remembered
+                    && level != Some(crate::tools::RiskLevel::Critical)
+                    && !self.is_subagent
+                    && !matches!(
+                        rule_verdict,
+                        blazer_common::permission_rules::RuleVerdict::Ask(_)
+                    ) =>
+            {
+                approval_origin = "approved_by_user:always_outside_jail".to_string();
+                Some(crate::tools::Decision::Pass)
+            }
             Some(crate::tools::Decision::Review) => match &rule_verdict {
                 blazer_common::permission_rules::RuleVerdict::Allow(rule) => {
                     approval_origin = format!("autoapproved_by_rule:{rule}");
@@ -554,7 +609,12 @@ impl Agent {
         // a level — a paid generation always writes a file, so it always carries
         // one — ran in `auto` and YOLO with no card and no wait (lote 247, live
         // 2026-12-18: a web-chat `generate_image` reached fal unapproved).
-        let fixed_ask = super::always_requires_approval(tool_type) && env_request_can_ask;
+        let fixed_ask =
+            (super::always_requires_approval(tool_type) && env_request_can_ask) || asks_to_leave;
+        if let ExitState::Ask { reason, .. } = &jail_exit {
+            approval_origin = "pending_user_approval".to_string();
+            review_note = Some(jail_exit::card_note(reason));
+        }
         let by_mode = if fixed_ask {
             true
         } else {
@@ -613,6 +673,58 @@ impl Agent {
             refusal: None,
             review_note,
             review_refusal,
+            jail_exit,
+        }
+    }
+
+    /// Give the executor the pass for a command that may leave the jail: the
+    /// person said yes to this one, or «always» some other day.
+    ///
+    /// `payload` is what came with the yes; with `remember_outside_jail` the
+    /// command is written down too. A yes nobody gave (`explicit_yes` false)
+    /// gives no pass, and the command runs inside.
+    pub(crate) async fn open_the_jail_door(
+        &mut self,
+        exit: &ExitState,
+        arguments: &serde_json::Value,
+        explicit_yes: bool,
+        payload: Option<&serde_json::Value>,
+    ) {
+        let command = arguments
+            .get("command")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        match exit {
+            ExitState::Nothing => {}
+            ExitState::Remembered => self.tool_executor.grant_jail_exit(command),
+            ExitState::Ask { rule, .. } if explicit_yes => {
+                self.tool_executor.grant_jail_exit(command);
+                let always = payload
+                    .and_then(|payload| payload.get(jail_exit::REMEMBER_KEY))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !always {
+                    return;
+                }
+                let path = jail_exit::rules_path();
+                let text = match jail_exit::remember(&path, rule) {
+                    Ok(()) => format!(
+                        "En este proyecto, `{}` saldrá de la jaula sin preguntar. Se quita en {}. \
+                         / In this project it will leave the jail without asking.",
+                        rule.label(),
+                        path.display()
+                    ),
+                    Err(error) => format!(
+                        "Sale esta vez, pero no se pudo guardar el «siempre»: {error:#}. / It \
+                         leaves this once, but «always» could not be saved."
+                    ),
+                };
+                let _ = self
+                    .event_tx
+                    .send(crate::protocol::AgentMessage::SkillNotice { text })
+                    .await;
+            }
+            ExitState::Ask { .. } => {}
         }
     }
 }

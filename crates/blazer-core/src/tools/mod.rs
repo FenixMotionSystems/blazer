@@ -177,6 +177,7 @@ pub(crate) mod git_backup;
 pub mod guardrails;
 pub mod image;
 pub mod jail;
+pub mod jail_exit;
 pub(crate) mod local_capabilities;
 pub(crate) mod mcp_job;
 pub mod memory;
@@ -490,6 +491,9 @@ pub struct ToolExecutor {
     /// surface read from its config and already validated; the jail mounts
     /// what still exists.
     jail_writable_paths: std::sync::Mutex<Vec<PathBuf>>,
+    /// The pass of the one command a person just let out of the `auto` jail
+    /// (`jail_exit`). Spent by the next `bash`, whichever it is.
+    jail_exit: std::sync::Mutex<Option<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1714,6 +1718,7 @@ impl ToolExecutor {
             jail_home: std::sync::Mutex::new(None),
             jail_pass_env: std::sync::Mutex::new(Vec::new()),
             jail_writable_paths: std::sync::Mutex::new(Vec::new()),
+            jail_exit: std::sync::Mutex::new(None),
         }
     }
 
@@ -1758,6 +1763,7 @@ impl ToolExecutor {
             jail_home: std::sync::Mutex::new(None),
             jail_pass_env: std::sync::Mutex::new(Vec::new()),
             jail_writable_paths: std::sync::Mutex::new(Vec::new()),
+            jail_exit: std::sync::Mutex::new(None),
         }
     }
 
@@ -2597,17 +2603,26 @@ impl ToolExecutor {
                         workspace_dir.as_deref(),
                         Some(&bash_args.command),
                     );
+                    // The command a person just let out runs outside. The
+                    // model's own filter over its output does not need to.
+                    let leaves = self.take_jail_exit(&bash_args.command);
+                    let stayed = plan.jail.is_some()
+                        && !leaves
+                        && jail_exit::requested(&args).is_some();
                     let result = bash::execute_bash_with_log_and_notify(
                         &bash_args,
                         self.injection_tx.clone(),
                         cancel.clone(),
+                        if leaves { None } else { plan.jail.as_ref() },
                         plan.jail.as_ref(),
                     )
                     .await;
-                    if plan.mixed_remote {
+                    if plan.mixed_remote && !leaves {
                         result.map(|output| {
                             format!("{output}\n\n{}", crate::tools::jail::MIXED_REMOTE_NOTE)
                         })
+                    } else if stayed {
+                        result.map(|output| format!("{output}\n\n{}", jail_exit::RAN_INSIDE_NOTE))
                     } else {
                         result
                     }

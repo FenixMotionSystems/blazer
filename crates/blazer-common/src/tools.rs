@@ -1760,6 +1760,10 @@ impl ToolType {
                     "description": {
                         "type": "string",
                         "description": "Brief description of what this command does (for user display)"
+                    },
+                    "outside_jail": {
+                        "type": "string",
+                        "description": "Leave empty. Only in auto mode, when the command cannot work inside its sandbox (it must write outside the project, or reach systemd or the desktop): why it has to run outside, one sentence in the person's language. They decide on a card. One plain command per call, so they can allow it for good."
                     }
                 },
                 "required": ["command"]
@@ -4835,7 +4839,7 @@ impl ToolType {
             Self::NotebookEdit => "path: str, cell_id?: str, new_source?: str, cell_type?: code|markdown, edit_mode?: replace|insert|delete",
             Self::Grep | Self::Search => "pattern: str, path?: str, glob?: str",
             Self::Glob => "pattern: str, path?: str",
-            Self::Bash => "command: str, read_after?: str, background?: bool, description?: str, timeout_ms?: int",
+            Self::Bash => "command: str, read_after?: str, background?: bool, description?: str, timeout_ms?: int, outside_jail?: str",
             Self::Git => "subcommand: str, args?: [str], cwd?: str, timeout_ms?: int",
             Self::RunScript => "code: str (JavaScript; each tool is an async function with its own arguments)",
             Self::WorkspaceExec => "command: str, profile?: str, cwd?: str, timeout_ms?: int",
@@ -4980,7 +4984,7 @@ impl ToolType {
                 "pattern: str, path?: str, glob?: str, case_sensitive?: bool"
             }
             Self::Glob => "pattern: str, path?: str",
-            Self::Bash => "command: str, read_after?: str, background?: bool, description?: str, timeout_ms?: int",
+            Self::Bash => "command: str, read_after?: str, background?: bool, description?: str, timeout_ms?: int, outside_jail?: str",
             Self::Git => "subcommand: str, args?: [str], cwd?: str, timeout_ms?: int",
             Self::RunScript => "code: str (JavaScript with the tools as async functions)",
             Self::WorkspaceExec => "command: str, profile?: str, cwd?: str, timeout_ms?: int",

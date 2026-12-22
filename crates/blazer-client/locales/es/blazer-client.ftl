@@ -328,6 +328,9 @@ no-explain = No, y te digo por qué
 # herramienta, así que las opciones hablan de ella.
 env-allow-yes = Sí
 env-allow-always = Siempre
+# La tarjeta de un comando que pide salir de la jaula de `auto`.
+jail-exit-once = Una vez, fuera de la jaula
+jail-exit-always = Siempre en este proyecto: { $command }
 env-allowed-always = «{ $name }» pasará al agente en cada conversación desde ahora. Guardado en { $path }
 env-allow-save-failed = «{ $name }» pasa en esta conversación, pero no se pudo guardar para siempre: { $error }
 your-response = Tu respuesta

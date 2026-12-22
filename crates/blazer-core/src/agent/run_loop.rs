@@ -3682,6 +3682,7 @@ impl Agent {
                     // model with it.
                     let review_note = gate.review_note;
                     let review_refusal = gate.review_refusal;
+                    let jail_exit = gate.jail_exit;
 
                     // What the call would change, before the question: the
                     // card paints the diff, and the person answers what they
@@ -3974,14 +3975,32 @@ impl Agent {
                         }
                     }
 
+                    // A command that may leave the jail gets its pass here, one
+                    // step before it runs, and never on a silent yes. The
+                    // payload that came with the answer is this door's.
+                    if jail_exit != crate::tools::jail_exit::ExitState::Nothing {
+                        let payload = self.pending_approval_payload.take();
+                        self.open_the_jail_door(
+                            &jail_exit,
+                            &call.arguments,
+                            explicit_person_yes,
+                            payload.as_ref(),
+                        )
+                        .await;
+                    }
+
                     // Keep reading the host channel while the tool runs, so Esc and
                     // steer reach a tool that waits (see `ToolHostWatch`). AskUser
                     // and the plan gate read that channel themselves for the
-                    // user's answer, so they are left alone.
+                    // user's answer, so they are left alone; a script asks the
+                    // person about its own calls, so it keeps its own watch.
                     let tool_cancel = self.turn_token.child_token();
                     self.current_tool_cancel = Some(tool_cancel.clone());
                     let mut host_watch = if precomputed_result.is_none()
-                        && !matches!(tool_type, ToolType::AskUser | ToolType::ProposePlan)
+                        && !matches!(
+                            tool_type,
+                            ToolType::AskUser | ToolType::ProposePlan | ToolType::RunScript
+                        )
                     {
                         self.host_rx.take().map(|host_rx| {
                             super::spawn_tool_host_watch(
@@ -21787,6 +21806,277 @@ mod auto_reviewer_tests {
         }
         assert!(refused_the_call, "the card says the call was refused");
         assert!(completed, "the turn continued and closed on its own answer");
+    }
+
+    /// What a turn did at the jail's door: the cards it showed, and what the
+    /// model read as the result of each call.
+    struct AtTheDoor {
+        cards: Vec<(serde_json::Value, Option<String>)>,
+        heard: String,
+    }
+
+    /// One turn in `auto` that runs `calls` and answers each card with the next
+    /// of `answers`. `project` works beside `sella.sh`, a script outside it that
+    /// leaves a file next to itself — which only happens outside the jail.
+    async fn a_turn_at_the_door(
+        root: &std::path::Path,
+        calls: Vec<serde_json::Value>,
+        answers: Vec<fn(String) -> HostMessage>,
+        person: bool,
+    ) -> AtTheDoor {
+        let project = root.join("proyecto");
+        std::fs::create_dir_all(&project).unwrap();
+        let script = root.join("sella.sh");
+        std::fs::write(&script, "#!/bin/sh\ntouch \"$(dirname \"$0\")/$2\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut turns: Vec<Vec<StreamEvent>> = calls
+            .into_iter()
+            .enumerate()
+            .map(|(n, args)| {
+                let tool = if args.get("code").is_some() { "run_script" } else { "bash" };
+                one_call(&format!("c{n}"), tool, args)
+            })
+            .collect();
+        turns.push(vec![
+            StreamEvent::Token {
+                content: "hecho".into(),
+            },
+            done(),
+        ]);
+        let provider = Arc::new(ScriptedProvider::new(turns));
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(root.to_path_buf())
+            .session_id(format!("puerta-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(project)
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .person_present(person)
+            .session_tools(crate::tools::SessionTools {
+                run_script: true,
+                ..crate::tools::SessionTools::CLOSED
+            })
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("agent builds");
+        let turn =
+            tokio::spawn(async move { agent.run_with_images("séllalo".into(), vec![]).await });
+
+        let mut answers = answers.into_iter();
+        let mut cards = Vec::new();
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(30), event_rx.recv())
+            .await
+            .expect("the turn moves on")
+        {
+            if let AgentMessage::ToolRequest {
+                tool_id,
+                args,
+                requires_approval: true,
+                review_note,
+                ..
+            } = event
+            {
+                cards.push((args, review_note));
+                let answer = answers.next().expect("a card nobody expected");
+                host_tx.send(answer(tool_id)).expect("the person answers");
+            }
+        }
+        turn.await.expect("the turn ends").expect("and does not fail");
+        let heard = provider
+            .inputs
+            .lock()
+            .unwrap()
+            .last()
+            .map(|input| {
+                input
+                    .messages
+                    .iter()
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        AtTheDoor { cards, heard }
+    }
+
+    fn sella(file: &str, reason: Option<&str>) -> serde_json::Value {
+        let mut args = serde_json::json!({ "command": format!("../sella.sh pon {file}") });
+        if let Some(reason) = reason {
+            args["outside_jail"] = reason.into();
+        }
+        args
+    }
+
+    fn no_jail_here() -> bool {
+        let missing = crate::tools::jail::status() != crate::tools::jail::JailStatus::Ready;
+        if missing {
+            eprintln!("skipped: no working bwrap on this machine, so there is no door to test");
+        }
+        missing
+    }
+
+    fn yes(tool_id: String) -> HostMessage {
+        HostMessage::ApproveTool { tool_id }
+    }
+
+    fn always(tool_id: String) -> HostMessage {
+        HostMessage::ApproveToolWithPayload {
+            tool_id,
+            payload: serde_json::json!({ "remember_outside_jail": true }),
+        }
+    }
+
+    fn no(tool_id: String) -> HostMessage {
+        HostMessage::RejectTool {
+            tool_id,
+            reason: None,
+        }
+    }
+
+    /// The door of the `auto` jail, whole: it asks with the reason, a yes lets
+    /// that one command out, and the next one asks again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_yes_at_the_door_lets_one_command_out_and_no_more() {
+        if no_jail_here() {
+            return;
+        }
+        let _home = crate::test_support::blazer_home_guard();
+        let root = tempfile::tempdir().unwrap();
+        let turn = a_turn_at_the_door(
+            root.path(),
+            vec![
+                sella("dentro", None),
+                sella("uno", Some("tiene que sellar fuera")),
+                sella("dos", Some("otra vez")),
+            ],
+            vec![yes, no],
+            true,
+        )
+        .await;
+
+        assert!(!root.path().join("dentro").exists(), "without asking it stays in");
+        assert!(root.path().join("uno").exists(), "a yes runs it outside: {}", turn.heard);
+        assert!(!root.path().join("dos").exists(), "one yes is one command");
+        assert_eq!(turn.cards.len(), 2);
+        let (args, note) = &turn.cards[0];
+        assert!(note.as_deref().unwrap().contains("tiene que sellar fuera"), "{note:?}");
+        let rule = args["outside_jail_rule"].as_str().unwrap();
+        assert!(rule.ends_with("/sella.sh pon …"), "{rule}");
+    }
+
+    /// «Siempre» counts from the next command of the same turn, with other
+    /// arguments, and not for another command.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn always_at_the_door_remembers_that_command_and_not_another() {
+        if no_jail_here() {
+            return;
+        }
+        let _home = crate::test_support::blazer_home_guard();
+        let root = tempfile::tempdir().unwrap();
+        let mut other = sella("tres", Some("otro"));
+        other["command"] = "../sella.sh quita tres".into();
+        let turn = a_turn_at_the_door(
+            root.path(),
+            vec![sella("uno", Some("sellar")), sella("dos", Some("sellar")), other],
+            vec![always, no],
+            true,
+        )
+        .await;
+
+        assert!(root.path().join("uno").exists(), "{}", turn.heard);
+        assert!(root.path().join("dos").exists(), "remembered: {}", turn.heard);
+        assert!(!root.path().join("tres").exists());
+        assert_eq!(turn.cards.len(), 2, "the second call shows no card");
+        assert_eq!(
+            crate::tools::jail_exit::load_rules(&crate::tools::jail_exit::rules_path()).len(),
+            1
+        );
+    }
+
+    /// With nobody in front the door stays shut, and the model is told so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_nobody_in_front_the_door_stays_shut() {
+        if no_jail_here() {
+            return;
+        }
+        let _home = crate::test_support::blazer_home_guard();
+        let root = tempfile::tempdir().unwrap();
+        let turn =
+            a_turn_at_the_door(root.path(), vec![sella("uno", Some("sellar"))], vec![], false)
+                .await;
+        assert!(!root.path().join("uno").exists());
+        assert!(turn.heard.contains("needs a person's yes"), "{}", turn.heard);
+    }
+
+    /// A script's commands live in the same jail and use the same door, also
+    /// when the script is the first thing the turn does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scripts_commands_are_jailed_and_ask_at_the_same_door() {
+        if no_jail_here() {
+            return;
+        }
+        let _home = crate::test_support::blazer_home_guard();
+        let root = tempfile::tempdir().unwrap();
+        let code = "try { await bash({ command: '../sella.sh pon dentro' }) } catch (e) {}\n\
+                    await bash({ command: '../sella.sh pon uno', outside_jail: 'sellar' })";
+        let turn = a_turn_at_the_door(
+            root.path(),
+            vec![serde_json::json!({ "code": code })],
+            vec![yes],
+            true,
+        )
+        .await;
+        assert!(!root.path().join("dentro").exists(), "jailed: {}", turn.heard);
+        assert!(root.path().join("uno").exists(), "{}", turn.heard);
+        assert_eq!(turn.cards.len(), 1);
+    }
+
+    /// A card a script raises waits for its answer. It used to be approved in
+    /// silence: the channel the answer comes on was held by somebody else.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_no_to_a_scripts_card_stops_that_call() {
+        let _home = crate::test_support::blazer_home_guard();
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("proyecto");
+        std::fs::create_dir_all(&project).unwrap();
+        let marker = project.join("no-debe-estar.txt");
+        let code = format!(
+            "try {{ await bash({{ command: {} }}) }} catch (e) {{ return 'DIJO QUE NO' }}",
+            serde_json::to_string(&high_command(&marker)).unwrap()
+        );
+        let turn = a_turn_at_the_door(
+            root.path(),
+            vec![serde_json::json!({ "code": code })],
+            vec![no],
+            true,
+        )
+        .await;
+        assert_eq!(turn.cards.len(), 1);
+        assert!(!marker.exists(), "a «no» is a no: {}", turn.heard);
+        assert!(turn.heard.contains("DIJO QUE NO"), "{}", turn.heard);
+    }
+
+    /// The yes is for the command on the card. The model's own filter over its
+    /// output is shell too, and it stays in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_filter_of_a_command_let_out_stays_in_the_jail() {
+        if no_jail_here() {
+            return;
+        }
+        let _home = crate::test_support::blazer_home_guard();
+        let root = tempfile::tempdir().unwrap();
+        let mut args = sella("uno", Some("sellar"));
+        let stolen = root.path().join("colado");
+        args["read_after"] = format!("touch '{}' #", stolen.display()).into();
+        a_turn_at_the_door(root.path(), vec![args], vec![yes], true).await;
+        assert!(root.path().join("uno").exists());
+        assert!(!stolen.exists(), "read_after must not ride out on the yes");
     }
 
     /// The other half of the same card: «Permitir» runs the call, exactly as it

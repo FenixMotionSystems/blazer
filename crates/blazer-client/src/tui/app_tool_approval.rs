@@ -382,6 +382,44 @@ impl App {
     /// named here, not read from the screen: a permission answered from the
     /// Deck belongs to the session that is waiting on it.
     pub(super) fn approve_pending_tool_in(&mut self, session_id: &str) {
+        self.approve_pending_tool_with(session_id, None);
+    }
+
+    /// The two cards whose «yes» is about one thing and never about the tool:
+    /// a variable of the jail, and a command that leaves it. Answers the head
+    /// card when it is one of them and says so; `false` leaves it to the
+    /// generic options, whose second one remembers the whole tool.
+    pub(super) fn answer_card_about_one_thing(&mut self, always: bool) -> bool {
+        let Some(card) = self
+            .active_session()
+            .and_then(|s| s.pending_approvals.first())
+        else {
+            return false;
+        };
+        if card.tool_name == "env_request" {
+            self.approve_env_request(always);
+            return true;
+        }
+        if jail_exit_rule(card).is_none() {
+            return false;
+        }
+        let Some(session_id) = self.active_session_id.clone() else {
+            return false;
+        };
+        // The agent writes «always» down itself: it knows the project and the
+        // exact command, and the running turn needs it too.
+        let payload = always.then(|| {
+            serde_json::json!({ blazer_core::tools::jail_exit::REMEMBER_KEY: true })
+        });
+        self.approve_pending_tool_with(&session_id, payload);
+        true
+    }
+
+    fn approve_pending_tool_with(
+        &mut self,
+        session_id: &str,
+        payload: Option<serde_json::Value>,
+    ) {
         let session_id = session_id.to_string();
         let (approval, has_agent_tx, server_session_id, pending_empty_after, focused) = {
             let focused = self.active_session_id.as_deref() == Some(session_id.as_str());
@@ -417,8 +455,10 @@ impl App {
 
         // Direct mode: send ApproveTool to the local agent — it executes server-side.
         if let Some(tx) = &has_agent_tx {
-            let _ = tx.send(HostMessage::ApproveTool {
-                tool_id: approval.id.clone(),
+            let tool_id = approval.id.clone();
+            let _ = tx.send(match payload {
+                Some(payload) => HostMessage::ApproveToolWithPayload { tool_id, payload },
+                None => HostMessage::ApproveTool { tool_id },
             });
         }
 
@@ -1609,6 +1649,78 @@ mod server_mode_tool_tests {
             "the refusal has to say the folder is missing: {answer}"
         );
         assert!(!std::path::Path::new("nadie.txt").exists());
+    }
+}
+
+/// What «always» would remember on a card that asks to leave the jail, or
+/// `None` for every other card. The gate writes it; the model cannot.
+pub(super) fn jail_exit_rule(card: &super::models::PendingApproval) -> Option<&str> {
+    (card.tool_name == "bash")
+        .then(|| card.args.get(blazer_core::tools::jail_exit::EXIT_RULE_ARG))
+        .flatten()
+        .and_then(|rule| rule.as_str())
+}
+
+#[cfg(test)]
+mod jail_exit_card_tests {
+    use super::*;
+
+    fn app_with_card(
+        args: serde_json::Value,
+    ) -> (App, tokio::sync::mpsc::UnboundedReceiver<HostMessage>) {
+        let mut app = App::default();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let session = app.active_session_mut().unwrap();
+        session.agent_host_tx = Some(tx);
+        session
+            .pending_approvals
+            .push(crate::tui::models::PendingApproval {
+                id: "tool-exit-1".into(),
+                tool_name: "bash".into(),
+                args,
+                risk_warning: None,
+                preview: None,
+                review_note: None,
+            });
+        (app, rx)
+    }
+
+    fn exit_args() -> serde_json::Value {
+        serde_json::json!({
+            "command": "../cargo-safe.sh test",
+            "outside_jail": "necesita systemd",
+            "outside_jail_rule": "/x/cargo-safe.sh test …",
+        })
+    }
+
+    /// Neither answer remembers `bash` as a tool: that would open every
+    /// command of the session because of one.
+    #[test]
+    fn the_answers_are_about_the_command_and_never_about_bash() {
+        for always in [false, true] {
+            let (mut app, mut rx) = app_with_card(exit_args());
+            assert!(app.answer_card_about_one_thing(always));
+            let session = app.active_session().unwrap();
+            assert!(session.pending_approvals.is_empty());
+            assert!(!session.session_approved.contains("bash"));
+            match (always, rx.try_recv()) {
+                (false, Ok(HostMessage::ApproveTool { tool_id })) => {
+                    assert_eq!(tool_id, "tool-exit-1")
+                }
+                (true, Ok(HostMessage::ApproveToolWithPayload { payload, .. })) => {
+                    assert_eq!(payload["remember_outside_jail"], true)
+                }
+                other => panic!("the wrong answer reached the agent: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_ordinary_command_is_left_to_the_ordinary_options() {
+        let (mut app, mut rx) = app_with_card(serde_json::json!({ "command": "ls" }));
+        assert!(!app.answer_card_about_one_thing(true));
+        assert_eq!(app.active_session().unwrap().pending_approvals.len(), 1);
+        assert!(rx.try_recv().is_err());
     }
 }
 

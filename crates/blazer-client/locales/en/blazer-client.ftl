@@ -329,6 +329,9 @@ no-explain = No, explain why not
 # so the options speak about it.
 env-allow-yes = Yes
 env-allow-always = Always
+# The card of a command that asks to leave the `auto` jail.
+jail-exit-once = Once, outside the jail
+jail-exit-always = Always in this project: { $command }
 env-allowed-always = "{ $name }" will reach the agent in every conversation from now on. Saved to { $path }
 env-allow-save-failed = "{ $name }" passes in this conversation, but the forever part could not be saved: { $error }
 your-response = Your response

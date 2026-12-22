@@ -59,6 +59,7 @@ impl Agent {
         let mut task = task;
         let mut answered = 0usize;
         let stop = self.current_tool_cancel.clone().unwrap_or_default();
+        let mut watch = self.watch_the_host();
         let outcome = loop {
             tokio::select! {
                 biased;
@@ -86,16 +87,46 @@ impl Agent {
                 Some(call) = calls.recv() => {
                     answered += 1;
                     let answer = self
-                        .answer_script_call(tool_id, &format!("{tool_id}-{answered}"), &call)
+                        .answer_script_call(
+                            tool_id,
+                            &format!("{tool_id}-{answered}"),
+                            &call,
+                            &mut watch,
+                        )
                         .await;
                     call.answer(answer);
                 }
             }
         };
+        self.stop_watching_the_host(&mut watch).await;
         // Stop listening: the engine is done, and anything it still has queued
         // is a call that will never run.
         calls.close();
         outcome.render()
+    }
+
+    /// Listen for Esc and a steer while the script works, as the loop does for
+    /// any other tool. `None` when there is no host to hear.
+    fn watch_the_host(&mut self) -> Option<super::ToolHostWatch> {
+        let tool = self.current_tool_cancel.clone().unwrap_or_default();
+        let host_rx = self.host_rx.take()?;
+        Some(super::spawn_tool_host_watch(
+            host_rx,
+            self.cancel.clone(),
+            self.turn_token.clone(),
+            tool,
+        ))
+    }
+
+    /// Take the host's channel back. A question needs it: with the watch still
+    /// holding it there was nobody to ask, and every card a script raised was
+    /// approved in silence before the person could answer.
+    async fn stop_watching_the_host(&mut self, watch: &mut Option<super::ToolHostWatch>) {
+        if let Some(watch) = watch.take() {
+            let (host_rx, received) = watch.finish().await;
+            self.host_rx = host_rx;
+            self.apply_host_messages_from_tool(received);
+        }
     }
 
     /// One call from a script, through the gate, the question and the executor.
@@ -108,6 +139,7 @@ impl Agent {
         script_tool_id: &str,
         tool_id: &str,
         call: &ScriptRequest,
+        watch: &mut Option<super::ToolHostWatch>,
     ) -> Result<String, String> {
         // The second door over the names (the first is what the engine
         // installs): `__blazer_call` is reachable from a snippet.
@@ -172,6 +204,12 @@ impl Agent {
             }
         }
 
+        // Before the card goes out, so an answer that comes back at once finds
+        // somebody listening for it.
+        if gate.requires_approval {
+            self.stop_watching_the_host(watch).await;
+        }
+
         // The row, and the question when there is one. The arguments shown are
         // the call's own, so the person reads the `bash` line or the path, not
         // the script it came from.
@@ -187,13 +225,19 @@ impl Agent {
                 review_note: gate.review_note.clone(),
             })
             .await;
+        let mut explicit_yes = false;
+        let mut yes_payload = None;
         if gate.requires_approval {
-            match self
+            let decision = self
                 .wait_for_tool_approval(tool_id, &call.name, false)
-                .await
-            {
-                Ok(ToolApprovalDecision::Approved) => {}
-                Ok(ToolApprovalDecision::ApprovedWithPayload { .. }) => {}
+                .await;
+            *watch = self.watch_the_host();
+            match decision {
+                Ok(ToolApprovalDecision::Approved) => explicit_yes = true,
+                Ok(ToolApprovalDecision::ApprovedWithPayload { payload }) => {
+                    explicit_yes = true;
+                    yes_payload = Some(payload);
+                }
                 // Nobody answered — a silent default. Ordinary calls still run,
                 // as they always did; a paid generation does not (lote 247): it
                 // leaves only on an explicit yes from the person.
@@ -243,6 +287,10 @@ impl Agent {
                 // permission. The call did not run; the loop above closes the
                 // turn with the line that says who stopped it (21.2).
                 Ok(ToolApprovalDecision::Stopped) => {
+                    // And the script with it: its next line is not wanted.
+                    if let Some(tool) = &self.current_tool_cancel {
+                        tool.cancel();
+                    }
                     let reason = "Not run: the turn was stopped while this call was waiting \
                                   for permission."
                         .to_string();
@@ -258,6 +306,19 @@ impl Agent {
                 Err(error) => return Err(format!("the call was not approved: {error}")),
             }
         }
+
+        // The same door as the loop's: a pass only on a yes somebody gave.
+        self.open_the_jail_door(
+            &gate.jail_exit,
+            &call.arguments,
+            explicit_yes,
+            yes_payload.as_ref(),
+        )
+        .await;
+        // The mode decides the jail, and the person may have changed it while
+        // the card waited: stamped here as the loop does for its own calls.
+        self.tool_executor
+            .set_permission_mode(self.permission_mode.clone());
 
         // The call's own token, not the turn's: Esc, a steer and a pause all
         // cancel this one, and a command a script started is a command the

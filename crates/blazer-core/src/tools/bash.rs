@@ -519,7 +519,7 @@ mod git_timeout_tests {
 /// If `read_after` is set, that command is run against the log and its output is returned.
 /// If `read_after` is absent, the last 20 lines of the log + the log path are returned.
 pub async fn execute_bash_with_log(args: &BashArgs) -> anyhow::Result<String> {
-    execute_bash_with_log_and_notify(args, None, None, None).await
+    execute_bash_with_log_and_notify(args, None, None, None, None).await
 }
 
 /// Extended form with an optional injection channel for background task notifications.
@@ -536,11 +536,16 @@ pub async fn execute_bash_with_log(args: &BashArgs) -> anyhow::Result<String> {
 /// `jail` is the YOLO jail (P5) when this call has one: the command then runs
 /// wrapped in `bwrap`, with the person's home read-only and only the agent's
 /// folder writable. `None` — every other mode — runs exactly as before.
+///
+/// `filter_jail` is where `read_after` runs. It differs from `jail` only for a
+/// command a person let out of the jail: they said yes to that command, not to
+/// the model's own shell line over its output.
 pub async fn execute_bash_with_log_and_notify(
     args: &BashArgs,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     cancel: Option<CancellationToken>,
     jail: Option<&blazer_common::sandbox::AgentJail>,
+    filter_jail: Option<&blazer_common::sandbox::AgentJail>,
 ) -> anyhow::Result<String> {
     // The recovery point the `git` tool saves, for a git line that comes
     // through the shell instead (lote 220, decision of 13-12-2026). What used
@@ -550,7 +555,7 @@ pub async fn execute_bash_with_log_and_notify(
     // work they are about to lose can be found.
     let backup_note =
         crate::tools::git_backup::backup_before_shell(&args.command, args.cwd.as_deref()).await;
-    let result = run_bash_with_log(args, injection_tx, cancel, jail).await;
+    let result = run_bash_with_log(args, injection_tx, cancel, jail, filter_jail).await;
     match result {
         Ok(output) => Ok(match backup_note {
             Some(note) => format!("{note}\n\n{output}"),
@@ -570,6 +575,7 @@ async fn run_bash_with_log(
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     cancel: Option<CancellationToken>,
     jail: Option<&blazer_common::sandbox::AgentJail>,
+    filter_jail: Option<&blazer_common::sandbox::AgentJail>,
 ) -> anyhow::Result<String> {
     // Reject empty/whitespace-only commands up front. Wrapping an empty command
     // as `( )` produces a bash syntax error ("...cerca del elemento inesperado
@@ -598,7 +604,16 @@ async fn run_bash_with_log(
 
     let timeout_ms = blazer_common::tools::resolve_timeout_ms(args.timeout_ms);
     let output =
-        run_foreground_with_log(args, timeout_ms, log_path, injection_tx, cancel, jail).await?;
+        run_foreground_with_log(
+            args,
+            timeout_ms,
+            log_path,
+            injection_tx,
+            cancel,
+            jail,
+            filter_jail,
+        )
+        .await?;
     // A write the cage refused has to say it was the cage, and how it opens
     // (lote 226): the person read «Read-only file system» as a broken machine
     // while the answer was one line in their own config.
@@ -623,15 +638,28 @@ async fn run_bash_with_log(
 /// `[sandbox] writable_paths` in their client config, or the server's for a
 /// job (lote 226).
 pub(crate) fn jail_read_only_note(output: &str, in_jail: bool) -> Option<&'static str> {
-    if !in_jail || !output.contains("Read-only file system") {
+    // The same wall, met from the other side: systemd and the desktop answer on
+    // the session bus, and there is none inside.
+    let no_bus = ["Failed to connect to bus", "Failed to connect to user scope bus"]
+        .iter()
+        .any(|line| output.contains(line));
+    if !in_jail || !(no_bus || output.contains("Read-only file system")) {
         return None;
+    }
+    if no_bus {
+        return Some(
+            "Note: that failed because this mode runs commands inside a sandbox, where systemd \
+             and the desktop session cannot be reached. If the work needs it, repeat the same \
+             command with `outside_jail` and the reason: the person decides on a card.",
+        );
     }
     Some(
         "Note: that path is read-only inside the sandbox this mode runs commands in. \
-         The cage mounts the project and the toolchain caches writable; anything else \
-         needs the person to list it under `[sandbox] writable_paths` in their \
-         blazer-client.toml (or in the server's `[sandbox] writable_paths` for a job), \
-         and the next turn mounts it read-write.",
+         The cage mounts the project and the toolchain caches writable. If the work needs to \
+         write there, repeat the same command with `outside_jail` and the reason: the person \
+         decides on a card. For a path every command needs, they can list it under `[sandbox] \
+         writable_paths` in their blazer-client.toml (or in the server's `[sandbox] \
+         writable_paths` for a job), and the next turn mounts it read-write.",
     )
 }
 
@@ -704,6 +732,7 @@ async fn run_foreground_with_log(
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     cancel: Option<CancellationToken>,
     jail: Option<&blazer_common::sandbox::AgentJail>,
+    filter_jail: Option<&blazer_common::sandbox::AgentJail>,
 ) -> anyhow::Result<String> {
     // spawn_shell_child already chooses the platform shell and owns both log
     // file descriptors. Wrapping another shell/redirection here opened the
@@ -761,7 +790,7 @@ async fn run_foreground_with_log(
                 match shell_command(
                     read_after_args(read_cmd, log_str),
                     args.cwd.as_deref(),
-                    jail,
+                    filter_jail,
                 ) {
                     Ok(mut c) => {
                         #[cfg(target_os = "windows")]
@@ -1849,7 +1878,7 @@ mod tests {
             timeout_ms: None,
         };
         let result =
-            run_foreground_with_log(&args, 1000, blazer_tmp_log_path().unwrap(), None, None, None)
+            run_foreground_with_log(&args, 1000, blazer_tmp_log_path().unwrap(), None, None, None, None)
                 .await
                 .expect("no configured timeout must fall to background, not error");
         assert!(
@@ -1996,6 +2025,7 @@ mod process_tree_tests {
             None,
             None,
             None,
+            None,
         )
         .await
             .expect_err("the tree must be cut at its configured budget");
@@ -2027,6 +2057,7 @@ mod process_tree_tests {
             blazer_tmp_log_path().unwrap(),
             None,
             Some(cancel),
+            None,
             None,
         )
         .await

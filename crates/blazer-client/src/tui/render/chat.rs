@@ -1819,6 +1819,17 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 ("2", tr!(app, "env-allow-always")),
                 ("3", tr!(app, "no-explain")),
             ]
+        } else if let Some(rule) = session
+            .and_then(|s| s.pending_approvals.first())
+            .and_then(crate::tui::app_tool_approval::jail_exit_rule)
+        {
+            // «Always» names what it will remember: the person agrees to that
+            // and to nothing wider.
+            vec![
+                ("1", tr!(app, "jail-exit-once")),
+                ("2", tr!(app, "jail-exit-always", command = rule)),
+                ("3", tr!(app, "no-explain")),
+            ]
         } else {
             vec![
                 ("1", tr!(app, "allow-once")),
