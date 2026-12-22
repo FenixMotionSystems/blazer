@@ -13,6 +13,18 @@ use crate::tui::modals::AppModal;
 impl App {
     /// Close the modal in front, one step at a time.
     pub(super) fn close_modal_from_the_key(&mut self) {
+        // A paid generation's card is not closed from here. The click outside
+        // it — the one that takes the person back to the terminal — used to
+        // drop it through this path without an answer, leaving the call in
+        // front of the plain permission window. Only the card's own Enter and
+        // Esc answer it; the request stays queued either way.
+        if matches!(self.modal, Some(AppModal::GenerationApproval(_))) {
+            tracing::info!(
+                target: "blazer::generation",
+                "generation card ignored a close request (key or click outside); it stays open"
+            );
+            return;
+        }
         // The model picker's effort step is a page of that selector, not a
         // screen of its own: Esc goes back to the model list with the model
         // already applied, and only the next Esc closes the picker (lote 191,

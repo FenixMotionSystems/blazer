@@ -459,6 +459,9 @@ impl App {
                     }
                 }
 
+                // A paid generation is deferred out of this borrow: its card
+                // is queued below, once the session borrow ends.
+                let mut generation_card: Option<(String, String, serde_json::Value)> = None;
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     s.active_tool_catalog.insert(
                         tool_id.clone(),
@@ -492,23 +495,15 @@ impl App {
                         if is_active {
                             s.scroll_offset = usize::MAX;
                         }
-                        if is_generation && self.modal.is_none() {
-                            if let Some(card) =
-                                super::app_generation_approval::GenerationApprovalModal::open(
-                                    tool_id.clone(),
-                                    session_id.to_string(),
-                                    &tool_name,
-                                    &args,
-                                )
-                            {
-                                self.modal = Some(AppModal::GenerationApproval(card));
-                                self.modal_scroll = 0;
-                                return;
-                            }
-                            // The call is not shaped like a generation: the plain
-                            // prompt below still asks, and says what it will do.
-                        }
-                        if tool_name == "swarm_spawn" || tool_name == "swarm_add" {
+                        if is_generation {
+                            // A paid generation never waits in the plain queue:
+                            // its card is built and queued below, and the pump
+                            // shows it when this session is in front and no
+                            // other window is open. A call that cannot build
+                            // its card is rejected there with the reason.
+                            generation_card =
+                                Some((tool_id.clone(), tool_name.clone(), args.clone()));
+                        } else if tool_name == "swarm_spawn" || tool_name == "swarm_add" {
                             // Batch modal: parse the members array (the shared
                             // parser also maps the legacy single-member shape to
                             // a batch of one). Fall back to one spec built from
@@ -561,15 +556,16 @@ impl App {
                                     specs,
                                 )));
                             return;
+                        } else {
+                            s.pending_approvals.push(PendingApproval {
+                                id: tool_id,
+                                tool_name,
+                                args,
+                                risk_warning,
+                                preview,
+                                review_note,
+                            });
                         }
-                        s.pending_approvals.push(PendingApproval {
-                            id: tool_id,
-                            tool_name,
-                            args,
-                            risk_warning,
-                            preview,
-                            review_note,
-                        });
                     } else {
                         let tool_id2 = tool_id.clone();
                         let tool_name2 = tool_name.clone();
@@ -582,6 +578,10 @@ impl App {
                             requires_approval,
                         );
                     }
+                }
+                if let Some((tool_id, tool_name, args)) = generation_card {
+                    self.enqueue_generation_request(tool_id, session_id, &tool_name, &args);
+                    return;
                 }
                 if is_active {
                     self.status = if needs_approval {
@@ -642,6 +642,8 @@ impl App {
                 if tool_id.starts_with("auto-read-") {
                     return;
                 }
+                // A call that finished leaves no generation card waiting.
+                self.purge_generation_tool(&tool_id);
                 // A completed swarm_close drops the target member from core's
                 // registry — hide its panel too (the TuiSessionState stays in
                 // memory, transcript intact; it just leaves the live set).
@@ -1528,6 +1530,9 @@ impl App {
             // reads as a fault when nothing failed. Close the reply in flight
             // first, like any stop, and say it in the reader's language.
             AgentMessage::StoppedWhileAwaitingApproval { tool_name } => {
+                // The turn stopped with its calls unanswered: their queued
+                // generation cards are dead with it.
+                self.purge_generation_session(session_id);
                 let reply_in_progress = self
                     .sessions
                     .get(session_id)
@@ -1557,6 +1562,8 @@ impl App {
                 args,
                 reason,
             } => {
+                // A call the turn decided not to run leaves no card waiting.
+                self.purge_generation_tool(&tool_id);
                 let reply_in_progress = self
                     .sessions
                     .get(session_id)
@@ -4420,6 +4427,57 @@ mod turn_log_volume_tests {
         assert_eq!(
             count, 10,
             "one trace line per chunk at trace level: {captured}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod generation_approval_queue_tests {
+    use super::*;
+
+    fn image_call() -> serde_json::Value {
+        serde_json::json!({
+            "prompt": "un logotipo vectorial",
+            "output_path": "assets/logo.png",
+            "model": "ember",
+        })
+    }
+
+    fn ask_generation(app: &mut App, session_id: &str, tool_id: &str) {
+        app.handle_session_agent_message(
+            session_id,
+            AgentMessage::ToolRequest {
+                tool_id: tool_id.into(),
+                tool_name: "generate_image".into(),
+                args: image_call(),
+                requires_approval: true,
+                risk_warning: None,
+                preview: None,
+                review_note: None,
+            },
+        );
+    }
+
+    /// Encargo 275: with another window open, a generation used to fall to the
+    /// plain permission window (three options, no model, no cost) because the
+    /// card only opened when `self.modal.is_none()`. It must never reach that
+    /// queue: it waits for its own card.
+    #[test]
+    fn a_generation_asked_while_another_window_is_open_never_reaches_the_plain_queue() {
+        let mut app = App::default();
+        let sid = app.active_session_id.clone().expect("default session");
+        app.modal = Some(AppModal::ImagePreview("/tmp/captura.png".into()));
+        ask_generation(&mut app, &sid, "t-gen");
+        let s = app.sessions.get(&sid).unwrap();
+        assert!(
+            s.pending_approvals
+                .iter()
+                .all(|a| a.tool_name != "generate_image"),
+            "the plain window must not be offered a paid generation: {:?}",
+            s.pending_approvals
+                .iter()
+                .map(|a| &a.tool_name)
+                .collect::<Vec<_>>()
         );
     }
 }

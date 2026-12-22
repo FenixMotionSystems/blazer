@@ -2321,6 +2321,7 @@ genapp-cost-price-page-unknown = no lo sé: la página de precios de fal no publ
 genapp-cost-from = desde
 genapp-material-dropped = { $model } no tiene campo para «{ $slot }» ({ $count }); no llegará al modelo y se cobra igual
 genapp-cannot = No se puede ejecutar: { $reason }
+genapp-rejected-invalid = No ejecutada: la llamada no era válida ({ $reason }). Corrígela y vuelve a pedirla.
 genapp-always-asks = Generar cuesta dinero, así que siempre pregunta, en cualquier modo.
 genapp-cannot-stop = Una vez enviada, esta generación ya no se puede parar; se cobra igual.
 genapp-key-generate = generar

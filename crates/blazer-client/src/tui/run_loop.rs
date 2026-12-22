@@ -1710,6 +1710,12 @@ where
         // time-based: while any source is active we redraw at ~25 fps; with
         // nothing animated we keep the power-saving idle pacing below.
         app.tick_smooth_scroll();
+        // A queued generation card shows when its session is in front and no
+        // other window is open; one that was covered or closed without an
+        // answer comes back as it was left.
+        if app.pump_generation_queue() {
+            needs_redraw = true;
+        }
         // The prompt that appeared while somebody was typing must not keep an
         // invisible wait for a key that is never coming: the same frame tick
         // that notices it also releases it once the hands have been still for

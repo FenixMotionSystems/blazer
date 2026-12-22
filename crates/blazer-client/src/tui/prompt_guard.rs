@@ -12,6 +12,7 @@
 //! are driven by the caller's clock so a test can replay a whole sequence
 //! without a terminal or a real clock.
 
+use super::modals::AppModal;
 use super::App;
 use std::time::{Duration, Instant};
 
@@ -112,6 +113,11 @@ impl App {
     /// An approval is identified by its tool call; a question by its text,
     /// which is the only identity it carries.
     pub(super) fn pending_prompt_id(&self) -> Option<String> {
+        // The generation card is a prompt of its own: it covers the chat, and
+        // an Enter meant for the message being typed must not approve it.
+        if let Some(AppModal::GenerationApproval(card)) = self.modal.as_ref() {
+            return Some(format!("generation:{}", card.tool_id));
+        }
         let session = self.active_session()?;
         if let Some(approval) = session.pending_approvals.first() {
             return Some(format!("approval:{}", approval.id));

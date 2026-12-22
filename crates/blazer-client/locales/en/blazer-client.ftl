@@ -2321,6 +2321,7 @@ genapp-cost-price-page-unknown = unknown: fal's price page publishes no { $quali
 genapp-cost-from = from
 genapp-material-dropped = { $model } has no field for «{ $slot }» ({ $count }); it will not reach the model and you are charged either way
 genapp-cannot = Cannot run: { $reason }
+genapp-rejected-invalid = Not run: the call was not valid ({ $reason }). Correct it and ask again.
 genapp-always-asks = Generating costs money, so it always asks, in every mode.
 genapp-cannot-stop = Once it is sent, this generation can no longer be stopped; you are charged either way.
 genapp-key-generate = generate
