@@ -141,50 +141,29 @@ pub(super) fn ledger_scope(
     ids
 }
 
-/// The reference moment of the header's window: on the 1st it reaches back
-/// over the previous local month, so a conversation that straddles midnight
-/// does not lose yesterday's calls (encargo 277).
-fn header_window_ref<Tz: chrono::TimeZone>(now: chrono::DateTime<Tz>) -> chrono::DateTime<Tz> {
-    if now.day() == 1 {
-        now - chrono::Duration::days(1)
+/// The UTC second the header's window opens at (`2026-11-30T23:00:00`): the
+/// local midnight that starts this month, or the previous one on the 1st, so a
+/// conversation that straddles midnight does not lose yesterday's calls.
+///
+/// One instant instead of a local day per entry: the header asks every second
+/// on the thread that draws, and a busy month holds thousands of calls. Ledger
+/// timestamps are RFC 3339 in UTC, so their text compares in time order.
+fn header_window_start<Tz: chrono::TimeZone>(now: chrono::DateTime<Tz>, zone: &Tz) -> String {
+    let today = now.date_naive();
+    let day = if today.day() == 1 {
+        today - chrono::Duration::days(1)
     } else {
-        now
-    }
-}
-
-/// The UTC day the header's wide read starts at: a day of margin before the
-/// local window, because the ledger files are named by UTC day.
-fn header_read_start<Tz: chrono::TimeZone>(now: chrono::DateTime<Tz>) -> String {
-    ledger::Period::Month.read_start_day(header_window_ref(now).date_naive())
-}
-
-/// The entries of the header's window out of a wide read: the local month,
-/// plus the previous local month on the 1st. Each entry counts on the day it
-/// has in `zone` — the same filter `/cost` uses (encargo 277).
-fn header_window_entries<Tz: chrono::TimeZone>(
-    wide: &[ledger::LedgerEntry],
-    now: chrono::DateTime<Tz>,
-    zone: &Tz,
-) -> Vec<ledger::LedgerEntry>
-where
-    Tz::Offset: std::fmt::Display,
-{
-    let straddle = now.day() == 1;
-    let mut out = ledger::entries_in_period_in_zone(
-        wide,
-        ledger::Period::Month,
-        header_window_ref(now.clone()),
-        zone,
-    );
-    if straddle {
-        out.extend(ledger::entries_in_period_in_zone(
-            wide,
-            ledger::Period::Month,
-            now,
-            zone,
-        ));
-    }
-    out
+        today
+    };
+    let midnight = day.with_day(1).unwrap_or(day).and_time(chrono::NaiveTime::MIN);
+    // A zone that skips midnight that day has no such instant; the UTC one is
+    // at most hours away.
+    zone.from_local_datetime(&midnight)
+        .earliest()
+        .map(|at| at.naive_utc())
+        .unwrap_or(midnight)
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string()
 }
 
 #[derive(Default)]
@@ -259,12 +238,8 @@ impl App {
             self.spend_cache.value = SessionSpend::default();
             return;
         };
-        // The header's window is the local month, plus the previous local
-        // month on the 1st. The ledger files are named by UTC day, so the
-        // read starts a day before the window and each entry counts on the
-        // day it has locally — the same filter `/cost` uses (encargo 277).
-        let clock = chrono::Local::now();
-        let read_from = header_read_start(clock);
+        // The local month, not the UTC one the files are named by (encargo 277).
+        let window_start = header_window_start(chrono::Local::now(), &chrono::Local);
         // Ask the server for its side now and then; merge whatever it has.
         if self.resolved_connection_mode_snapshot() == "server" {
             let url = self.resolved_server_url_snapshot();
@@ -278,20 +253,20 @@ impl App {
                     super::app_cost_modal::fetch_server_spend(
                         url,
                         self.spend_cache.server.clone(),
-                        read_from.clone(),
+                        // The server cuts by whole UTC days.
+                        window_start.chars().take(10).collect(),
                     );
                 }
             }
         }
-        let wide = active.read_since(&read_from);
-        let server = self
+        let local = active.read_since(&window_start);
+        let mut server = self
             .spend_cache
             .server
             .lock()
             .map(|g| g.entries.clone())
             .unwrap_or_default();
-        let local = header_window_entries(&wide, clock, &chrono::Local);
-        let server = header_window_entries(&server, clock, &chrono::Local);
+        server.retain(|e| ledger::is_since(&e.ts, &window_start));
         let merged = super::app_cost_modal::merge_entries(&local, &server);
         let counted = ledger_scope(
             ids.clone(),
@@ -643,13 +618,19 @@ mod tests {
         let wide = vec![
             entry_at("dec-late", "2026-11-30T23:30:00Z"),
             entry_at("nov-early", "2026-11-30T22:30:00Z"),
-            entry_at("dec", "2026-12-14T12:00:00Z"),
-            entry_at("future", "2026-12-15T23:30:00Z"),
+            entry_at("dec", "2026-12-14T12:00:00.123456789+00:00"),
         ];
-        let window = header_window_entries(&wide, now, &zone);
-        let ids: Vec<&str> = window.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, vec!["dec-late", "dec"], "window: {ids:?}");
-        assert_eq!(header_read_start(now), "2026-11-30");
+        let start = header_window_start(now, &zone);
+        assert_eq!(start, "2026-11-30T23:00:00");
+        assert_eq!(ids_since(&wide, &start), vec!["dec-late", "dec"]);
+    }
+
+    fn ids_since<'a>(entries: &'a [LedgerEntry], start: &str) -> Vec<&'a str> {
+        entries
+            .iter()
+            .filter(|e| ledger::is_since(&e.ts, start))
+            .map(|e| e.id.as_str())
+            .collect()
     }
 
     /// On the 1st the window reaches back over the previous local month: a
@@ -665,15 +646,16 @@ mod tests {
             entry_at("nov", "2026-11-15T10:00:00Z"),
             entry_at("nov-early", "2026-11-30T22:30:00Z"),
             entry_at("dec-late", "2026-11-30T23:30:00Z"),
-            entry_at("future", "2026-12-01T23:30:00Z"),
         ];
-        let window = header_window_entries(&wide, now, &zone);
-        let ids: Vec<&str> = window.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            vec!["nov", "nov-early", "dec-late"],
-            "window: {ids:?}"
-        );
-        assert_eq!(header_read_start(now), "2026-10-31");
+        let start = header_window_start(now, &zone);
+        assert_eq!(start, "2026-10-31T23:00:00");
+        assert_eq!(ids_since(&wide, &start), vec!["nov", "nov-early", "dec-late"]);
+
+        // West of UTC the local month opens later than the UTC one.
+        let west = chrono::FixedOffset::west_opt(8 * 3600).unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-15T12:00:00-08:00")
+            .unwrap()
+            .with_timezone(&west);
+        assert_eq!(header_window_start(now, &west), "2026-12-01T08:00:00");
     }
 }
