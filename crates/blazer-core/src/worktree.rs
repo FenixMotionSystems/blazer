@@ -30,6 +30,13 @@ pub enum WorktreeError {
     GitExec(String),
     /// Git command ran but returned a non-zero exit code.
     GitFailed { args: Vec<String>, stderr: String },
+    /// The folder is not inside a git repository (encargo 272).
+    NotARepo(PathBuf),
+    /// The requested worktree name is not a single folder name (encargo 272).
+    InvalidName(String),
+    /// The target path already exists: an existing worktree is never reused
+    /// and never overwritten (encargo 272).
+    AlreadyExists(PathBuf),
 }
 
 impl From<std::io::Error> for WorktreeError {
@@ -46,6 +53,17 @@ impl fmt::Display for WorktreeError {
             WorktreeError::GitFailed { args, stderr } => {
                 write!(f, "git {} failed: {}", args.join(" "), stderr)
             }
+            WorktreeError::NotARepo(path) => {
+                write!(f, "not a git repository: {}", path.display())
+            }
+            WorktreeError::InvalidName(name) => {
+                write!(f, "invalid worktree name {name:?}: a single folder name")
+            }
+            WorktreeError::AlreadyExists(path) => write!(
+                f,
+                "a worktree already exists at {}: it is never reused or overwritten",
+                path.display()
+            ),
         }
     }
 }
@@ -219,6 +237,92 @@ pub fn parse_worktree_list(output: &str) -> Result<Vec<WorktreeInfo>, WorktreeEr
     }
 
     Ok(worktrees)
+}
+
+/// The git worktree a folder belongs to: `git rev-parse --show-toplevel`,
+/// canonicalized so two spellings of one folder compare equal.
+///
+/// `None` outside a git repository. That is the answer the shared-folder
+/// notice needs: outside git there is no worktree to step on, and two
+/// worktrees of one repository have two different roots, so they never
+/// warn each other.
+pub fn worktree_root(dir: &Path) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    Some(path.canonicalize().unwrap_or(path))
+}
+
+/// A worktree of one's own, created on request (encargo 272): outside the
+/// repository, under Blazer's base folder, on a branch of its own from the
+/// current HEAD. Nothing existing is ever reused or overwritten, and nothing
+/// is deleted when the agent finishes — the path is reported so it is not
+/// forgotten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnWorktree {
+    /// The worktree directory, `<base>/<repo>/<name>`.
+    pub path: PathBuf,
+    /// The branch the worktree was created on, from the origin's HEAD.
+    pub branch: String,
+    /// The origin had unsaved changes when the worktree was created. They
+    /// stay in the origin and do not travel to the worktree; the answer says
+    /// so.
+    pub origin_dirty: bool,
+}
+
+/// Create a worktree of one's own for `name`, at `base_dir/<repo>/<name>`,
+/// on branch `blazer/<name>` from the current HEAD of the repository that
+/// holds `dir` (any folder inside it will do).
+///
+/// The errors are clear and never destructive: a folder outside git
+/// ([`WorktreeError::NotARepo`]), a name that is not a single folder name
+/// ([`WorktreeError::InvalidName`]) and a target that already exists
+/// ([`WorktreeError::AlreadyExists`]).
+pub fn create_own_worktree(
+    dir: &Path,
+    base_dir: &Path,
+    name: &str,
+) -> Result<OwnWorktree, WorktreeError> {
+    let name = name.trim();
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        return Err(WorktreeError::InvalidName(name.to_string()));
+    }
+    let root = worktree_root(dir).ok_or_else(|| WorktreeError::NotARepo(dir.to_path_buf()))?;
+    let repo_name = root
+        .file_name()
+        .map(|folder| folder.to_string_lossy().to_string())
+        .unwrap_or_else(|| "repo".to_string());
+    let target = base_dir.join(&repo_name).join(name);
+    if target.exists() {
+        return Err(WorktreeError::AlreadyExists(target));
+    }
+    let branch = format!("blazer/{name}");
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let target_str = target.to_string_lossy().to_string();
+    run_git(
+        &root,
+        &["worktree", "add", "-b", &branch, &target_str, "HEAD"],
+    )?;
+    // Unsaved changes in the origin are reported, not moved: they stay where
+    // they are and do not travel to the new worktree.
+    let status = run_git(&root, &["status", "--porcelain"])?;
+    Ok(OwnWorktree {
+        path: target,
+        branch,
+        origin_dirty: !status.is_empty(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -444,6 +548,176 @@ impl WorktreeManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- git helpers for the worktree tests (encargo 272) -------------------
+
+    /// Every git call in these tests runs with its own identity and without
+    /// the machine's config: a `commit.gpgsign` or a missing `user.email` in
+    /// somebody's global file must not turn a worktree test red.
+    fn git(dir: &Path, args: &[&str]) -> std::process::Output {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .expect("git runs")
+    }
+
+    fn run_ok(dir: &Path, args: &[&str]) {
+        let out = git(dir, args);
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn git_available() -> bool {
+        std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
+    /// A repository with one commit holding `a.txt` = "v1". `None` when this
+    /// machine has no git: the suite runs in places that have none.
+    fn repo() -> Option<tempfile::TempDir> {
+        if !git_available() {
+            return None;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        run_ok(dir.path(), &["init", "-q"]);
+        std::fs::write(dir.path().join("a.txt"), "v1\n").unwrap();
+        run_ok(dir.path(), &["add", "a.txt"]);
+        run_ok(dir.path(), &["commit", "-q", "-m", "uno"]);
+        Some(dir)
+    }
+
+    // -- worktree_root and create_own_worktree (encargo 272) ----------------
+
+    #[test]
+    fn the_root_of_a_subfolder_is_the_worktree_root() {
+        let Some(dir) = repo() else { return };
+        let sub = dir.path().join("a").join("b");
+        std::fs::create_dir_all(&sub).unwrap();
+        let root = worktree_root(&sub).expect("inside a repo");
+        assert_eq!(root, dir.path().canonicalize().unwrap());
+    }
+
+    #[test]
+    fn outside_git_there_is_no_root() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(worktree_root(dir.path()), None);
+    }
+
+    #[test]
+    fn two_worktrees_of_one_repo_have_two_roots() {
+        let Some(dir) = repo() else { return };
+        let holder = tempfile::tempdir().unwrap();
+        let other = holder.path().join("other");
+        run_ok(
+            dir.path(),
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "blazer/other",
+                &other.to_string_lossy(),
+                "HEAD",
+            ],
+        );
+        let root_a = worktree_root(dir.path()).expect("the main worktree");
+        let root_b = worktree_root(&other).expect("the second worktree");
+        assert_ne!(root_a, root_b, "two worktrees do not step on each other");
+        // A subfolder of each still maps to its own worktree's root.
+        let sub_b = other.join("deep");
+        std::fs::create_dir_all(&sub_b).unwrap();
+        assert_eq!(worktree_root(&sub_b).expect("subfolder"), root_b);
+    }
+
+    #[test]
+    fn an_own_worktree_is_created_outside_the_repo_with_its_own_branch() {
+        let Some(dir) = repo() else { return };
+        let base = tempfile::tempdir().unwrap();
+        let wt = create_own_worktree(dir.path(), base.path(), "fix-auth").expect("created");
+        assert!(
+            wt.path.starts_with(base.path()),
+            "outside the repo, under the base folder: {}",
+            wt.path.display()
+        );
+        assert!(!wt.path.starts_with(dir.path()));
+        assert_eq!(wt.branch, "blazer/fix-auth");
+        // The branch starts at the origin's current HEAD.
+        let head = run_git(dir.path(), &["rev-parse", "HEAD"]).expect("head");
+        let branch_head = run_git(&wt.path, &["rev-parse", "HEAD"]).expect("branch head");
+        assert_eq!(head, branch_head);
+        // Git knows the worktree, and nothing was cleaned up behind our back.
+        let list = run_git(dir.path(), &["worktree", "list"]).expect("list");
+        assert!(list.contains("fix-auth"), "{list}");
+        assert!(wt.path.is_dir(), "the worktree is kept, not deleted");
+    }
+
+    #[test]
+    fn a_repeated_name_is_refused_and_nothing_is_overwritten() {
+        let Some(dir) = repo() else { return };
+        let base = tempfile::tempdir().unwrap();
+        let first = create_own_worktree(dir.path(), base.path(), "fix").expect("first");
+        std::fs::write(first.path.join("mine.txt"), "work").unwrap();
+        let err = create_own_worktree(dir.path(), base.path(), "fix").unwrap_err();
+        assert!(
+            matches!(err, WorktreeError::AlreadyExists(_)),
+            "{err:?}"
+        );
+        assert!(
+            first.path.join("mine.txt").exists(),
+            "the existing worktree is never overwritten"
+        );
+    }
+
+    #[test]
+    fn a_folder_without_git_is_a_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let err = create_own_worktree(dir.path(), base.path(), "fix").unwrap_err();
+        assert!(matches!(err, WorktreeError::NotARepo(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_name_that_is_not_a_folder_name_is_refused() {
+        let Some(dir) = repo() else { return };
+        let base = tempfile::tempdir().unwrap();
+        for bad in ["", "   ", "a/b", "a\\b", "..", "."] {
+            assert!(
+                matches!(
+                    create_own_worktree(dir.path(), base.path(), bad),
+                    Err(WorktreeError::InvalidName(_))
+                ),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn unsaved_changes_in_the_origin_are_reported_and_do_not_travel() {
+        let Some(dir) = repo() else { return };
+        let base = tempfile::tempdir().unwrap();
+        let clean = create_own_worktree(dir.path(), base.path(), "limpio").expect("clean");
+        assert!(!clean.origin_dirty, "a clean origin is not dirty");
+        std::fs::write(dir.path().join("a.txt"), "v2 sin guardar\n").unwrap();
+        let dirty = create_own_worktree(dir.path(), base.path(), "sucio").expect("dirty");
+        assert!(dirty.origin_dirty, "the unsaved change is reported");
+        let text = std::fs::read_to_string(dirty.path.join("a.txt")).unwrap();
+        assert_eq!(text, "v1\n", "unsaved changes do not travel to the worktree");
+    }
 
     // -- slugify tests ------------------------------------------------------
 

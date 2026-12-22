@@ -42,7 +42,7 @@ MODES (`mode`)
 auto (default): approves everything except what is always denied. edit: file edits pass, commands ask. ask: every tool asks. plan: reads and plans, changes nothing. yolo: no questions at all. Always denied, in every mode and whatever you answer: `git push`, image and video generation, and what the safety guardrails refuse. Pushing is the person's call.
 
 FOLDERS, GIT AND MACHINE
-- Relative paths and commands without `cwd` resolve in the agent's own folder. Two agents editing the same repo at the same time will step on each other: give each its own git worktree.
+- Relative paths and commands without `cwd` resolve in the agent's own folder. Two agents editing the same repo at the same time will step on each other: give each its own git worktree — agent_start's `worktree` option creates one for the agent, outside the repo, on its own branch from the current HEAD, and the answer says the path and the branch. Nothing is deleted when the agent finishes; the path stays in agent_list so it is not forgotten.
 - Commits it makes with its git tool carry `Co-Authored-By: Blazer <blazer@fenixmotionsystems.com>`. Pass `coauthor: false` for an agent whose commits must not carry it.
 - Agents share this machine's CPU and memory with you. Parallel builds (cargo, webpack, test suites) can exhaust it: keep builds few, or serialize them.
 - Every agent's session is saved; the person can open one in the interface with `blazer attach <name>`."#;
@@ -375,18 +375,42 @@ async fn call_tool(
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
                 tools: Vec::new(),
+                worktree: optional(&args, "worktree"),
             };
             match host::request(paths, &request).await? {
                 Response::Started {
                     name,
                     session_id,
                     queued,
-                } => Ok(json!({
-                    "name": name,
-                    "session_id": session_id,
-                    "queued": queued,
-                })
-                .to_string()),
+                    worktree,
+                    notice,
+                } => {
+                    // Encargo 272: the answer says the worktree the agent was
+                    // given (path and branch, and whether the origin had
+                    // unsaved changes that did not travel) and carries the
+                    // shared-folder notice when there is one.
+                    let mut answer = json!({
+                        "name": name,
+                        "session_id": session_id,
+                        "queued": queued,
+                    });
+                    if let Some(worktree) = worktree {
+                        answer["worktree"] = json!({
+                            "path": worktree.path,
+                            "branch": worktree.branch,
+                            "origin_dirty": worktree.origin_dirty,
+                        });
+                        if worktree.origin_dirty {
+                            answer["worktree_note"] = json!(
+                                "The origin had unsaved changes; they did not travel to the worktree."
+                            );
+                        }
+                    }
+                    if let Some(notice) = notice {
+                        answer["notice"] = json!(notice);
+                    }
+                    Ok(answer.to_string())
+                }
                 Response::Error { message, .. } => Err(anyhow::anyhow!(message)),
                 other => Err(anyhow::anyhow!("respuesta inesperada: {other:?}")),
             }
@@ -607,7 +631,8 @@ fn tool_definitions() -> Vec<Value> {
                     "name": {"type": "string", "description": "Short name to follow it by. Optional."},
                     "max_cost": {"type": "number", "description": "Spending cap in USD for the agent's whole life; it stops with `budget` when reached."},
                     "max_steps": {"type": "integer", "description": "Cap on model steps; it stops with `budget` when reached."},
-                    "coauthor": {"type": "boolean", "description": "Whether the commits this agent makes carry `Co-Authored-By: Blazer <blazer@fenixmotionsystems.com>`. Default true; false is for agents whose commits must not be signed."}
+                    "coauthor": {"type": "boolean", "description": "Whether the commits this agent makes carry `Co-Authored-By: Blazer <blazer@fenixmotionsystems.com>`. Default true; false is for agents whose commits must not be signed."},
+                    "worktree": {"type": "string", "description": "Ask for a git worktree of its own (off by default): instead of working in `cwd`, the agent works in `<blazer home>/worktrees/<repo>/<name>` on branch `blazer/<name>`, created from the current HEAD, outside the repository. Use it for long work so parallel agents on one repo never step on each other. A folder that is not a git repository, or a name that already exists, is a clear error — an existing worktree is never reused or overwritten, and nothing is deleted when the agent finishes. The answer carries the path and the branch; unsaved changes in the origin are reported and do not travel."}
                 },
                 "required": ["prompt", "cwd"]
             }
@@ -812,7 +837,7 @@ fn agent_list_answer(
 
 /// One agent as `agent_list` shows it: where it stands, not what it said.
 fn list_line(agent: &crate::agents_proto::AgentSummary) -> Value {
-    json!({
+    let mut line = json!({
         "name": agent.name,
         "status": agent.status,
         "provider": agent.provider,
@@ -839,7 +864,16 @@ fn list_line(agent: &crate::agents_proto::AgentSummary) -> Value {
                 .map(Value::String)
                 .unwrap_or(Value::Null)
         },
-    })
+    });
+    // Encargo 272: the worktree path stays in the listing so it is not
+    // forgotten; nothing deletes it automatically.
+    if let Some(worktree) = &agent.worktree {
+        line["worktree"] = json!({
+            "path": worktree.path,
+            "branch": worktree.branch,
+        });
+    }
+    line
 }
 
 /// Whether the agent is doing something right now, as opposed to having
@@ -1150,6 +1184,7 @@ mod tests {
     /// can carry (18-11).
     fn finished_agent(name: &str, report: &str) -> crate::agents_proto::AgentSummary {
         crate::agents_proto::AgentSummary {
+            worktree: None,
             name: name.into(),
             session_id: format!("sesión-{name}"),
             status: "finished".into(),
@@ -1171,6 +1206,7 @@ mod tests {
             queued: false,
             pending: None,
             report: Some(crate::agents_proto::RunReport {
+                worktree: None,
                 response: report.into(),
                 changed_files: (0..60)
                     .map(|n| format!("crates/blazer-client/src/fichero-{n}.rs"))

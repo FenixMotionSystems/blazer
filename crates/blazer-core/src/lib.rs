@@ -22,6 +22,7 @@ pub mod reviewer;
 pub mod session;
 pub mod session_owner;
 pub mod session_take;
+pub mod shared_folder;
 pub mod snapshot;
 pub mod subagent;
 pub mod subagent_name;

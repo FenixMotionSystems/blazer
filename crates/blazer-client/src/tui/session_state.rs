@@ -220,6 +220,10 @@ pub struct TuiSessionState {
     /// one: the words travel here instead, and go in on the runtime channel
     /// before that turn's first call.
     pub pending_runtime_notes: Vec<String>,
+    /// The sessions this one has already been told about in the
+    /// shared-worktree notice (encargo 272): the note to the model repeats
+    /// only when a different session appears, not on every turn.
+    pub shared_folder_noted: HashSet<String>,
     /// The last SuperShell state each shell was TOLD to this session's agent,
     /// per shell id: down its live channel while it ran, or in
     /// `pending_runtime_notes` for its next turn. The blocker detector fires
@@ -348,6 +352,7 @@ impl TuiSessionState {
             sub_agent_turn_active: false,
             mailbox_wake_pending: false,
             pending_runtime_notes: Vec::new(),
+            shared_folder_noted: HashSet::new(),
             shell_states_told: HashMap::new(),
             shell_states_shown: HashMap::new(),
             swarm_lifecycle: None,

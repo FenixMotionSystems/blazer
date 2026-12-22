@@ -105,6 +105,66 @@ With `off`, this Blazer neither shows its sessions to the others nor looks for
 theirs. A value nobody knows is `off`: a typo never opens the door. Windows that
 use a different `BLAZER_HOME` do not see each other.
 
+## Sessions that share a git worktree
+
+Two live sessions working in the same git worktree step on each other: edits,
+uncommitted changes and commits interleave, and neither session knows the other
+is there. Blazer warns, without blocking anybody or asking anything.
+
+When a session or a headless agent **starts a turn** in a git repository and
+another session of this machine is **working** in the same git worktree:
+
+- the person sees one short card naming the other session — once per distinct
+  session, and again only when a different one appears;
+- the model receives one short note on the runtime channel: who else is there,
+  that some changes may not be theirs, that they must not undo them or include
+  them in their commits, and that for long work they should ask for a git
+  worktree of their own.
+
+The details that matter:
+
+- **«Live» is real live.** The check asks the other processes now, through the
+  same doors `list_sessions` uses. A window that closed or was killed does not
+  answer and does not count. Neither does a session that is open but at rest,
+  or an agent that has finished: only one with a turn in flight does.
+- **The comparison is the git worktree root, not the folder.** Two subfolders
+  of one worktree share its root and do warn each other; two worktrees of one
+  repository have two roots and never do.
+- **Outside git there is nothing to warn about.**
+- **A session's own sub-agents neither trigger the notice nor are named in
+  it** — they answer to their parent session.
+- **The note never touches the system prompt.** That prompt is frozen per
+  session so the provider's prompt cache survives; the note rides the tail of
+  the turn like the other internal notes, marked as the runtime's words and
+  never painted as a message of the person.
+- Sessions on **other machines** cannot share a folder and never take part.
+
+For a headless agent the person reads the notice in the start answer (`blazer
+run` prints it on stderr; `agent_start` carries it as `notice`), and the model
+gets the note at the start of every turn, once per distinct session.
+
+## A worktree of one's own, on request
+
+A headless agent can be started with a git worktree of its own, so parallel
+agents on one repository never step on each other. It is **off by default**:
+nobody is put in a worktree without asking.
+
+- `blazer run "…" --worktree <nombre>`
+- `agent_start` with `worktree: "<nombre>"`
+
+The worktree is created **outside the repository**, at
+`~/.blazer/worktrees/<repo>/<nombre>` (the base folder follows `BLAZER_HOME`),
+on branch `blazer/<nombre>` **from the current HEAD** — no fetch, no push. The
+answer says the path and the branch, and the final report says them too.
+
+- A folder that is not a git repository, or a name that already exists, is a
+  **clear error**: an existing worktree is never reused and never overwritten.
+- If the origin has **unsaved changes**, the answer says so: they stay in the
+  origin and do not travel to the worktree.
+- **Nothing is deleted when the agent finishes.** The listing
+  (`blazer agents list`, `agent_list`) shows the worktree path so it is not
+  forgotten; cleaning it up is the person's call.
+
 ## Messages from another machine: `[peers] remote`
 
 A message from a session on another computer comes in through the server's

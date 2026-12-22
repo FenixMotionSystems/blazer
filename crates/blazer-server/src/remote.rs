@@ -2992,6 +2992,7 @@ mod tests {
             id: offered_b.id.clone(),
             name: offered_b.name.clone(),
             project: offered_b.project.clone(),
+            cwd: None,
             machine: offered_b.machine.clone(),
             home: PeerHome::Server,
             state: PeerState::Idle,

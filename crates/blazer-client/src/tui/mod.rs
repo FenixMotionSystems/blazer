@@ -1125,6 +1125,10 @@ pub struct App {
     /// waits here for the next frame, and the request's outcome lands in the
     /// inbox beside it (see `app_peers`).
     peer_reply_out: Vec<app_peers::PeerReply>,
+    /// Sessions already announced on screen in the shared-worktree notice
+    /// (encargo 272): the card appears once per distinct session, and again
+    /// only when a different one shows up.
+    shared_folder_toasted: std::collections::HashSet<String>,
     peer_reply_inbox:
         std::sync::Arc<std::sync::Mutex<Vec<app_peers::PeerReplyOutcome>>>,
     /// The answers the server was holding for this window's sessions, as the
@@ -1564,6 +1568,7 @@ impl Default for App {
             peer_offered_at: None,
             peer_held_notice: None,
             peer_reply_out: Vec::new(),
+            shared_folder_toasted: std::collections::HashSet::new(),
             peer_reply_inbox: std::sync::Arc::default(),
             peer_taken_inbox: std::sync::Arc::default(),
             peer_taken_at: None,
@@ -2964,6 +2969,14 @@ impl App {
         // `set-model-tool-mode`, and a cache read at boot never saw it.
         let tool_mode = self.tool_mode_for_turn(&connection_mode, &llm.model);
         let workspace_dir = self.session_workspace_dir();
+        // Encargo 272: if another live session of this machine works in the
+        // same git worktree, the person gets one card and the model one note
+        // on the runtime channel before this turn's first call. Only real
+        // turns: a compaction is not work in the folder.
+        if !matches!(kind, SubmitKind::Compact) {
+            let dir = self.workspace_dir_of(self.sessions.get(&session_id));
+            self.notice_shared_worktree(&session_id, &dir).await;
+        }
         let mode_str = self
             .active_session()
             .map_or("chat".to_string(), |s| s.mode.clone());

@@ -108,6 +108,11 @@ pub struct RunOptions {
     /// `blazer run --tools script`: tools this agent starts with open that a
     /// session starts without, as `/tools` opens them in the TUI.
     pub tools: Vec<String>,
+    /// `blazer run --worktree <nombre>`: a git worktree of its own (encargo
+    /// 272), created outside the repository under Blazer's base folder, on
+    /// branch `blazer/<nombre>` from the current HEAD. Off by default; nobody
+    /// is put in a worktree without asking.
+    pub worktree: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,6 +369,9 @@ fn parse_run(args: &[&str]) -> Result<Cli, ParseError> {
             }
             "--wait-replies" => options.wait_replies = true,
             "--no-coauthor" => options.no_coauthor = true,
+            "--worktree" => {
+                options.worktree = Some(take_value(args, &mut index, "--worktree")?.into())
+            }
             "--browser" | "--computer-use" => {
                 // The two doors of lote 222, as their own flags: they travel
                 // the same `tools` list code mode does, which is the list the
@@ -956,6 +964,10 @@ pub fn command_help(topic: &str) -> String {
                     "--tools script|browser|computer-use",
                     "Las enciende para este agente, como `/tools` en la TUI.",
                 ),
+                (
+                    "--worktree <nombre>",
+                    "Un worktree git propio, fuera del repositorio, con rama propia desde el HEAD actual. Apagado por defecto; no se borra al terminar.",
+                ),
                 ("-h, --help", "Esta ayuda."),
             ],
         ),
@@ -1246,6 +1258,26 @@ mod tests {
         }
     }
 
+    /// Encargo 272: `--worktree <nombre>` asks for a worktree of the agent's
+    /// own; without it, nothing changes.
+    #[test]
+    fn run_can_ask_for_a_worktree_of_its_own() {
+        match parse(&["run", "arregla", "--worktree", "fix-auth"]) {
+            Ok(Cli::Run(options)) => {
+                assert_eq!(options.worktree.as_deref(), Some("fix-auth"));
+                assert!(
+                    command_help("run").contains("--worktree"),
+                    "the option must be in `blazer help run`"
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse(&["run", "arregla"]) {
+            Ok(Cli::Run(options)) => assert_eq!(options.worktree, None),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
     /// `--tools script` opens code mode for that one agent, as `/tools script`
     /// does in the TUI; a tool nobody can open that way is refused here.
     #[test]
@@ -1378,6 +1410,7 @@ mod tests {
                 wait_replies: false,
                 no_coauthor: false,
                 tools: Vec::new(),
+                worktree: None,
             }))
         );
     }

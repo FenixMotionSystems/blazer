@@ -64,6 +64,7 @@ pub async fn run_cli(options: RunOptions) -> Result<i32> {
         wait_replies: options.wait_replies,
         coauthor: !options.no_coauthor,
         tools: options.tools.clone(),
+        worktree: options.worktree.clone(),
     };
     let paths = RuntimePaths::default_runtime();
     let started = host::request(&paths, &request).await?;
@@ -72,11 +73,32 @@ pub async fn run_cli(options: RunOptions) -> Result<i32> {
             name,
             session_id,
             queued,
+            worktree,
+            notice,
         } => {
             eprintln!(
                 "agente {name} · sesión {session_id}{}",
                 if queued { " · en cola" } else { "" }
             );
+            // Encargo 272: the answer says where the agent works when it was
+            // given a worktree of its own, and warns when another live session
+            // shares its folder. Nothing is deleted afterwards: the path stays
+            // so it is not forgotten.
+            if let Some(worktree) = worktree {
+                eprintln!(
+                    "worktree {} · rama {}{}",
+                    worktree.path,
+                    worktree.branch,
+                    if worktree.origin_dirty {
+                        " · el origen tenía cambios sin guardar: no viajan al worktree"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            if let Some(notice) = notice {
+                eprintln!("aviso: {notice}");
+            }
             (name, session_id)
         }
         Response::Error { message, .. } => return Err(anyhow!(message)),
@@ -304,6 +326,7 @@ mod tests {
     #[test]
     fn a_finished_report_prints_only_the_answer_in_text_mode() {
         let report = crate::agents_proto::RunReport {
+            worktree: None,
             response: "respuesta".into(),
             ..Default::default()
         };

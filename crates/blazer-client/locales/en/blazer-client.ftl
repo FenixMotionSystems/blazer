@@ -1214,6 +1214,8 @@ remote-prompt-closed = Nothing changed. The same answer, typed: `/take yes` or `
 peer-held-notice-title = A message from another machine
 peer-held-notice-body = { $from } wants to talk to «{ $session }». `/peers` to see it and decide.
 peer-held-notice-more = { $count } messages from other machines are waiting for your yes. `/peers` shows them one by one.
+shared-folder-title = Another session in this folder
+shared-folder-body = «{ $name }» has a live session in this same git folder: there may be changes that are not yours.
 
 cmddesc-peers = Messages from other machines waiting for your yes (/peers)
 peer-held-title = A message from another machine
