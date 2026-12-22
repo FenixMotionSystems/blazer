@@ -108,10 +108,20 @@ pub(crate) fn card_view(
             })
         })
         .collect();
+    // What the chosen endpoint has no field for: the card warns before the
+    // person approves, because it would be dropped and paid for all the same.
+    let dropped: Vec<Value> =
+        proposal
+            .dropped_material(resolved)
+            .into_iter()
+            .map(|(name, count)| json!({"slot": name, "count": count}))
+            .collect();
     json!({
         "kind": proposal.kind.as_str(),
         "tool": tool,
-        "operation": proposal.operation.id_str(),
+        // The operation that will really run: the inferred one, or the one it
+        // moved to so no input is dropped.
+        "operation": resolved.operation.id_str(),
         "description": proposal
             .extras
             .get("description")
@@ -143,6 +153,7 @@ pub(crate) fn card_view(
         // working and bills in full.
         "can_cancel": resolved.provider.can_cancel(),
         "warnings": proposal.warnings(resolved),
+        "dropped": dropped,
         // What the tool runs if the person says yes. The card echoes this back
         // untouched: it is not a suggestion, it is the call.
         "payload": proposal.to_args(),
@@ -163,12 +174,15 @@ fn known_price(proposal: &GenerationProposal, resolved: &ResolvedChoice) -> Opti
         }));
     }
     // The family's own page says what it knows: a table without a figure for
-    // this quality is not the same as «no price at all».
+    // this quality is not the same as «no price at all». The closest published
+    // figure at or below the asked quality travels as a floor the card can
+    // show as «from» — never as the price.
     if let Some(page) = proposal.price_page_estimate(resolved) {
         if page.usd_per_image.is_none() {
             return Some(json!({
                 "state": "unknown_quality",
                 "detail": serde_json::to_value(&page).unwrap_or(Value::Null),
+                "floor_usd": proposal.known_floor(resolved),
             }));
         }
     }
@@ -258,7 +272,7 @@ async fn priced(
         return json!({ "state": "no_key" });
     };
     let mut missing: Vec<String> = Vec::new();
-    for endpoint in endpoints_to_price(proposal.kind, proposal.operation, resolved, catalog) {
+    for endpoint in endpoints_to_price(proposal.kind, resolved.operation, resolved, catalog) {
         if cached_fal_price(&endpoint).is_some() {
             continue;
         }
@@ -295,6 +309,7 @@ async fn priced(
                 json!({
                     "state": "unknown_quality",
                     "detail": serde_json::to_value(&page).unwrap_or(Value::Null),
+                    "floor_usd": proposal.known_floor(resolved),
                 })
             })
         })
@@ -617,5 +632,100 @@ mod tests {
             json!(false),
             "OpenRouter bills a generation it cannot cancel"
         );
+    }
+
+    /// Encargo 274: references with no image used to be priced and sent to the
+    /// create endpoint, which admits no image — paid for and dropped. The card
+    /// now names the operation that really runs.
+    #[test]
+    fn references_without_an_image_card_the_endpoint_that_takes_them() {
+        let call = json!({
+            "prompt": "in the style of the reference",
+            "output_path": "scratch/out.png",
+            "model": "muse",
+            "references": ["scratch/ref.png"],
+        });
+        let (proposal, resolved) = prepare_call("generate_image", &call);
+        assert_eq!(resolved.operation, GenerationOperation::EditImage);
+        assert_eq!(resolved.endpoint, "meta/muse-image-2/edit");
+        let view = card_view(
+            "generate_image",
+            &proposal,
+            &resolved,
+            &GenerationTiersConfig::default(),
+            &catalog(),
+        );
+        assert_eq!(view["operation"], json!("edit"));
+        assert_eq!(
+            view["dropped"],
+            json!([]),
+            "the edit endpoint takes the references: {view}"
+        );
+        assert_eq!(
+            view["payload"]["references"],
+            json!(["scratch/ref.png"]),
+            "the references still ride in the call: {view}"
+        );
+    }
+
+    /// An input the chosen endpoint cannot take is on the card before the
+    /// person approves: a raw create endpoint id has no operation to move to.
+    #[test]
+    fn an_input_the_endpoint_cannot_take_is_on_the_card_before_approving() {
+        let call = json!({
+            "prompt": "p",
+            "output_path": "scratch/out.png",
+            "model": "meta/muse-image-2",
+            "references": ["scratch/ref.png"],
+        });
+        let (proposal, resolved) = prepare_call("generate_image", &call);
+        assert_eq!(resolved.operation, GenerationOperation::CreateImage);
+        let view = card_view(
+            "generate_image",
+            &proposal,
+            &resolved,
+            &GenerationTiersConfig::default(),
+            &catalog(),
+        );
+        assert_eq!(
+            view["dropped"],
+            json!([{"slot": "references", "count": 1}]),
+            "the card names what would be dropped: {view}"
+        );
+    }
+
+    /// Encargo 274: the card said ≈$0.053 (high, 1024×1024) for a call that
+    /// ran at 16:9 and max quality and cost $0.114. A figure that does not
+    /// cover what was asked is a floor, said as «from»; a quality with no
+    /// published figure shows the closest known one below it as the floor.
+    #[test]
+    fn a_figure_that_does_not_cover_the_ask_is_a_floor_on_the_card() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        forget_fal_prices();
+        let rate = parse_fal_pricing(&json!({"prices": [
+            {"endpoint_id": "openai/gpt-image-2.6/sunburst/text-to-image", "unit_price": 1.0, "unit": "units"}
+        ]}));
+        seed_fal_prices_for_tests(&rate);
+
+        let call = json!({"prompt": "p", "output_path": "o.png", "model": "sunburst", "quality": "high", "aspect_ratio": "16:9"});
+        let (proposal, resolved) = prepare_call("generate_image", &call);
+        let price = known_price(&proposal, &resolved).expect("a figure");
+        assert_eq!(price["state"], json!("estimated"));
+        assert_eq!(
+            price["cost"]["floor"],
+            json!(true),
+            "16:9 is not the 1024×1024 the table prices: {price}"
+        );
+
+        let call = json!({"prompt": "p", "output_path": "o.png", "model": "sunburst", "quality": "max"});
+        let (proposal, resolved) = prepare_call("generate_image", &call);
+        let price = known_price(&proposal, &resolved).expect("a floor");
+        assert_eq!(price["state"], json!("unknown_quality"));
+        assert_eq!(
+            price["floor_usd"],
+            json!(0.053),
+            "the closest published figure below max: {price}"
+        );
+        forget_fal_prices();
     }
 }

@@ -619,7 +619,7 @@ fn build_message_lines(
             let actual_path = tool.args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let is_read_only = tool.tool_name == "read_file";
             let [summary_lead, summary_rest] =
-                tool_summary_spans(&tool.tool_name, &tool.args, theme);
+                tool_summary_spans(app, &tool.tool_name, &tool.args, theme);
             // A skill load is a NOTE, not a call: it says where the agent's
             // instructions just came from. There is no result worth inspecting
             // behind it, so it gets no fold arrow, no [diff], no modal and no
@@ -1463,7 +1463,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 // itself at the one moment nobody was asking.
                 let skill_loaded = skill_load_name(tool);
                 let [summary_lead, summary_rest] =
-                    tool_summary_spans(&tool.tool_name, &tool.args, theme);
+                    tool_summary_spans(app, &tool.tool_name, &tool.args, theme);
                 let mut tool_spans = if let Some(skill) = skill_loaded {
                     vec![
                         Span::styled("▌ ", Style::default().fg(theme.bg_alt)),
@@ -1671,20 +1671,41 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         )]);
         current_y += tail_line_rows(&heading, inner.width);
         lines.push(heading);
-        let about = Line::from(vec![
-            Span::styled(
-                format!("  ? {} ", tool_icon),
-                Style::default().fg(theme.warning),
-            ),
-            Span::styled(
-                tool_name,
-                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-            Span::styled(path, Style::default().fg(theme.fg_dim)),
-        ]);
-        current_y += tail_line_rows(&about, inner.width);
-        lines.push(about);
+        // A multi-line command is painted line by line and complete: this
+        // card is where the person reads what will run, and lines glued into
+        // one read as a different command. Single-line calls paint as before.
+        let command_rows: Vec<String> = match session
+            .and_then(|s| s.pending_approvals.first())
+            .and_then(|a| a.args.get("command").and_then(|v| v.as_str()))
+        {
+            Some(command) if command.contains('\n') => {
+                path.split('\n').map(str::to_string).collect()
+            }
+            _ => vec![path.clone()],
+        };
+        for (index, row) in command_rows.iter().enumerate() {
+            let line = if index == 0 {
+                Line::from(vec![
+                    Span::styled(
+                        format!("  ? {} ", tool_icon),
+                        Style::default().fg(theme.warning),
+                    ),
+                    Span::styled(
+                        tool_name.clone(),
+                        Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(row.clone(), Style::default().fg(theme.fg_dim)),
+                ])
+            } else {
+                Line::from(Span::styled(
+                    format!("      {row}"),
+                    Style::default().fg(theme.fg_dim),
+                ))
+            };
+            current_y += tail_line_rows(&line, inner.width);
+            lines.push(line);
+        }
         if let Some(what) = what_it_does {
             let room = (inner.width as usize).saturating_sub(6);
             let shown: String = what.chars().take(room).collect();
@@ -4433,11 +4454,19 @@ mod selection_copy_tests {
 /// is what the person reads; the command is the detail (decided 02-11). Used
 /// by the finished rows and by the live ones alike.
 fn tool_summary_spans(
+    app: &App,
     tool_name: &str,
     args: &serde_json::Value,
     theme: &crate::tui::theme::Theme,
 ) -> [Span<'static>; 2] {
     let (lead, rest) = tool_card_parts(tool_name, args);
+    // A multi-line command does not glue into one wrong command on the row:
+    // the lines stay apart and a long one says how many stay out. The whole
+    // command is painted line by line on the approval card.
+    let rest = match args.get("command").and_then(|v| v.as_str()) {
+        Some(command) if command.contains('\n') => command_row_preview(command, &app.lang),
+        _ => rest,
+    };
     let lead = match (lead, rest.is_empty()) {
         (Some(lead), true) => lead,
         (Some(lead), false) if args.get("command").is_some() => format!("{lead} — "),
@@ -4448,6 +4477,27 @@ fn tool_summary_spans(
         Span::styled(lead, Style::default().fg(theme.fg)),
         Span::styled(rest, Style::default().fg(theme.fg_dim)),
     ]
+}
+
+/// A multi-line command as the one-line tool row shows it: the first lines
+/// kept apart with a visible break, and the rest counted with «…». The whole
+/// command is what the approval card paints, line by line.
+fn command_row_preview(command: &str, lang: &unic_langid::LanguageIdentifier) -> String {
+    const SHOWN: usize = 2;
+    let lines: Vec<&str> = command.lines().map(str::trim_end).collect();
+    if lines.len() <= 1 {
+        return command.to_string();
+    }
+    let shown = lines.len().min(SHOWN);
+    let mut out = lines[..shown].join(" ⏎ ");
+    let left = lines.len() - shown;
+    if left > 0 {
+        out.push_str(&format!(
+            " … {}",
+            i18n::t(lang, "tool-command-more-lines", &[("count", &left)])
+        ));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -4920,6 +4970,31 @@ mod prompt_option_geometry_tests {
         }
     }
 
+    /// Encargo 274: a multi-line command was painted glued into one line.
+    /// The approval card paints it line by line and complete — this card is
+    /// where the person reads what will run — and the options keep their paint.
+    #[test]
+    fn a_multiline_command_is_painted_line_by_line_on_the_approval_card() {
+        let mut app = approval_app("python3 - <<'PY'\nfrom PIL import Image\nsrc = Image.open('a.png')\nPY", None);
+        let terminal = render(&mut app, 60, 30);
+        let painted = rows(&terminal);
+        let all = painted.join("\n");
+        assert!(all.contains("python3 - <<'PY'"), "{all}");
+        assert!(all.contains("from PIL import Image"), "{all}");
+        assert!(all.contains("src = Image.open('a.png')"), "{all}");
+        assert!(!all.contains("<<'PY'from"), "nothing is glued: {all}");
+        for (index, label) in APPROVAL_LABELS.iter().enumerate() {
+            let row = row_with(&painted, label);
+            assert_eq!(
+                approval_region(&app, index),
+                (row, 1),
+                "option {} («{label}») keeps its paint under the extra rows\n{}",
+                index + 1,
+                all
+            );
+        }
+    }
+
     /// Same shape, with the risk warning carrying the extra rows.
     #[test]
     fn a_long_risk_warning_keeps_the_options_under_their_paint() {
@@ -5285,6 +5360,36 @@ mod whole_card_click_tests {
 
         app.handle_click(2, first as u16);
         assert!(app.modal.is_some(), "the row must open the result");
+    }
+
+    /// Encargo 274: a multi-line bash painted glued («<<'PY'from PIL…»)
+    /// because the newlines rode inside a single span. The row now keeps the
+    /// lines apart and counts how many stay out.
+    #[test]
+    fn a_multiline_command_reads_as_lines_on_the_tool_row() {
+        let mut tool = bash_tool(true);
+        tool.args = serde_json::json!({
+            "command": "python3 - <<'PY'\nfrom PIL import Image\nfrom pathlib import Path\nsrc = Image.open('a.png')\nPY"
+        });
+        let (_app, rows) = draw(120, tool);
+        let painted = rows.join("\n");
+        assert!(
+            painted.contains('⏎'),
+            "the lines are kept apart, not glued: {painted}"
+        );
+        assert!(
+            !painted.contains("<<'PY'from"),
+            "nothing is glued into one wrong command: {painted}"
+        );
+        assert!(
+            painted.contains("(+3 líneas más)") || painted.contains("(+3 more lines)"),
+            "the row says how many lines stay out: {painted}"
+        );
+        // A single-line command paints exactly as before.
+        let (_app, rows) = draw(120, bash_tool(true));
+        let painted = rows.join("\n");
+        assert!(painted.contains("cargo test -p blazer-client"), "{painted}");
+        assert!(!painted.contains('⏎'), "{painted}");
     }
 }
 

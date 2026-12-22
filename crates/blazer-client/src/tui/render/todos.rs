@@ -101,7 +101,9 @@ pub fn render_todo_strip(f: &mut Frame, area: Rect, app: &App, theme: &crate::tu
 
     let block = Block::default()
         .borders(Borders::TOP)
-        .title(title)
+        // Fluent strips the value's own surrounding spaces, so the padding
+        // around the title is added here, not written into the translation.
+        .title(format!(" {title} "))
         .border_style(Style::default().fg(theme.tool_bubble_border))
         .title_style(Style::default().fg(theme.fg_dim));
     f.render_widget(Paragraph::new(lines).block(block), area);
@@ -158,6 +160,10 @@ mod tests {
         let english = header(lang_en());
         assert!(spanish.contains("Tareas 1/2"), "{spanish}");
         assert!(english.contains("Todos 1/2"), "{english}");
+        assert!(
+            !spanish.contains('"') && !english.contains('"'),
+            "the title carries no literal quotes: {spanish:?} {english:?}"
+        );
     }
 
     #[test]

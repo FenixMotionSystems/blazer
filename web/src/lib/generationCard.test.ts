@@ -4,6 +4,7 @@ import {
   parseCallArgs,
   withField,
   priceSentence,
+  droppedSentence,
   canGenerate,
   type CardView,
 } from './generationCard';
@@ -132,5 +133,42 @@ describe('priceSentence', () => {
     for (const state of ['no_rate', 'fetching', 'no_key'] as const) {
       expect(priceSentence({ state }, 'en')).not.toContain('$');
     }
+  });
+
+  test('a figure that does not cover what was asked is said as «from»', () => {
+    // Encargo 274: the card said ≈$0.053 (high, 1024×1024) for a call that ran
+    // at 16:9 and max quality and cost $0.114.
+    const floor = { ...price, cost: { ...price.cost, floor: true } };
+    expect(priceSentence(floor, 'es')).toContain('desde');
+    expect(priceSentence(floor, 'en')).toContain('from');
+    expect(priceSentence(price, 'es')).not.toContain('desde');
+    // A quality with no published figure shows the closest known one below it
+    // as the floor, next to what exactly is unknown.
+    const unknown = priceSentence(
+      {
+        state: 'unknown_quality',
+        detail: { quality: 'max', width: 1024, height: 1024 },
+        floor_usd: 0.053,
+      },
+      'es',
+    );
+    expect(unknown).toContain('desde');
+    expect(unknown).toContain('max');
+    expect(priceSentence({ state: 'unknown_quality', detail: { quality: 'max', width: 1024, height: 1024 } }, 'es')).not.toContain(
+      'desde',
+    );
+  });
+});
+
+describe('droppedSentence', () => {
+  test('an input the endpoint cannot take is warned about in both languages', () => {
+    const dropped = { slot: 'references', count: 2 };
+    const es = droppedSentence(dropped, 'Muse Image 2', 'es');
+    expect(es).toContain('Muse Image 2');
+    expect(es).toContain('references');
+    expect(es).toContain('no llegará');
+    const en = droppedSentence(dropped, 'Muse Image 2', 'en');
+    expect(en).toContain('will not reach the model');
+    expect(en).toContain('charged either way');
   });
 });

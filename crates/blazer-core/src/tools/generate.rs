@@ -14,7 +14,9 @@ use base64::Engine as _;
 use blazer_common::generation::{
     build_fal_input, build_openrouter_input, download,
     pricing::{self, CostBasis, EstimateInput, GenerationCost},
-    proposal::{infer_operation as infer_operation_common, slot_args},
+    proposal::{
+        effective_operation, infer_operation as infer_operation_common, is_file_switch, slot_args,
+    },
     ExtractedFalSchema, FalClient, FalSchemaReader, GeneratedFile, GenerationCatalog,
     GenerationKind, GenerationOperation, GenerationOptions, GenerationOutcome, GenerationProvider,
     GenerationRequest, GenerationSlot, GenerationTiersConfig, OpenRouterClient, ResolvedModel,
@@ -65,6 +67,7 @@ fn options_from(args: &Value) -> GenerationOptions {
         "reasoning_effort",
         "enable_safety_checker",
         "markup_image_url",
+        "mask_url",
         "frame_count",
         "frame_duration_ms",
     ];
@@ -319,12 +322,56 @@ pub(crate) async fn prepare(
         inputs.insert(slot, resolved);
     }
     let model = str_arg(args, "model").unwrap_or("bolt").to_string();
+    let mut options = options_from(args);
+    // An empty path is a switch left out, as it is for the slots.
+    options.model_options.retain(|name, value| {
+        !is_file_switch(name) || !value.as_str().is_some_and(|v| v.trim().is_empty())
+    });
+    // A file-valued switch (markup_image_url, mask_url, any *_url) may name a
+    // local file exactly like the slots do: inline it with the same path,
+    // permission and size checks. The call and the approval card keep the
+    // path; only the request to the provider carries the bytes, and nothing
+    // written down (notes, receipts, history) ever sees them.
+    for (name, value) in options.model_options.iter_mut() {
+        if !is_file_switch(name) {
+            continue;
+        }
+        let given = std::mem::replace(value, Value::Null);
+        *value = match given {
+            Value::String(one) => Value::String(reachable(&one, base).await?),
+            Value::Array(items) => {
+                let mut resolved = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        Value::String(one) => {
+                            resolved.push(Value::String(reachable(&one, base).await?))
+                        }
+                        other => resolved.push(other),
+                    }
+                }
+                Value::Array(resolved)
+            }
+            other => other,
+        };
+    }
+    // fal refuses a mask and a markup in the same call: refuse it here,
+    // before anything is asked of the person or spent.
+    let switch_given = |key: &str| {
+        options
+            .model_options
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty())
+    };
+    if switch_given("markup_image_url") && switch_given("mask_url") {
+        bail!("markup_image_url and mask_url cannot go in the same call; give only one");
+    }
     Ok((
         GenerationRequest {
             operation,
             prompt,
             inputs,
-            options: options_from(args),
+            options,
         },
         model,
         output,
@@ -369,7 +416,12 @@ pub async fn preflight(
         .find_by_nick_or_id(kind, &model)
         .map(|tier| tier.model.clone())
         .unwrap_or(model);
-    let resolved = GenerationCatalog::load().resolve(&model, request.operation)?;
+    let catalog = GenerationCatalog::load();
+    // An input the inferred operation's endpoint cannot carry (references with
+    // a create endpoint that admits no image) moves the call to the operation
+    // of the same family that takes it, so nothing is paid for and dropped.
+    let operation = effective_operation(&catalog, &model, kind, request.operation, &request.inputs);
+    let resolved = catalog.resolve(&model, operation)?;
     api_key(&resolved.provider).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -518,7 +570,13 @@ pub async fn generate(
         apply_default_effort(kind, &mut request.options, effort);
     }
     let model = tier.map(|tier| tier.model).unwrap_or(model);
-    let resolved = GenerationCatalog::load()
+    let catalog = GenerationCatalog::load();
+    // An input the inferred operation's endpoint cannot carry (references with
+    // a create endpoint that admits no image) moves the call to the operation
+    // of the same family that takes it, so nothing is paid for and dropped.
+    request.operation =
+        effective_operation(&catalog, &model, kind, request.operation, &request.inputs);
+    let resolved = catalog
         .resolve(&model, request.operation)
         .map_err(|e| anyhow!(e))?;
     let key = api_key(&resolved.provider)?;
@@ -764,6 +822,94 @@ pub(crate) mod tests {
         let error = prepare(
             GenerationKind::Image,
             &json!({"prompt": "p", "output_path": "a.png", "image": "nope.png"}),
+            dir.path(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("nope.png"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_file_valued_switch_goes_inline_like_the_slots_do() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mark.png"), b"\x89PNG").unwrap();
+        std::fs::write(dir.path().join("mask.png"), b"\x89PNG").unwrap();
+        // As a tool argument of its own…
+        let (request, ..) = prepare(
+            GenerationKind::Image,
+            &json!({"prompt": "p", "output_path": "o.png", "image": "https://x/a.png", "markup_image_url": "mark.png"}),
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        let markup = request.options.model_options["markup_image_url"]
+            .as_str()
+            .unwrap();
+        assert!(
+            markup.starts_with("data:image/png;base64,"),
+            "a local markup goes inline: {markup}"
+        );
+        // …and inside model_options, like mask_url.
+        let (request, ..) = prepare(
+            GenerationKind::Image,
+            &json!({"prompt": "p", "output_path": "o.png", "image": "https://x/a.png",
+                    "model_options": {"mask_url": "mask.png"}}),
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        let mask = request.options.model_options["mask_url"].as_str().unwrap();
+        assert!(
+            mask.starts_with("data:image/png;base64,"),
+            "a local mask inside model_options goes inline too: {mask}"
+        );
+        // An empty one is a switch left out, not a file that cannot be read.
+        let (request, ..) = prepare(
+            GenerationKind::Image,
+            &json!({"prompt": "p", "output_path": "o.png", "image": "https://x/a.png", "mask_url": ""}),
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        assert!(!request.options.model_options.contains_key("mask_url"));
+        // An https URL passes through untouched.
+        let (request, ..) = prepare(
+            GenerationKind::Image,
+            &json!({"prompt": "p", "output_path": "o.png", "image": "https://x/a.png", "markup_image_url": "https://x/mark.png"}),
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            request.options.model_options["markup_image_url"],
+            json!("https://x/mark.png")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mask_and_a_markup_together_are_refused_before_sending() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mark.png"), b"\x89PNG").unwrap();
+        std::fs::write(dir.path().join("mask.png"), b"\x89PNG").unwrap();
+        let error = prepare(
+            GenerationKind::Image,
+            &json!({"prompt": "p", "output_path": "o.png", "image": "https://x/a.png",
+                    "markup_image_url": "mark.png", "mask_url": "mask.png"}),
+            dir.path(),
+        )
+        .await
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("markup_image_url"), "{message}");
+        assert!(message.contains("mask_url"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_file_valued_switch_fails_before_anything_is_spent() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = prepare(
+            GenerationKind::Image,
+            &json!({"prompt": "p", "output_path": "o.png", "image": "https://x/a.png", "markup_image_url": "nope.png"}),
             dir.path(),
         )
         .await
@@ -1104,6 +1250,45 @@ pub(crate) mod tests {
     async fn the_receipt_carries_fals_request_id_for_matching_the_bill() {
         let receipt = run_muse(Some("1")).await;
         assert_eq!(receipt.job_id.as_deref(), Some("job1"));
+    }
+
+    /// References with no image used to pick «create», whose endpoint admits
+    /// no image at all: fal_input dropped them and the person paid for a
+    /// generation that never saw them. The call now moves to the operation of
+    /// the same family that takes the references.
+    #[tokio::test]
+    async fn references_without_an_image_run_on_the_endpoint_that_takes_them() {
+        let _env = ENV.lock().await;
+        let (fal, seen) = pretend_fal_recorded(Some("1")).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ref.png"), REAL_PNG).unwrap();
+        std::env::set_var("FAL_KEY", "test-key-not-real");
+        std::env::set_var("BLAZER_FAL_QUEUE_BASE", &fal);
+        std::env::set_var("BLAZER_FAL_PRICING_URL", format!("{fal}/pricing"));
+        blazer_common::generation::pricing::forget_fal_prices();
+        let output = dir.path().join("styled.png");
+        let receipt = generate(
+            GenerationKind::Image,
+            &json!({"prompt": "in the style of the reference", "output_path": output, "model": "muse", "references": ["ref.png"]}),
+            Some(dir.path()),
+            None,
+        )
+        .await
+        .expect("the generation completes");
+        for var in ["FAL_KEY", "BLAZER_FAL_QUEUE_BASE", "BLAZER_FAL_PRICING_URL"] {
+            std::env::remove_var(var);
+        }
+        let asked = seen.lock().unwrap().clone();
+        assert!(
+            asked.iter().any(|path| path == "/meta/muse-image-2/edit"),
+            "the references ride on the edit endpoint: {asked:?}"
+        );
+        assert!(
+            !asked.iter().any(|path| path == "/meta/muse-image-2"),
+            "the create endpoint, which takes no image, is not used: {asked:?}"
+        );
+        assert_eq!(receipt.model, "meta/muse-image-2/edit");
+        assert!(output.exists(), "the file is in place");
     }
 
     #[tokio::test]

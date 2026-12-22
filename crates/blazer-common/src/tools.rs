@@ -3118,11 +3118,12 @@ impl ToolType {
                     "background": { "type": "string", "description": "\"transparent\", \"opaque\" or \"auto\", where supported. For a cut-out (product, icon, sticker) use \"transparent\" instead of asking for a plain backdrop in the prompt." },
                     "reasoning_effort": { "type": "string", "enum": ["low", "medium", "high"], "description": "How much the model plans before rendering (GPT Image 2.6). Independent of quality; more can help dense text and layouts but costs more." },
                     "enable_safety_checker": { "type": "boolean", "description": "Set false only when the caller is authorised to relax screening, where the model offers it." },
-                    "markup_image_url": { "type": "string", "description": "Transparent PNG with annotations (circles, arrows, notes) marking the area to edit, same size as the first image. GPT Image 2.6 edit." },
+                    "markup_image_url": { "type": "string", "description": "Transparent PNG with annotations (circles, arrows, notes) marking the area to edit, same size as the first image. A file path or an https URL; a local file is sent inline. GPT Image 2.6 edit. fal refuses it together with mask_url: give only one." },
+                    "mask_url": { "type": "string", "description": "PNG mask of the area to edit (white = edit, black = keep), same size as the first image. A file path or an https URL; a local file is sent inline. GPT Image 2.6 edit. fal refuses it together with markup_image_url: give only one." },
                     "frame_count": { "type": "integer", "description": "GIF only: frames, 2 to 16 (model default 9)." },
                     "frame_duration_ms": { "type": "integer", "description": "GIF only: milliseconds per frame (model default 200)." },
                     "seed": { "type": "integer" },
-                    "model_options": { "type": "object", "description": "Switches particular to the chosen model, by name (for example {\"enable_prompt_expansion\": false}). Usually left out: the person sets them on the approval card." },
+                    "model_options": { "type": "object", "description": "Switches particular to the chosen model, by name (for example {\"enable_prompt_expansion\": false}). Usually left out: the person sets them on the approval card. File-valued switches (names ending in _url or _urls, like markup_image_url or mask_url) take a file path or an https URL; a local file is sent inline." },
                     "description": { "type": "string", "description": "One sentence for the person: what this image is for." }
                 },
                 "required": ["prompt", "output_path"]
@@ -3161,7 +3162,7 @@ impl ToolType {
                     "audio": { "type": "boolean", "description": "Generate a soundtrack, where the model can." },
                     "negative_prompt": { "type": "string", "description": "What to avoid, where supported." },
                     "seed": { "type": "integer" },
-                    "model_options": { "type": "object", "description": "Switches particular to the chosen model, by name (for example {\"enable_thinking\": true}). Usually left out: the person sets them on the approval card." },
+                    "model_options": { "type": "object", "description": "Switches particular to the chosen model, by name (for example {\"enable_thinking\": true}). Usually left out: the person sets them on the approval card. File-valued switches (names ending in _url or _urls) take a file path or an https URL; a local file is sent inline." },
                     "description": { "type": "string", "description": "One sentence for the person: what this video is for." }
                 },
                 "required": ["prompt", "output_path"]
@@ -5019,7 +5020,7 @@ impl ToolType {
                 "stuck_on: str, question: str, context_summary?: str, relevant_files?: [str]"
             }
             Self::GenerateImage => {
-                "prompt: str, output_path: str, model?: str, image?: str (to edit), references?: [str], aspect_ratio?: str, quality?: str, count?: int, output_format?: str (png/jpeg/webp/gif), background?: str, reasoning_effort?: str, enable_safety_checker?: bool, markup_image_url?: str, frame_count?: int, frame_duration_ms?: int, seed?: int, description?: str"
+                "prompt: str, output_path: str, model?: str, image?: str (to edit), references?: [str], aspect_ratio?: str, quality?: str, count?: int, output_format?: str (png/jpeg/webp/gif), background?: str, reasoning_effort?: str, enable_safety_checker?: bool, markup_image_url?: str (path or URL), mask_url?: str (path or URL; not with markup_image_url), frame_count?: int, frame_duration_ms?: int, seed?: int, description?: str"
             }
             Self::GenerateVideo => {
                 "prompt: str, output_path: str, model?: str, first_frame?: str, last_frame?: str, reference_images?: [str], reference_videos?: [str], reference_audios?: [str], lipsync_audio?: str, video?: str (to edit), continue_from?: str (to continue from its last frame), duration?: int (s), resolution?: str, aspect_ratio?: str, audio?: bool, negative_prompt?: str, seed?: int, description?: str"

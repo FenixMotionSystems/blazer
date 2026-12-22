@@ -233,6 +233,7 @@ pub fn parse_typical_call(answer: &Value) -> Result<GenerationCost, String> {
         basis: CostBasis::Estimated,
         how: "average of past calls, per fal".to_string(),
         detail: None,
+        floor: false,
     })
 }
 
@@ -272,6 +273,7 @@ impl PricePageEstimate {
             basis: CostBasis::Estimated,
             how: String::new(),
             detail: Some(self.clone()),
+            floor: false,
         })
     }
 
@@ -358,6 +360,7 @@ pub fn token_priced_estimate(
     let rate = rate_override.unwrap_or(price.unit_price);
     Some(GenerationCost {
         usd: tokens / 1000.0 * rate * count as f64,
+        floor: false,
         basis: CostBasis::Estimated,
         how: format!(
             "{seconds} s at {wanted} ≈ {:.0}k tokens × {}/1000",
@@ -401,6 +404,12 @@ pub struct GenerationCost {
     /// Structured basis, when the figure came from a family's price table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<PricePageEstimate>,
+    /// The figure is a lower bound, not the price: the call asks for something
+    /// the known tariff does not cover (a shape that is not the canonical
+    /// 1024×1024, a quality on a model whose single listed rate cannot reflect
+    /// it), and more can be billed. The card says «from», never an exact price.
+    #[serde(default)]
+    pub floor: bool,
 }
 
 impl GenerationCost {
@@ -447,6 +456,7 @@ pub fn estimate(price: &FalPrice, input: &EstimateInput) -> Option<GenerationCos
     let plural = if units == 1.0 { "" } else { "s" };
     Some(GenerationCost {
         usd: units * price.unit_price,
+        floor: false,
         basis: CostBasis::Estimated,
         how: {
             let base = format!("{units} {noun}{plural} × {}", money(price.unit_price));
@@ -481,6 +491,7 @@ pub fn billed(price: &FalPrice, units: f64) -> GenerationCost {
     };
     GenerationCost {
         usd: units * price.unit_price,
+        floor: false,
         basis: CostBasis::Billed,
         how,
         detail: None,
@@ -514,6 +525,7 @@ fn agreed_noun(unit: &str, units: f64) -> String {
 pub fn reported(usd: f64) -> GenerationCost {
     GenerationCost {
         usd,
+        floor: false,
         basis: CostBasis::Reported,
         how: "reported by the provider".to_string(),
         detail: None,
