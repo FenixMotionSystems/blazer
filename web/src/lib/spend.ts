@@ -219,6 +219,8 @@ export interface SpendRow {
   costUsd: number;
   /** Calls with no published price: the figure is a floor. */
   unpricedCalls: number;
+  /** Calls included in a subscription plan: no per-token price, not a hole. */
+  subscriptionCalls: number;
   inputTokens: number;
   cachedTokens: number;
   outputTokens: number;
@@ -230,10 +232,39 @@ function emptyRow(key: string): SpendRow {
     calls: 0,
     costUsd: 0,
     unpricedCalls: 0,
+    subscriptionCalls: 0,
     inputTokens: 0,
     cachedTokens: 0,
     outputTokens: 0,
   };
+}
+
+/**
+ * How a call with no stamped price reads on a screen. Mirrors
+ * `blazer_common::ledger::unpriced_kind`: only `unknown` is a hole in the
+ * total — a local endpoint, a subscription plan and an OpenRouter `:free`
+ * variant are known facts, not missing prices (encargo 269).
+ */
+export type UnpricedKind = 'local' | 'subscription' | 'free' | 'unknown';
+
+export function unpricedKind(provider: string | undefined, model: string | undefined): UnpricedKind {
+  const p = (provider ?? '').trim().toLowerCase();
+  const m = (model ?? '').trim().toLowerCase();
+  if (p === 'local') return 'local';
+  if (p === 'chatgpt') return 'subscription';
+  if (m.endsWith(':free')) return 'free';
+  return 'unknown';
+}
+
+/** The distinct `provider/model` pairs whose missing price is a real hole. */
+export function unpricedPairs(entries: LedgerEntry[]): string[] {
+  const pairs = new Set<string>();
+  for (const entry of entries) {
+    if (typeof entry.cost_usd === 'number') continue;
+    if (unpricedKind(entry.provider, entry.model) !== 'unknown') continue;
+    pairs.add(`${entry.provider ?? 'unknown'}/${entry.model ?? 'unknown'}`);
+  }
+  return [...pairs].sort();
 }
 
 function add(row: SpendRow, entry: LedgerEntry): void {
@@ -241,8 +272,14 @@ function add(row: SpendRow, entry: LedgerEntry): void {
   row.inputTokens += entry.input_tokens ?? 0;
   row.cachedTokens += entry.cached_input_tokens ?? 0;
   row.outputTokens += entry.output_tokens ?? 0;
-  if (typeof entry.cost_usd === 'number') row.costUsd += entry.cost_usd;
-  else row.unpricedCalls += 1;
+  if (typeof entry.cost_usd === 'number') {
+    row.costUsd += entry.cost_usd;
+    return;
+  }
+  const kind = unpricedKind(entry.provider, entry.model);
+  if (kind === 'subscription') row.subscriptionCalls += 1;
+  else if (kind === 'unknown') row.unpricedCalls += 1;
+  // 'local' and 'free' are known zeros: they add nothing and are not holes.
 }
 
 /** Entries grouped by `view`, dearest first, the way `/cost` lists them. */
@@ -279,6 +316,7 @@ export interface SessionSpend extends SpendRow {
   subagentCalls: number;
   subagentCostUsd: number;
   subagentUnpricedCalls: number;
+  subagentSubscriptionCalls: number;
 }
 
 const MAX_PARENT_HOPS = 16;
@@ -335,6 +373,7 @@ export function summarizeSessions(
         subagentCalls: 0,
         subagentCostUsd: 0,
         subagentUnpricedCalls: 0,
+        subagentSubscriptionCalls: 0,
       };
       rows.set(id, row);
       own.set(id, { calls: 0, subagent: 0 });
@@ -346,8 +385,13 @@ export function summarizeSessions(
       if (entry.subagent) mine.subagent += 1;
     } else {
       row.subagentCalls += 1;
-      if (typeof entry.cost_usd === 'number') row.subagentCostUsd += entry.cost_usd;
-      else row.subagentUnpricedCalls += 1;
+      if (typeof entry.cost_usd === 'number') {
+        row.subagentCostUsd += entry.cost_usd;
+      } else {
+        const kind = unpricedKind(entry.provider, entry.model);
+        if (kind === 'subscription') row.subagentSubscriptionCalls += 1;
+        else if (kind === 'unknown') row.subagentUnpricedCalls += 1;
+      }
     }
   }
   for (const [id, row] of rows) {
@@ -401,16 +445,25 @@ export function formatUsd(usd: number): string {
   return `$${usd.toFixed(8).replace(/0+$/, '')}`;
 }
 
-/** The figure a row shows: a floor (marked `+`) when a call has no price. */
-export function rowAmount(row: SpendRow): string {
+/** The figure a row shows: a floor (marked `+`) when a call has no price.
+ *  A row whose every call is plan-covered says so in words when the caller
+ *  passes the word (encargo 269). */
+export function rowAmount(row: SpendRow, included?: string): string {
+  if (included !== undefined && row.calls > 0 && row.subscriptionCalls === row.calls) {
+    return included;
+  }
   const amount = formatUsd(row.costUsd);
   return row.unpricedCalls > 0 ? `${amount}+` : amount;
 }
 
 /** The sub-agents' share of a conversation row, priced like `rowAmount`. */
 export function subagentAmount(
-  row: Pick<SessionSpend, 'subagentCostUsd' | 'subagentUnpricedCalls'>,
+  row: Pick<SessionSpend, 'subagentCostUsd' | 'subagentUnpricedCalls' | 'subagentCalls' | 'subagentSubscriptionCalls'>,
+  included?: string,
 ): string {
+  if (included !== undefined && row.subagentCalls > 0 && row.subagentSubscriptionCalls === row.subagentCalls) {
+    return included;
+  }
   const amount = formatUsd(row.subagentCostUsd);
   return row.subagentUnpricedCalls > 0 ? `${amount}+` : amount;
 }

@@ -766,6 +766,9 @@ pub struct Row {
     pub cost_usd: f64,
     /// Calls with no price: the real total is higher than `cost_usd`.
     pub unpriced_calls: u64,
+    /// Calls included in a subscription plan: no per-token price, and not a
+    /// hole — the plan already paid for them.
+    pub subscription_calls: u64,
     /// Calls whose figure is a maximum rather than the bill.
     pub estimated_calls: u64,
     /// Calls whose figure is close but not a maximum: this model charges more
@@ -839,6 +842,59 @@ pub fn entries_in_local_period(
     entries_in_period_in_zone(entries, period, now, &chrono::Local)
 }
 
+/// How a line with no stamped price reads on a screen. Only `Unknown` is a
+/// hole in the total: a local endpoint costs nothing per token, a subscription
+/// plan bills nothing per call, and an OpenRouter `:free` variant is zero by
+/// the provider's own id — known facts, not missing prices (encargo 269).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnpricedKind {
+    /// Provider `local`: the call ran on this machine.
+    Local,
+    /// Provider `chatgpt`: included in the subscription.
+    Subscription,
+    /// Model id ending in `:free`: zero by the provider's own statement.
+    FreeVariant,
+    /// Nobody knows what the call cost: a real hole in the total.
+    Unknown,
+}
+
+/// Read a priceless line: which of the four kinds it is. Only meant for lines
+/// whose `cost_usd` is `None`; a stamped price is never reclassified.
+///
+/// The provider ids are the ones the loop itself books (`local` is
+/// `MODEL_AGNOSTIC_PROVIDER_ID`, `chatgpt` the subscription's), so a provider
+/// merely named like one of them stays a hole rather than borrowing a
+/// classification nobody gave it.
+pub fn unpriced_kind(provider: &str, model: &str) -> UnpricedKind {
+    let provider = provider.trim();
+    if provider.eq_ignore_ascii_case("local") {
+        return UnpricedKind::Local;
+    }
+    if provider.eq_ignore_ascii_case("chatgpt") {
+        return UnpricedKind::Subscription;
+    }
+    if model.trim().to_ascii_lowercase().ends_with(":free") {
+        return UnpricedKind::FreeVariant;
+    }
+    UnpricedKind::Unknown
+}
+
+/// The distinct `provider/model` pairs of `entries` whose missing price is a
+/// real hole, sorted. Known zeros (local, subscription, `:free`) are not
+/// holes and are left out.
+pub fn unpriced_pairs<'a>(entries: impl IntoIterator<Item = &'a LedgerEntry>) -> Vec<String> {
+    entries
+        .into_iter()
+        .filter(|entry| {
+            entry.cost_usd.is_none()
+                && unpriced_kind(&entry.provider, &entry.model) == UnpricedKind::Unknown
+        })
+        .map(|entry| format!("{}/{}", entry.provider, entry.model))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 fn key_of(entry: &LedgerEntry, group: GroupBy) -> String {
     match group {
         GroupBy::Day => entry.ts.get(..10).unwrap_or("undated").to_string(),
@@ -891,7 +947,14 @@ fn summarize_with_day(
         row.cache_write_tokens += entry.cache_write_tokens.unwrap_or(0);
         match entry.cost_usd {
             Some(usd) => row.cost_usd += usd,
-            None => row.unpriced_calls += 1,
+            None => match unpriced_kind(&entry.provider, &entry.model) {
+                // A hole: the real total is higher than the figure.
+                UnpricedKind::Unknown => row.unpriced_calls += 1,
+                UnpricedKind::Subscription => row.subscription_calls += 1,
+                // Local and `:free` are known zeros: they add nothing to the
+                // sum and are not holes, so the figure stays exact for them.
+                UnpricedKind::Local | UnpricedKind::FreeVariant => {}
+            },
         }
         if entry.cost_source == CostSource::Estimated {
             row.estimated_calls += 1;
@@ -924,6 +987,7 @@ pub fn total(entries: &[LedgerEntry]) -> Row {
                 acc.cache_write_tokens += row.cache_write_tokens;
                 acc.cost_usd += row.cost_usd;
                 acc.unpriced_calls += row.unpriced_calls;
+                acc.subscription_calls += row.subscription_calls;
                 acc.estimated_calls += row.estimated_calls;
                 acc.approximate_calls += row.approximate_calls;
                 acc.latency_ms_total += row.latency_ms_total;
@@ -1459,10 +1523,12 @@ mod tests {
         assert_eq!(prima.unpriced_calls, 0);
         assert_eq!(prima.hit_rate(), Some(0.45));
         let local = rows.iter().find(|r| r.key == "local").unwrap();
-        assert_eq!(
-            local.unpriced_calls, 1,
-            "an unpriced call is counted, not zeroed"
-        );
+        // Encargo 269, point 4: a call on the `local` provider is a known
+        // zero, not a hole — it never made the total a floor. The hole this
+        // test guards is the `prima` kind, asserted above.
+        assert_eq!(local.unpriced_calls, 0);
+        assert_eq!(local.subscription_calls, 0);
+        assert_eq!(local.cost_usd, 0.0);
         assert_eq!(local.hit_rate(), None, "no split reported means no rate");
     }
 
@@ -1644,6 +1710,125 @@ mod tests {
         let ids: Vec<&str> = selected.iter().map(|entry| entry.id.as_str()).collect();
         assert_eq!(ids, vec!["local-today"]);
         assert_eq!(Period::Today.read_start_day(now.date_naive()), "2026-11-03");
+    }
+
+    /// Encargo 269, point 4: a priceless line is not automatically a hole.
+    #[test]
+    fn a_priceless_line_is_classified_before_it_is_counted_as_a_hole() {
+        assert_eq!(unpriced_kind("local", "qwen3-coder"), UnpricedKind::Local);
+        assert_eq!(unpriced_kind(" Local ", "m"), UnpricedKind::Local);
+        assert_eq!(
+            unpriced_kind("chatgpt", "gpt-5.2-codex"),
+            UnpricedKind::Subscription
+        );
+        assert_eq!(
+            unpriced_kind("openrouter", "muse-ember-1.1:free"),
+            UnpricedKind::FreeVariant
+        );
+        assert_eq!(
+            unpriced_kind("openrouter", "MUSE-EMBER:Free"),
+            UnpricedKind::FreeVariant,
+            "the suffix is read case-insensitively"
+        );
+        assert_eq!(unpriced_kind("prima", "mimo"), UnpricedKind::Unknown);
+        assert_eq!(
+            unpriced_kind("local-llm", "m"),
+            UnpricedKind::Unknown,
+            "a provider merely named like the local one is not it"
+        );
+        assert_eq!(
+            unpriced_kind("chatgpt-api", "m"),
+            UnpricedKind::Unknown,
+            "the paid API is not the subscription"
+        );
+    }
+
+    /// Encargo 269, point 4: local and `:free` calls are known zeros, and
+    /// subscription calls are their own count — none of them a hole.
+    #[test]
+    fn known_zeros_and_subscription_calls_are_not_counted_as_holes() {
+        let entries = vec![
+            entry("priced", "2026-10-03T10:00:00Z", "prima", "mimo", 1, None, 1, Some(0.01)),
+            entry("local", "2026-10-03T10:01:00Z", "local", "qwen3", 1, None, 1, None),
+            entry("free", "2026-10-03T10:02:00Z", "openrouter", "m:free", 1, None, 1, None),
+            entry(
+                "plan",
+                "2026-10-03T10:03:00Z",
+                "chatgpt",
+                "gpt-5.2-codex",
+                1,
+                None,
+                1,
+                None,
+            ),
+            entry(
+                "hole",
+                "2026-10-03T10:04:00Z",
+                "prima",
+                "sin-precio",
+                1,
+                None,
+                1,
+                None,
+            ),
+        ];
+        let total = total(&entries);
+        assert_eq!(total.calls, 5);
+        assert!((total.cost_usd - 0.01).abs() < 1e-9);
+        assert_eq!(total.unpriced_calls, 1, "only the real hole: {total:?}");
+        assert_eq!(total.subscription_calls, 1, "{total:?}");
+        let rows = summarize(&entries, GroupBy::Model);
+        let local = rows.iter().find(|r| r.key == "local/qwen3").unwrap();
+        assert_eq!(local.unpriced_calls, 0, "local is a known zero, not a hole");
+        assert_eq!(local.subscription_calls, 0);
+        let free = rows.iter().find(|r| r.key == "openrouter/m:free").unwrap();
+        assert_eq!(free.unpriced_calls, 0, "a :free variant is a known zero");
+        let plan = rows
+            .iter()
+            .find(|r| r.key == "chatgpt/gpt-5.2-codex")
+            .unwrap();
+        assert_eq!(plan.unpriced_calls, 0);
+        assert_eq!(plan.subscription_calls, 1);
+    }
+
+    /// Encargo 269, point 5: the screen can name the pairs that are real holes.
+    #[test]
+    fn unpriced_pairs_names_the_holes_and_not_the_known_zeros() {
+        let entries = vec![
+            entry("a", "2026-10-03T10:00:00Z", "prima", "sin-precio", 1, None, 1, None),
+            entry("b", "2026-10-03T10:01:00Z", "prima", "sin-precio", 1, None, 1, None),
+            entry(
+                "c",
+                "2026-10-03T10:02:00Z",
+                "mistral-1",
+                "mistral-5-flash",
+                1,
+                None,
+                1,
+                None,
+            ),
+            entry("d", "2026-10-03T10:03:00Z", "local", "qwen3", 1, None, 1, None),
+            entry(
+                "e",
+                "2026-10-03T10:04:00Z",
+                "chatgpt",
+                "gpt-5.2-codex",
+                1,
+                None,
+                1,
+                None,
+            ),
+            entry("f", "2026-10-03T10:05:00Z", "openrouter", "m:free", 1, None, 1, None),
+            entry("g", "2026-10-03T10:06:00Z", "prima", "mimo", 1, None, 1, Some(0.01)),
+        ];
+        assert_eq!(
+            unpriced_pairs(entries.iter()),
+            vec![
+                "mistral-1/mistral-5-flash".to_string(),
+                "prima/sin-precio".to_string()
+            ],
+            "distinct, sorted, and only the real holes"
+        );
     }
 
     #[test]

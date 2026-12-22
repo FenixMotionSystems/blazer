@@ -945,6 +945,20 @@ fn header_lines(app: &App, theme: &Theme, modal: &CostModal) -> Vec<Line<'static
             )
             .to_string(),
         );
+        // Encargo 269, point 5: say which calls they are, not just how many.
+        if let Some(which) = unpriced_list_text(&app.lang, &modal.entries) {
+            notes.push(which);
+        }
+    }
+    if total.subscription_calls > 0 {
+        notes.push(
+            i18n::t(
+                &app.lang,
+                "cost-subscription",
+                &[("n", &total.subscription_calls.to_string())],
+            )
+            .to_string(),
+        );
     }
     if total.estimated_calls > 0 {
         notes.push(
@@ -1049,6 +1063,28 @@ fn header_lines(app: &App, theme: &Theme, modal: &CostModal) -> Vec<Line<'static
     lines
 }
 
+/// The «which ones» line under the total: the distinct `provider/model` pairs
+/// whose missing price is a real hole, capped so the notice stays one line
+/// (encargo 269, point 5). Known zeros — local, subscription, `:free` — are
+/// not holes and are never named. `None` when there is nothing to name.
+fn unpriced_list_text(
+    lang: &unic_langid::LanguageIdentifier,
+    entries: &[LedgerEntry],
+) -> Option<String> {
+    let pairs = ledger::unpriced_pairs(entries.iter());
+    if pairs.is_empty() {
+        return None;
+    }
+    const CAP: usize = 5;
+    let mut list = pairs.iter().take(CAP).cloned().collect::<Vec<_>>().join(", ");
+    if pairs.len() > CAP {
+        let more = (pairs.len() - CAP).to_string();
+        list.push(' ');
+        list.push_str(&i18n::t(lang, "cost-unpriced-more", &[("n", &more)]).to_string());
+    }
+    Some(i18n::t(lang, "cost-unpriced-which", &[("list", &list)]).to_string())
+}
+
 fn table_header(app: &App, theme: &Theme, key_label: &str, key_width: usize) -> Line<'static> {
     Line::from(Span::styled(
         format!(
@@ -1092,6 +1128,14 @@ fn table_lines(
             0.0
         };
         let floor = if row.unpriced_calls > 0 { "+?" } else { "" };
+        // Encargo 269, point 4: a row whose every call is plan-covered says so
+        // in words; a `$0.00` there would read like a mistake, and a `+?` like
+        // a hole the plan did not leave.
+        let cell = if row.calls > 0 && row.subscription_calls == row.calls {
+            tr!(app, "cost-subscription-word").to_string()
+        } else {
+            format!("{}{floor}", dollars(row.cost_usd))
+        };
         lines.push(Line::from(vec![
             Span::styled(
                 format!(" {} ", clip(&key, key_width)),
@@ -1108,7 +1152,7 @@ fn table_lines(
                 Style::default().fg(theme.fg_dim),
             ),
             Span::styled(
-                format!("{:>9}", format!("{}{floor}", dollars(row.cost_usd))),
+                format!("{:>9}", cell),
                 Style::default().fg(theme.success),
             ),
             Span::styled(
@@ -1438,7 +1482,10 @@ mod tests {
                     Some(0.10),
                 ),
                 entry("3", "2026-10-03", "fal", "muse", Image, Some(0.04)),
+                // A known zero since encargo 269: local is not a hole.
                 entry("4", "2026-10-03", "local", "qwen", Llm, None),
+                // The real hole: no price and no classification that excuses it.
+                entry("5", "2026-10-03", "mistral-1", "mistral-5-flash", Llm, None),
             ],
             vec!["mine".into()],
             Period::Month,
@@ -1573,10 +1620,20 @@ mod tests {
         let rows = sample().rows(GroupBy::Model);
         assert_eq!(rows[0].key, "primalabs/mimo-v2.6-pro");
         assert!((rows[0].row.cost_usd - 0.50).abs() < 1e-9);
+        let local = rows.iter().find(|r| r.key == "local/qwen").unwrap();
+        assert_eq!(
+            local.row.unpriced_calls, 0,
+            "a local call is a known zero since encargo 269, not a hole"
+        );
+        let hole = rows
+            .iter()
+            .find(|r| r.key == "mistral-1/mistral-5-flash")
+            .unwrap();
+        assert_eq!(hole.row.unpriced_calls, 1, "the real hole is still counted");
         assert_eq!(
             rows.last().unwrap().key,
-            "local/qwen",
-            "the unpriced one costs nothing known"
+            "mistral-1/mistral-5-flash",
+            "the hole costs nothing known"
         );
     }
 
@@ -1620,13 +1677,97 @@ mod tests {
             "total of the priced calls: {screen}"
         );
         assert!(
-            screen.contains("4 calls") || screen.contains("4 llamadas"),
+            screen.contains("5 calls") || screen.contains("5 llamadas"),
             "{screen}"
         );
         assert!(
             screen.contains("+?"),
             "a call with no price is flagged, not zeroed: {screen}"
         );
+    }
+
+    /// Encargo 269, point 5: the notice names the pairs that are real holes.
+    /// In the Days view the pair can only come from the notice, not a row key.
+    #[test]
+    fn the_unpriced_notice_names_which_calls_lack_a_price() {
+        let mut modal = sample();
+        modal.view = CostView::Days;
+        for (lang, expected) in [
+            (crate::tui::i18n::lang_es(), "Sin precio conocido: mistral-1/mistral-5-flash"),
+            (crate::tui::i18n::lang_en(), "Without a known price: mistral-1/mistral-5-flash"),
+        ] {
+            let mut app = app_with(modal.clone());
+            app.lang = lang;
+            let screen = draw(&mut app, 120, 40);
+            assert!(screen.contains(expected), "{screen}");
+        }
+    }
+
+    /// Encargo 269, point 4: a plan-covered row says so in words, and a local
+    /// call is a known zero — neither wears the «+?» of a real hole.
+    #[test]
+    fn subscription_and_local_calls_are_not_flagged_as_holes() {
+        use ledger::Modality::*;
+        let modal = CostModal::from_entries(
+            vec![
+                entry("1", "2026-10-03", "chatgpt", "gpt-5.2-codex", Llm, None),
+                entry("2", "2026-10-03", "local", "qwen", Llm, None),
+                entry("3", "2026-10-03", "primalabs", "mimo", Llm, Some(0.01)),
+            ],
+            vec!["mine".into()],
+            Period::Month,
+            true,
+        );
+        for (lang, word, notice) in [
+            (
+                crate::tui::i18n::lang_es(),
+                "incluido",
+                "1 llamadas incluidas en la suscripción",
+            ),
+            (
+                crate::tui::i18n::lang_en(),
+                "included",
+                "1 calls included in the subscription",
+            ),
+        ] {
+            let mut app = app_with(modal.clone());
+            app.lang = lang;
+            let screen = draw(&mut app, 120, 40);
+            assert!(screen.contains(word), "the plan row says it in words: {screen}");
+            assert!(screen.contains(notice), "{screen}");
+            assert!(
+                !screen.contains("+?"),
+                "no hole here: {screen}"
+            );
+            assert!(
+                screen.contains("chatgpt/gpt-5.2-codex") && screen.contains("local/qwen"),
+                "{screen}"
+            );
+        }
+    }
+
+    /// The «which» line caps its list and says how many more there are.
+    #[test]
+    fn the_unpriced_list_is_capped_and_counts_the_rest() {
+        let entries: Vec<LedgerEntry> = (1..=7)
+            .map(|i| {
+                entry(
+                    &format!("h{i}"),
+                    "2026-10-03",
+                    &format!("prov{i}"),
+                    "m",
+                    ledger::Modality::Llm,
+                    None,
+                )
+            })
+            .collect();
+        let es = unpriced_list_text(&crate::tui::i18n::lang_es(), &entries).unwrap();
+        assert!(es.contains("prov1/m"), "{es}");
+        assert!(es.contains("(y 2 más)"), "{es}");
+        assert!(!es.contains("prov6/m"), "capped at five: {es}");
+        let en = unpriced_list_text(&crate::tui::i18n::lang_en(), &entries).unwrap();
+        assert!(en.contains("(and 2 more)"), "{en}");
+        assert!(unpriced_list_text(&crate::tui::i18n::lang_es(), &[]).is_none());
     }
 
     #[test]
@@ -1765,7 +1906,7 @@ mod tests {
     #[test]
     fn calls_still_only_in_this_machines_book_are_named_as_pending() {
         let mut modal = sample();
-        // The server knows two of this machine's four calls.
+        // The server knows two of this machine's five calls.
         let known: Vec<LedgerEntry> = modal.local[..2].to_vec();
         {
             let mut guard = modal.server.lock().unwrap();
@@ -1777,12 +1918,12 @@ mod tests {
         }
         modal.sync_server();
 
-        assert_eq!(modal.pending_uploads(), Some(2), "two calls are still here");
-        // Calls 3 and 4: $0.04 and one with no price (which adds nothing).
+        assert_eq!(modal.pending_uploads(), Some(3), "three calls are still here");
+        // Calls 3 to 5: $0.04 and two with no price (which add nothing).
         assert!((modal.pending_cost().unwrap() - 0.04).abs() < 1e-9);
         assert_eq!(
             modal.total().calls,
-            4,
+            5,
             "the total still shows everything: book plus what is pending"
         );
     }
@@ -1821,7 +1962,7 @@ mod tests {
             .unwrap()
             .path();
         let csv = std::fs::read_to_string(file).unwrap();
-        assert_eq!(csv.lines().count(), 5, "header and four calls");
+        assert_eq!(csv.lines().count(), 6, "header and five calls");
         assert!(csv.contains("mimo-v2.6-pro") && csv.contains("image"));
     }
 

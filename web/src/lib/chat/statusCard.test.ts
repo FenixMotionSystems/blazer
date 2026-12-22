@@ -183,3 +183,36 @@ describe('costCard', () => {
     expect(card.note).toContain('No hay');
   });
 });
+
+describe('costCard (encargo 269)', () => {
+  const counted: SessionCost = {
+    enabled: true,
+    calls: 12,
+    costUsd: 0.0432,
+    unpricedCalls: 0,
+    inputTokens: 120_000,
+    outputTokens: 8_000,
+    cachedTokens: 40_000,
+  };
+
+  test('the note names the pairs that are real holes', () => {
+    const card = costCard(
+      { ...counted, unpricedCalls: 1, unpricedPairs: ['mistral-1/mistral-5-flash'] },
+      'es',
+    );
+    expect(card.note).toContain('mistral-1/mistral-5-flash');
+  });
+
+  test('plan-covered calls are not holes: the card says so in words, both languages', () => {
+    const plan = { ...counted, calls: 2, costUsd: 0, unpricedCalls: 0, subscriptionCalls: 2 };
+    const spanish = costCard(plan, 'es');
+    expect(spanish.note).toContain('suscripción');
+    const rowsEs = Object.fromEntries(spanish.rows.map((row) => [row.label, row.value]));
+    expect(rowsEs['Gasto']).toBe('incluido');
+
+    const english = costCard(plan, 'en');
+    expect(english.note).toContain('subscription');
+    const rowsEn = Object.fromEntries(english.rows.map((row) => [row.label, row.value]));
+    expect(rowsEn['Spend']).toBe('included');
+  });
+});

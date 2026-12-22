@@ -66,8 +66,11 @@ const T = {
     costUnreadable: 'No se pudo leer el gasto de esta conversación.',
     noLedger: 'El servidor no lleva libro de gastos: no hay nada que sumar.',
     noCalls: 'No hay llamadas apuntadas en esta conversación todavía.',
-    unpriced: (n: number) =>
-      `${n} ${n === 1 ? 'llamada' : 'llamadas'} sin precio conocido: el total real es algo mayor. Para poner un precio a mano, edita ~/.blazer/prices.json (o BLAZER_PRICE_BOOK); formato y ejemplo en docs/spending.md.`,
+    unpriced: (n: number, pairs: string[] = []) =>
+      `${n} ${n === 1 ? 'llamada' : 'llamadas'} sin precio conocido${pairs.length ? ` (${pairs.join(', ')})` : ''}: el total real es algo mayor. Para poner un precio a mano, edita ~/.blazer/prices.json (o BLAZER_PRICE_BOOK); formato y ejemplo en docs/spending.md.`,
+    subscription: (n: number) =>
+      `${n} ${n === 1 ? 'llamada incluida' : 'llamadas incluidas'} en la suscripción: no tienen precio por token.`,
+    included: 'incluido',
     tokenSplit: (input: number, cached: number, output: number) =>
       `${formatTokenCount(input)} de entrada (${formatTokenCount(cached)} en caché) · ${formatTokenCount(output)} de salida`,
     lastCacheLoss: 'Última pérdida de caché',
@@ -97,8 +100,11 @@ const T = {
     costUnreadable: "Could not read this conversation's spend.",
     noLedger: 'The server keeps no spending ledger: nothing to add up.',
     noCalls: 'No calls recorded in this conversation yet.',
-    unpriced: (n: number) =>
-      `${n} call${n === 1 ? '' : 's'} without a known price: the real total is higher. To set a manual price, edit ~/.blazer/prices.json (or BLAZER_PRICE_BOOK); format and example in docs/spending.md.`,
+    unpriced: (n: number, pairs: string[] = []) =>
+      `${n} call${n === 1 ? '' : 's'} without a known price${pairs.length ? ` (${pairs.join(', ')})` : ''}: the real total is higher. To set a manual price, edit ~/.blazer/prices.json (or BLAZER_PRICE_BOOK); format and example in docs/spending.md.`,
+    subscription: (n: number) =>
+      `${n} call${n === 1 ? '' : 's'} included in the subscription: no per-token price.`,
+    included: 'included',
     tokenSplit: (input: number, cached: number, output: number) =>
       `${formatTokenCount(input)} in (${formatTokenCount(cached)} cached) · ${formatTokenCount(output)} out`,
     lastCacheLoss: 'Last cache loss',
@@ -216,17 +222,27 @@ export function costCard(cost: SessionCost | null, locale: 'es' | 'en' = 'es'): 
   if (!cost) return { kind: 'cost', rows: [], note: t.costUnreadable };
   if (!cost.enabled) return { kind: 'cost', rows: [], note: t.noLedger };
   if (!cost.calls) return { kind: 'cost', rows: [], note: t.noCalls };
+  const unpriced = cost.unpricedCalls ?? 0;
+  const subscription = cost.subscriptionCalls ?? 0;
+  // Encargo 269: a session whose calls are all plan-covered has no per-token
+  // figure; the row says so in words and the note explains it.
+  const spend = formatSessionCost(cost) || (subscription > 0 ? t.included : t.none);
   const rows: CommandCardRow[] = [
     { label: t.calls, value: String(cost.calls) },
-    { label: t.spend, value: formatSessionCost(cost) || t.none },
+    { label: t.spend, value: spend },
     {
       label: t.tokens,
       value: t.tokenSplit(cost.inputTokens ?? 0, cost.cachedTokens ?? 0, cost.outputTokens ?? 0),
     },
   ];
-  const unpriced = cost.unpricedCalls ?? 0;
   if (cost.lastCacheLoss) rows.push(...cacheLossRows(cost.lastCacheLoss, locale));
-  return { kind: 'cost', rows, note: unpriced > 0 ? t.unpriced(unpriced) : undefined };
+  const note =
+    unpriced > 0
+      ? t.unpriced(unpriced, cost.unpricedPairs ?? [])
+      : subscription > 0
+        ? t.subscription(subscription)
+        : undefined;
+  return { kind: 'cost', rows, note };
 }
 
 /**

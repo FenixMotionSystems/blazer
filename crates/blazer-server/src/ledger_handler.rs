@@ -407,11 +407,19 @@ fn session_cost_response_with(
         .collect();
     let total = ledger::total(&entries);
     let last_cache_loss = cache_diag::last_cache_loss(&entries);
+    // The holes are named so the card can say which models need a price set
+    // by hand; capped so a book full of them still answers small (encargo 269).
+    let unpriced_pairs: Vec<String> = ledger::unpriced_pairs(entries.iter())
+        .into_iter()
+        .take(8)
+        .collect();
     json!({
         "enabled": true,
         "calls": total.calls,
         "costUsd": total.cost_usd,
         "unpricedCalls": total.unpriced_calls,
+        "subscriptionCalls": total.subscription_calls,
+        "unpricedPairs": unpriced_pairs,
         "estimatedCalls": total.estimated_calls,
         "inputTokens": total.input_tokens,
         "outputTokens": total.output_tokens,
@@ -503,6 +511,42 @@ mod tests {
         assert_eq!(answer["calls"], 3);
         assert!((answer["costUsd"].as_f64().unwrap() - 0.02).abs() < 1e-9);
         assert_eq!(answer["unpricedCalls"], 1);
+    }
+
+    /// Encargo 269, points 4 and 5: the session's row tells the known zeros
+    /// and the subscription calls apart from the real holes, and names the
+    /// holes so the card can say which models need a price by hand.
+    #[test]
+    fn a_session_total_classifies_the_priceless_calls_and_names_the_holes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path());
+        let mut local = entry("a", "2026-10-01");
+        local.provider = "local".into();
+        local.cost_usd = None;
+        ledger.append(&local).unwrap();
+        let mut plan = entry("b", "2026-10-01");
+        plan.provider = "chatgpt".into();
+        plan.cost_usd = None;
+        ledger.append(&plan).unwrap();
+        let mut free = entry("c", "2026-10-01");
+        free.model = "m:free".into();
+        free.cost_usd = None;
+        ledger.append(&free).unwrap();
+        let mut hole = entry("d", "2026-10-01");
+        hole.provider = "mistral-1".into();
+        hole.model = "mistral-5-flash".into();
+        hole.cost_usd = None;
+        ledger.append(&hole).unwrap();
+
+        let answer = session_cost_response(Some(ledger), "s", &admin());
+        assert_eq!(answer["calls"], 4);
+        assert_eq!(answer["unpricedCalls"], 1, "only the real hole: {answer}");
+        assert_eq!(answer["subscriptionCalls"], 1, "{answer}");
+        assert_eq!(
+            answer["unpricedPairs"],
+            serde_json::json!(["mistral-1/mistral-5-flash"]),
+            "{answer}"
+        );
     }
 
     #[test]
