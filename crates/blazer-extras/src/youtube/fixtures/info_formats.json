@@ -1,0 +1,11 @@
+{
+  "id": "dQw4w9WgXcQ",
+  "formats": [
+    {"format_id": "18", "ext": "mp4", "protocol": "https", "resolution": "640x360", "width": 640, "height": 360, "fps": 30, "vcodec": "avc1.42001E", "acodec": "mp4a.40.2", "tbr": 394.5, "abr": 96.0, "filesize_approx": 10485760, "format_note": "360p"},
+    {"format_id": "22", "ext": "mp4", "protocol": "https", "resolution": "1280x720", "width": 1280, "height": 720, "fps": 30, "vcodec": "avc1.64001F", "acodec": "mp4a.40.2", "tbr": 1200.0, "abr": 128.0, "filesize_approx": 31457280, "format_note": "720p"},
+    {"format_id": "137", "ext": "mp4", "protocol": "https", "resolution": "1920x1080", "width": 1920, "height": 1080, "fps": 30, "vcodec": "avc1.640028", "acodec": "none", "tbr": 2500.0, "filesize_approx": 65000000, "format_note": "1080p"},
+    {"format_id": "248", "ext": "webm", "protocol": "https", "resolution": "1920x1080", "width": 1920, "height": 1080, "fps": 30, "vcodec": "vp9", "acodec": "none", "tbr": 1800.0, "format_note": "1080p"},
+    {"format_id": "140", "ext": "m4a", "protocol": "https", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 129.0, "filesize_approx": 4000000, "format_note": "tiny"},
+    {"format_id": "251", "ext": "webm", "protocol": "https", "vcodec": "none", "acodec": "opus", "abr": 160.0, "format_note": "tiny"}
+  ]
+}
