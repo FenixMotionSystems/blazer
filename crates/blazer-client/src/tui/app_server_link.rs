@@ -23,6 +23,18 @@
 use super::*;
 use crate::server_link::{LinkEvent, ServerLink};
 
+/// How much a sub-agent has shown so far: messages, streamed answer, streamed
+/// reasoning and tool rows. Two equal readings mean nothing arrived between.
+fn subagent_progress(s: &session_state::TuiSessionState) -> (usize, usize, usize, usize) {
+    let stream = s.streaming_response.as_ref();
+    (
+        s.messages.len(),
+        stream.map_or(0, |r| r.content.len()),
+        stream.map_or(0, |r| r.thinking.len()),
+        stream.map_or(0, |r| r.tool_results.len()),
+    )
+}
+
 impl App {
     /// Start watching the server the first time a frame asks for it, restart
     /// the watch when the address changed, and stop it outside server mode —
@@ -73,6 +85,12 @@ impl App {
     pub(super) fn apply_link_event(&mut self, event: LinkEvent) -> bool {
         match event {
             LinkEvent::Down { retry_in } => {
+                self.subagents_at_outage = self
+                    .sessions
+                    .iter()
+                    .filter(|(_, s)| s.is_subagent && sub_agent_panel_is_live(s))
+                    .map(|(id, s)| (id.clone(), subagent_progress(s)))
+                    .collect();
                 // A turn that was talking to the relay when the server went
                 // away is not coming back. Left alone it hangs on a socket that
                 // will never answer (the stream limits behind the relay are an
@@ -158,6 +176,7 @@ impl App {
         let notice = i18n::t_simple(&self.lang, "server-subagent-turn-cut").to_string();
         let now = std::time::Instant::now();
         let mut marked = 0;
+        let at_outage = std::mem::take(&mut self.subagents_at_outage);
         let keys: Vec<String> = self.sessions.keys().cloned().collect();
         for key in keys {
             let orphaned = {
@@ -165,6 +184,12 @@ impl App {
                     continue;
                 };
                 if !s.is_subagent || !sub_agent_panel_is_live(s) {
+                    continue;
+                }
+                // Started after the server went away, or moved since: its call
+                // was retried and is being answered. Cutting it would lose work
+                // that is going on.
+                if at_outage.get(&key) != Some(&subagent_progress(s)) {
                     continue;
                 }
                 let tool_in_flight = |tools: &[blazer_common::protocol::ToolExecution]| {
@@ -709,6 +734,26 @@ mod tests {
             });
         }
 
+        // Recovered on its own: its call was retried and has answered since.
+        subagent(&mut app, "recovered", &parent);
+        app.apply_link_event(LinkEvent::Down {
+            retry_in: Duration::from_secs(2),
+        });
+        app.sessions.get_mut("recovered").unwrap().messages.push(
+            blazer_common::protocol::ChatMessage {
+                id: "m2".to_string(),
+                role: blazer_common::MessageRole::Assistant,
+                content: "sigo".to_string(),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                kind: None,
+                timestamp: chrono::Local::now().into(),
+            },
+        );
+        // Started once the server was already away.
+        subagent(&mut app, "newborn", &parent);
+
         app.apply_link_event(LinkEvent::Up {
             down_for: Duration::from_secs(3),
         });
@@ -735,7 +780,7 @@ mod tests {
             orphan.messages.iter().map(|m| &m.content).collect::<Vec<_>>()
         );
 
-        for id in ["working", "waiting"] {
+        for id in ["working", "waiting", "recovered", "newborn"] {
             let s = &app.sessions[id];
             assert!(
                 s.sub_agent_turn_active && s.is_agent_running,

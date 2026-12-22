@@ -518,8 +518,11 @@ impl Agent {
         // the level's generic text otherwise. When the question exists because
         // the decision model stayed silent, the level's danger warning would
         // blame the action for the reviewer's silence: the note says why
-        // instead (encargo 270, 3).
-        let risk_warning = if reviewer_silent {
+        // instead (encargo 270, 3). `Critical` keeps its warning: that one is
+        // about the command itself, whoever ends up deciding.
+        let risk_warning = if reviewer_silent
+            && level != Some(crate::tools::RiskLevel::Critical)
+        {
             None
         } else {
             match &level {

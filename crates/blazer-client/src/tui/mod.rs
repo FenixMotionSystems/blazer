@@ -1019,6 +1019,9 @@ pub struct App {
     /// a blip that lost nobody anything is not (03-12: three notices in three
     /// minutes while the server was compiling).
     server_outage_cost_something: bool,
+    /// How far each live sub-agent had got when the server went away, so the
+    /// reconnect cuts only the ones that have not moved since.
+    subagents_at_outage: BTreeMap<String, (usize, usize, usize, usize)>,
 
     // Shared-memory index entries fetched from the server's /api/memory
 
@@ -1481,6 +1484,7 @@ impl Default for App {
             server_link: None,
             server_hold_announced: false,
             server_outage_cost_something: false,
+            subagents_at_outage: BTreeMap::new(),
             shared_memory_entries: Vec::new(),
             shared_project_instructions: None,
             approval_selected: 0,
