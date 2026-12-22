@@ -1231,13 +1231,13 @@ fn build_lines(
         .iter()
         .map(|(slot, values)| format!("{}: {}", slot_name(*slot), values.join(", ")))
         .collect();
-    if let Some(options) = proposal
+    let nested = proposal
         .extras
         .get("model_options")
-        .and_then(serde_json::Value::as_object)
+        .and_then(serde_json::Value::as_object);
     {
-        for (name, value) in options {
-            if !name.ends_with("_url") && !name.ends_with("_urls") {
+        for (name, value) in proposal.extras.iter().chain(nested.into_iter().flatten()) {
+            if !blazer_common::generation::proposal::is_file_switch(name) {
                 continue;
             }
             let shown = match value {
@@ -1271,15 +1271,13 @@ fn build_lines(
     // An input the chosen endpoint has no field for would be dropped and
     // paid for all the same: say so here, before the person approves.
     if let Ok(resolved) = &view.resolved {
-        for (slot, count) in
-            blazer_common::generation::fal_input::dropped_slots(&resolved.endpoint, &proposal.inputs)
-        {
+        for (name, count) in proposal.dropped_material(resolved) {
             let text = i18n::t(
                 &app.lang,
                 "genapp-material-dropped",
                 &[
                     ("model", &resolved.display_name),
-                    ("slot", &blazer_common::generation::proposal::slot_arg_name(slot)),
+                    ("slot", &name),
                     ("count", &count),
                 ],
             )

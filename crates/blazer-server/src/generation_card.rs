@@ -22,7 +22,7 @@ use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use blazer_common::generation::{
     keys::{provider_key_on, KeySurface},
     pricing::{self, cached_fal_price},
-    proposal::{slot_arg_name, GenerationProposal, ResolvedChoice},
+    proposal::{GenerationProposal, ResolvedChoice},
     GenerationCatalog, GenerationKind, GenerationOperation, GenerationProvider,
     GenerationTiersConfig,
 };
@@ -111,14 +111,10 @@ pub(crate) fn card_view(
     // What the chosen endpoint has no field for: the card warns before the
     // person approves, because it would be dropped and paid for all the same.
     let dropped: Vec<Value> =
-        blazer_common::generation::fal_input::dropped_slots(&resolved.endpoint, &proposal.inputs)
+        proposal
+            .dropped_material(resolved)
             .into_iter()
-            .map(|(slot, count)| {
-                json!({
-                    "slot": slot_arg_name(slot),
-                    "count": count,
-                })
-            })
+            .map(|(name, count)| json!({"slot": name, "count": count}))
             .collect();
     json!({
         "kind": proposal.kind.as_str(),

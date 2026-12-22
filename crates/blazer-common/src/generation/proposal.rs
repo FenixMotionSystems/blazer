@@ -9,7 +9,7 @@
 
 use super::catalog::GenerationCatalog;
 use super::describe::{model_extra_options, model_options, ModelOption};
-use super::fal_input::{required_fields_covered, schema_takes_slot};
+use super::fal_input::{dropped_slots, required_fields_covered, schema_takes_slot};
 use super::pricing::{
     cached_fal_price, estimate, placeholder_rate_estimate, EstimateInput, GenerationCost,
     PricePageEstimate,
@@ -80,6 +80,11 @@ pub fn infer_operation(
             }
         }
     })
+}
+
+/// A model switch whose value is a file (`mask_url`, `markup_image_url`…).
+pub fn is_file_switch(name: &str) -> bool {
+    name.ends_with("_url") || name.ends_with("_urls")
 }
 
 /// The argument name a slot travels under in a call (`image`, `references`…):
@@ -651,7 +656,9 @@ impl GenerationProposal {
             .and_then(Value::as_object)
             .map(|o| {
                 o.keys()
-                    .filter(|k| !offered.iter().any(|m| &m.name == *k))
+                    // A file (a mask, a markup) is material, not a setting: it
+                    // stays, and the card warns if the new model has no field.
+                    .filter(|k| !is_file_switch(k) && !offered.iter().any(|m| &m.name == *k))
                     .cloned()
                     .collect()
             })
@@ -664,6 +671,33 @@ impl GenerationProposal {
                 self.set_option_setting(name, None);
             }
         }
+    }
+
+    /// The material the chosen endpoint has no field for, as the call names it
+    /// and how many files each carries: it would be dropped and paid for all
+    /// the same. Empty when the endpoint's schema is not known.
+    pub fn dropped_material(&self, resolved: &ResolvedChoice) -> Vec<(String, usize)> {
+        let mut out: Vec<(String, usize)> = dropped_slots(&resolved.endpoint, &self.inputs)
+            .into_iter()
+            .map(|(slot, count)| (slot_arg_name(slot).to_string(), count))
+            .collect();
+        let Some(schema) = endpoint_schema(&resolved.endpoint) else {
+            return out;
+        };
+        let mut switches: BTreeMap<&str, usize> = BTreeMap::new();
+        let nested = self.extras.get("model_options").and_then(Value::as_object);
+        for (name, value) in self.extras.iter().chain(nested.into_iter().flatten()) {
+            let count = match value {
+                Value::String(one) if !one.trim().is_empty() => 1,
+                Value::Array(items) => items.len(),
+                _ => 0,
+            };
+            if count > 0 && is_file_switch(name) && !schema.properties.contains_key(name) {
+                switches.insert(name.as_str(), count);
+            }
+        }
+        out.extend(switches.into_iter().map(|(name, count)| (name.to_string(), count)));
+        out
     }
 
     /// Things the call asked for that the chosen model does not offer.
@@ -1030,6 +1064,30 @@ mod tests {
         );
         assert_eq!(slot_arg_name(GenerationSlot::RefImg), "references");
         assert_eq!(slot_arg_name(GenerationSlot::Src), "image");
+    }
+
+    #[test]
+    fn a_mask_survives_a_model_change_and_is_reported_when_it_has_no_field() {
+        // Both spellings: an argument of its own and inside model_options.
+        for call in [
+            json!({"prompt": "p", "output_path": "o.png", "model": "sunburst", "image": "a.png", "markup_image_url": "m.png"}),
+            json!({"prompt": "p", "output_path": "o.png", "model": "sunburst", "image": "a.png", "model_options": {"markup_image_url": "m.png"}}),
+        ] {
+            let mut proposal = GenerationProposal::from_args(GenerationKind::Image, &call).unwrap();
+            let sunburst = proposal.resolve(&tiers(), &catalog()).unwrap();
+            assert!(proposal.dropped_material(&sunburst).is_empty());
+
+            proposal.model = "muse".into();
+            let muse = proposal.resolve(&tiers(), &catalog()).unwrap();
+            let offered = proposal.extra_options(&muse);
+            proposal.keep_only_options(&offered);
+            assert!(proposal.to_args().to_string().contains("m.png"), "the mask is not lost");
+            assert_eq!(
+                proposal.dropped_material(&muse),
+                vec![("markup_image_url".to_string(), 1)],
+                "muse has no field for it, and the card says so"
+            );
+        }
     }
 
     #[test]

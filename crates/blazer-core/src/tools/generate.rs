@@ -15,7 +15,7 @@ use blazer_common::generation::{
     build_fal_input, build_openrouter_input, download,
     pricing::{self, CostBasis, EstimateInput, GenerationCost},
     proposal::{
-        effective_operation, infer_operation as infer_operation_common, slot_args,
+        effective_operation, infer_operation as infer_operation_common, is_file_switch, slot_args,
     },
     ExtractedFalSchema, FalClient, FalSchemaReader, GeneratedFile, GenerationCatalog,
     GenerationKind, GenerationOperation, GenerationOptions, GenerationOutcome, GenerationProvider,
@@ -323,13 +323,17 @@ pub(crate) async fn prepare(
     }
     let model = str_arg(args, "model").unwrap_or("bolt").to_string();
     let mut options = options_from(args);
+    // An empty path is a switch left out, as it is for the slots.
+    options.model_options.retain(|name, value| {
+        !is_file_switch(name) || !value.as_str().is_some_and(|v| v.trim().is_empty())
+    });
     // A file-valued switch (markup_image_url, mask_url, any *_url) may name a
     // local file exactly like the slots do: inline it with the same path,
     // permission and size checks. The call and the approval card keep the
     // path; only the request to the provider carries the bytes, and nothing
     // written down (notes, receipts, history) ever sees them.
     for (name, value) in options.model_options.iter_mut() {
-        if !name.ends_with("_url") && !name.ends_with("_urls") {
+        if !is_file_switch(name) {
             continue;
         }
         let given = std::mem::replace(value, Value::Null);
@@ -859,6 +863,15 @@ pub(crate) mod tests {
             mask.starts_with("data:image/png;base64,"),
             "a local mask inside model_options goes inline too: {mask}"
         );
+        // An empty one is a switch left out, not a file that cannot be read.
+        let (request, ..) = prepare(
+            GenerationKind::Image,
+            &json!({"prompt": "p", "output_path": "o.png", "image": "https://x/a.png", "mask_url": ""}),
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        assert!(!request.options.model_options.contains_key("mask_url"));
         // An https URL passes through untouched.
         let (request, ..) = prepare(
             GenerationKind::Image,
