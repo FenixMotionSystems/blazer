@@ -815,7 +815,6 @@ impl App {
         };
 
         let message = self.set_model_for_current_connection(&model);
-        self.push_system_message(message);
 
         // Opencode-style follow-up: right after picking a model, ask for that
         // model's reasoning effort instead of leaving it as a separate `/effort`.
@@ -838,11 +837,16 @@ impl App {
         // in place, and is skipped below.
         let (provider_id, active_model) = self.active_provider_and_model();
         if active_model != model {
-            // A refused change is not a model: the notice above says why, and
+            // A refused change is not a model: its own error says why, and
             // there is no ladder to ask about. The selector closes as it did.
+            self.push_system_message(message);
             self.close_modal();
             return true;
         }
+        // Encargo 270 (4): an applied change is not said per step. The flow
+        // says ONE line when its last modal closes, with the pair and effort
+        // actually in force; this step's own line is held back.
+        self.picker_flow_changed = true;
 
         // Since lote 191 (decision 7) the ladder is the picker's own second
         // page: the model is marked, its effort is chosen with the same keys,
@@ -873,6 +877,10 @@ impl App {
     ///
     /// The level is written by the same function `/effort` uses, so a level
     /// chosen here reads and reports exactly like one chosen by the order.
+    /// Encargo 270 (4): the level is applied BEFORE the selector closes,
+    /// because the flow's closing line reads the effort in force and must
+    /// see the new one; the setter's own words are kept only when the level
+    /// did not take, so a save failure is not swallowed by that line.
     fn apply_model_picker_effort(&mut self) -> bool {
         let Some(AppModal::ModelPicker(modal)) = self.modal.as_ref() else {
             return false;
@@ -884,9 +892,11 @@ impl App {
             return false;
         };
         let value = option.value.clone();
-        self.close_modal();
         let message = self.set_reasoning_effort_for_current_connection(value.as_deref());
-        self.push_system_message(message);
+        if !self.effort_took(value.as_deref()) {
+            self.push_system_message(message);
+        }
+        self.close_modal();
         true
     }
 }

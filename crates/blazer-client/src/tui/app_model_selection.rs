@@ -201,6 +201,56 @@ impl App {
             .unwrap_or_else(|| "auto".into())
     }
 
+    /// The ONE line a provider → model → effort picker flow says when it ends
+    /// (encargo 270, 4): the pair and the effort ACTUALLY in force, not what
+    /// the modals had highlighted — so a cancel midway says what is really
+    /// set. The context warning rides with it when the new model's window is
+    /// undeclared, as it did on the model's own line.
+    pub(super) fn session_config_summary(&self) -> String {
+        let (provider, model) = self.active_provider_and_model();
+        let effort = self.effort_display_label(&self.current_reasoning_effort_value());
+        let mut line = i18n::t(
+            &self.lang,
+            "session-config-current",
+            &[
+                ("provider", &provider),
+                ("model", &model),
+                ("effort", &effort),
+            ],
+        )
+        .to_string();
+        // A change made while the agent works lands on the next turn; the
+        // per-step lines said so and the single line must too.
+        if self.is_agent_busy() {
+            line.push_str(&super::commands::next_turn_note(&self.lang, true));
+        }
+        if !self.context_is_declared() && !model.is_empty() {
+            line = i18n::t(
+                &self.lang,
+                "model-context-unknown",
+                &[("msg", &line), ("model", &model)],
+            )
+            .to_string();
+        }
+        line
+    }
+
+    /// Whether the effort a picker rung asked for is the one in force now —
+    /// false when the save failed, so the setter's error still gets shown
+    /// next to the flow's closing line instead of being swallowed by it
+    /// (encargo 270, 4).
+    pub(super) fn effort_took(&self, asked: Option<&str>) -> bool {
+        let Some(asked) = asked else {
+            // The «Default» rung sets nothing; there is nothing to fail.
+            return true;
+        };
+        let Ok(wanted) = Self::normalize_reasoning_effort_arg(asked, &self.lang) else {
+            return false;
+        };
+        let wanted = wanted.as_deref().unwrap_or("auto");
+        self.current_reasoning_effort_value() == wanted
+    }
+
     /// The effort this client sends for the pair in force, if it sends one.
     ///
     /// "This client's own" is the effort that speaks for that pair: a flat

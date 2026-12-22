@@ -346,6 +346,7 @@ server-toast-title = Server
 server-restarting-bar = server restarting, retrying in { $secs } s
 server-restarting-hold = The server is restarting. Your message is saved and will go out on its own as soon as it is back (next try in { $secs } s).
 server-turn-cut = The server restarted mid-turn and the turn was cut. Whatever it had produced is above; the server comes back in about { $secs } s and your next message leaves on its own.
+server-subagent-turn-cut = The server restarted mid-turn and this sub-agent was cut. Whatever it had produced is above.
 server-back = Server is back after { $secs } s.
 create-config-hint = Create blazer-client.toml, ~/.blazer/client.toml or blazer-server.toml
 compact-failed = Auto-compaction failed: { $error }
@@ -1393,6 +1394,7 @@ model-no-active-provider = Could not resolve the server's active provider.
 model-active-saved = Active model: { $model }  —  saved to { $path }
 model-active-session = Model for this session: { $model }
 provider-active-session = Provider for this session: { $provider }  ·  model: { $model }
+session-config-current = This session's setup: provider { $provider } · model { $model } · effort { $effort }
 session-model-defaulted = This session did not store a model; { $model } will be used. Change it with /model.
 effort-dropped-for-model = Reasoning effort cleared: { $model } does not accept '{ $effort }'. Pick one again with /effort.
 # The /effort picker and the order's notices (app_model_selection.rs). The rung

@@ -385,7 +385,14 @@ impl App {
     }
 
     /// Cancel from the delete confirmation. Returns true if handled.
+    ///
+    /// The check comes first, on a borrow: taking the modal before knowing it
+    /// is this one destroyed whatever modal was open (encargo 270, 4 — Esc on
+    /// a picker closed it here, before `close_modal` ever saw it).
     pub(super) fn agent_delete_cancel(&mut self) -> bool {
+        if !matches!(self.modal, Some(AppModal::AgentDeleteConfirm { .. })) {
+            return false;
+        }
         let Some(AppModal::AgentDeleteConfirm { return_to, .. }) = self.modal.take() else {
             return false;
         };

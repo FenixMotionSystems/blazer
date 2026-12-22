@@ -21518,6 +21518,97 @@ mod auto_reviewer_tests {
         assert_eq!(reviewer.seen().len(), 1, "one action, one review");
     }
 
+    /// Encargo 270 (3) — when the decision model does not answer, the card must
+    /// say the question is because of THAT, not paint the action as dangerous.
+    /// Today the ask carries the level's generic high-risk warning and no note
+    /// at all, so the person reads «peligrosa» when the truth is «el decisor no
+    /// respondió».
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_silent_reviewer_asks_with_its_own_reason_and_not_the_danger_warning() {
+        let ws = tempfile::tempdir().unwrap();
+        let proyecto = ws.path().join("proyecto");
+        std::fs::create_dir_all(&proyecto).unwrap();
+        let marker = proyecto.join("decisor-silencioso.txt");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            one_call(
+                "c1",
+                "bash",
+                serde_json::json!({ "command": high_command(&marker) }),
+            ),
+            vec![
+                StreamEvent::Token {
+                    content: "entendido".into(),
+                },
+                done(),
+            ],
+        ]));
+        let reviewer = FakeReviewer::failing();
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(ws.path().to_path_buf())
+            .session_id(format!("review-silent-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(proyecto.clone())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .person_present(true)
+            .host_message_receiver(host_rx)
+            .action_reviewer(reviewer.clone())
+            .build(event_tx)
+            .expect("agent builds");
+
+        let turn = tokio::spawn(async move {
+            agent
+                .run_with_images("publica los cambios".into(), vec![])
+                .await
+        });
+
+        let (tool_id, risk_warning, note) = loop {
+            match tokio::time::timeout(Duration::from_secs(10), event_rx.recv())
+                .await
+                .expect("the turn asks instead of hanging")
+            {
+                Some(AgentMessage::ToolRequest {
+                    tool_id,
+                    requires_approval: true,
+                    risk_warning,
+                    review_note,
+                    ..
+                }) => break (tool_id, risk_warning, review_note),
+                Some(_) => continue,
+                None => panic!("the turn ended without asking anybody"),
+            }
+        };
+
+        assert!(
+            risk_warning.is_none(),
+            "the question is not about the action being dangerous: {risk_warning:?}"
+        );
+        let note = note.expect("the card says why it asks");
+        assert!(
+            note.contains("no respondió") && note.contains("decisiones"),
+            "the card says the decision model did not answer: {note}"
+        );
+        assert!(
+            note.contains("did not respond"),
+            "and it says it in English too: {note}"
+        );
+
+        // «No»: nothing runs, and the turn goes on.
+        host_tx
+            .send(HostMessage::RejectTool {
+                tool_id,
+                reason: None,
+            })
+            .expect("the person answers");
+        turn.await
+            .expect("the turn ends")
+            .expect("the turn does not fail");
+        assert!(!marker.exists(), "a denied action must not run");
+        assert_eq!(reviewer.seen().len(), 1, "one action, one review");
+    }
+
     /// Lote 226 — «No, y te digo por qué»: the reason the person gives belongs
     /// inside the tool's result, where the model reads what happened to the
     /// call. It used to be queued as a high-priority user message after

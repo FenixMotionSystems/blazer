@@ -435,8 +435,19 @@ impl App {
                         ];
                         let provider = provider.trim();
                         if !provider.is_empty() && !RESERVED.contains(&provider) {
-                            let msg = self.set_direct_session_provider(provider);
-                            self.push_system_message(msg);
+                            match self.set_direct_session_provider(provider) {
+                                Ok(msg) => {
+                                    if self.defer_provider_notice {
+                                        // The picker flow says ONE line when
+                                        // its last modal closes (encargo 270,
+                                        // 4); this step's own line is held.
+                                        self.picker_flow_changed = true;
+                                    } else {
+                                        self.push_system_message(msg);
+                                    }
+                                }
+                                Err(error) => self.push_system_message(error),
+                            }
                             return;
                         }
                     }
@@ -445,6 +456,9 @@ impl App {
                 // must match THIS process's own connection.
                 let identity_before = provider_model_identity(self);
                 let connection_mode = self.resolved_connection_mode_snapshot();
+                // Set when the plain `/provider <id>` switch applied, so the
+                // picker flow can hold its notice back (encargo 270, 4).
+                let mut provider_applied = false;
                 let mut msg = match (connection_mode.as_str(), parts.get(1).copied()) {
                     ("server", None) => self.open_provider_picker(),
                     ("server", Some("models")) => {
@@ -971,6 +985,7 @@ impl App {
                         match self.set_focused_session_pair(Some(provider.clone()), model) {
                             Ok(()) => {
                                 self.persist_focused_session_pair();
+                                provider_applied = true;
                                 let (model, _) = self.session_model_pair();
                                 crate::tr!(
                                     self,
@@ -1361,7 +1376,14 @@ impl App {
                 // The shared door, so an order that only opened a picker
                 // leaves nothing behind: `/provider` alone pushed a «System»
                 // row with no text (03-12).
-                self.push_system_message(msg);
+                if self.defer_provider_notice && provider_applied {
+                    // The provider picker drove this switch: its notice is
+                    // held back for the flow's single closing line
+                    // (encargo 270, 4). A refusal is never held back.
+                    self.picker_flow_changed = true;
+                } else {
+                    self.push_system_message(msg);
+                }
             }
             SyncCommand::Apiformat => {
                 let msg = match parts.get(1).copied() {

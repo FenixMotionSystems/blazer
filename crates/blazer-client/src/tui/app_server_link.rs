@@ -99,13 +99,32 @@ impl App {
             }
             LinkEvent::Up { down_for } => {
                 self.server_hold_announced = false;
-                let cost_something = std::mem::take(&mut self.server_outage_cost_something);
+                // Encargo 270 (1): the server came back as a NEW process, so
+                // every model stream that was in flight through the relay died
+                // with the old one. A stream behind a front can hang forever
+                // instead of erroring, so no turn-end event ever clears the
+                // member's flags and its panel stayed «Razonando…» with the
+                // counter running. Mark those members interrupted now; the
+                // ones with local work in flight are genuinely alive and are
+                // left alone.
+                let marked = self.interrupt_subagents_orphaned_by_the_restart();
+                let cost_something =
+                    std::mem::take(&mut self.server_outage_cost_something) || marked > 0;
                 // What lived only in the server's memory died with the process:
                 // its provider list, the model it resolved for this session's
                 // pair, its tool protocol, its llama-server slots. Ask again
                 // instead of working from a cache that describes a process that
                 // no longer exists.
-                let _ = self.refresh_server_backend_state();
+                //
+                // Encargo 270 (2): a plain GET answers with the new process's
+                // snapshot so far — the per-model context windows it learned
+                // from the providers' /models are gone until its own background
+                // refresh re-learns them, and the bar fell back to the flat
+                // figure, which is the DEFAULT model's window. So the refresh
+                // re-reads the models of the providers this process's sessions
+                // run on first; the answer carries the re-learned windows and
+                // the bar is recomputed with the session's REAL model.
+                self.refresh_server_state_after_restart();
                 // Nothing lost, nothing to say: the bar already went back to
                 // normal on its own.
                 if !cost_something {
@@ -118,6 +137,205 @@ impl App {
                 true
             }
         }
+    }
+
+    /// Mark interrupted the sub-agents whose turn died with the old server
+    /// process, and leave alone the ones that are genuinely alive
+    /// (encargo 270, 1). Returns how many were marked.
+    ///
+    /// A member is marked only when nothing local is in flight for it: no tool
+    /// running or waiting, no approval or question pending for the person.
+    /// Those members' own events will clear them; touching them would cut work
+    /// that is really still going on. A member left waiting on the model is
+    /// different: its stream went through the relay and died with the old
+    /// process, and behind a front it can hang forever without erroring, so no
+    /// event ever comes — its panel would stay «Razonando…» with the counter
+    /// running for hours.
+    pub(super) fn interrupt_subagents_orphaned_by_the_restart(&mut self) -> usize {
+        if self.resolved_connection_mode_snapshot() != "server" {
+            return 0;
+        }
+        let notice = i18n::t_simple(&self.lang, "server-subagent-turn-cut").to_string();
+        let now = std::time::Instant::now();
+        let mut marked = 0;
+        let keys: Vec<String> = self.sessions.keys().cloned().collect();
+        for key in keys {
+            let orphaned = {
+                let Some(s) = self.sessions.get(&key) else {
+                    continue;
+                };
+                if !s.is_subagent || !sub_agent_panel_is_live(s) {
+                    continue;
+                }
+                let tool_in_flight = |tools: &[blazer_common::protocol::ToolExecution]| {
+                    tools.iter().any(|tool| {
+                        matches!(
+                            tool.status,
+                            blazer_common::protocol::ToolStatus::Running { .. }
+                                | blazer_common::protocol::ToolStatus::Pending
+                                | blazer_common::protocol::ToolStatus::AwaitingApproval
+                        )
+                    })
+                };
+                let local_work = s.messages.iter().any(|m| tool_in_flight(&m.tools))
+                    || s.streaming_response
+                        .as_ref()
+                        .is_some_and(|stream| tool_in_flight(&stream.tool_results));
+                !local_work && s.pending_approvals.is_empty() && s.pending_user_question.is_none()
+            };
+            if !orphaned {
+                continue;
+            }
+            let Some(s) = self.sessions.get_mut(&key) else {
+                continue;
+            };
+            // Stop the hung loop, the same way cutting the main turn does.
+            if let Some(tx) = &s.agent_host_tx {
+                let _ = tx.send(HostMessage::Cancel);
+            }
+            s.agent_host_tx = None;
+            if let Some(f) = s.agent_run_active.take() {
+                f.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            // Keep what the turn had produced, as the turn-end path does for a
+            // session that is not in front.
+            if let Some(stream) = s.streaming_response.take() {
+                let has_visible_payload = !stream.content.trim().is_empty()
+                    || stream.thinking.chars().any(|ch| !ch.is_whitespace())
+                    || !stream.tool_results.is_empty();
+                if has_visible_payload {
+                    let id = uuid::Uuid::new_v4().to_string();
+                    s.collapsed_thinking.insert(id.clone());
+                    for tool in &stream.tool_results {
+                        if !matches!(
+                            tool.status,
+                            blazer_common::protocol::ToolStatus::AwaitingApproval
+                        ) {
+                            s.collapsed_tools.insert(tool.id.clone());
+                        }
+                    }
+                    s.messages.push(blazer_common::protocol::ChatMessage {
+                        id,
+                        role: blazer_common::MessageRole::Assistant,
+                        content: stream.content,
+                        thinking: if stream.thinking.is_empty() {
+                            None
+                        } else {
+                            Some(stream.thinking)
+                        },
+                        tools: stream.tool_results,
+                        attachments: vec![],
+                        kind: None,
+                        timestamp: chrono::Local::now().into(),
+                    });
+                }
+            }
+            s.active_tool_catalog.clear();
+            s.tool_start_times.clear();
+            s.is_agent_running = false;
+            s.sub_agent_turn_active = false;
+            s.current_tool_activity = None;
+            // The counter freezes here instead of running forever.
+            s.completed_at = Some(now);
+            s.suppress_next_empty_stream_warning = true;
+            // A cut turn is not a finished one: the member reads as failed,
+            // the same mark an errored turn gets.
+            s.agent_errored = true;
+            s.swarm_lifecycle = Some(blazer_core::AgentLifecycleStatus::Failed);
+            s.messages.push(blazer_common::protocol::ChatMessage {
+                id: uuid::Uuid::new_v4().to_string(),
+                role: blazer_common::MessageRole::System,
+                content: notice.clone(),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                kind: None,
+                timestamp: chrono::Local::now().into(),
+            });
+            marked += 1;
+        }
+        marked
+    }
+
+    /// Re-ask the server for its state after a restart, re-reading first the
+    /// models of the providers this process's sessions run on (encargo 270, 2).
+    ///
+    /// The new process has not re-learned their per-model context windows yet
+    /// — they live only in its memory and its startup refresh runs in the
+    /// background — so a plain GET would leave the bar on the flat figure,
+    /// which is the DEFAULT model's window, until that refresh got there. The
+    /// refresh-models answer is a full snapshot carrying the re-learned
+    /// windows; the run loop applies it like any other backend answer, which
+    /// invalidates the cached window and the bar recomputes with the session's
+    /// REAL model. How and when compaction fires is not touched.
+    pub(super) fn refresh_server_state_after_restart(&mut self) {
+        if self.resolved_connection_mode_snapshot() != "server" {
+            let _ = self.refresh_server_backend_state();
+            return;
+        }
+        let Some(tx) = self.backend_refresh_tx.clone() else {
+            let _ = self.refresh_server_backend_state();
+            return;
+        };
+        if self.refreshing_backend {
+            return;
+        }
+        // The providers this process's sessions actually run on; the server's
+        // active one when no session names one.
+        let mut providers: Vec<String> = self
+            .sessions
+            .values()
+            .filter_map(|s| s.provider_id.clone())
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        providers.sort();
+        providers.dedup();
+        if providers.is_empty() {
+            if let Some(state) = self.server_backend_state.as_ref() {
+                let active = state.active_provider_id.trim().to_string();
+                if !active.is_empty() {
+                    providers.push(active);
+                }
+            }
+        }
+        if providers.is_empty() {
+            let _ = self.refresh_server_backend_state();
+            return;
+        }
+        self.refreshing_backend = true;
+        let server_url = self.resolved_server_url_snapshot();
+        tokio::spawn(async move {
+            // One at a time: each answer is a full snapshot, and the last one
+            // carries every refresh before it. A provider that does not answer
+            // must not cost the others their refresh.
+            let mut result: Option<Result<crate::tui::models::ServerBackendStateView, String>> =
+                None;
+            let mut any_ok = false;
+            for provider_id in providers {
+                match Self::refresh_server_backend_models(&server_url, &provider_id).await {
+                    Ok(state) => {
+                        any_ok = true;
+                        result = Some(Ok(state));
+                    }
+                    Err(error) => {
+                        if result.is_none() {
+                            result = Some(Err(error));
+                        }
+                    }
+                }
+            }
+            // A server too old for /api/backend/refresh-models, or one whose
+            // providers all refused: fall back to the plain snapshot, exactly
+            // as a reconnect did before, rather than keeping a cache that
+            // describes the process that no longer exists.
+            if !any_ok {
+                result = Some(Self::fetch_server_backend_state_async(&server_url).await);
+            }
+            if let Some(result) = result {
+                let _ = tx.send(result);
+            }
+        });
     }
 
     /// A turn that cannot go out because the server is restarting: it waits in
@@ -408,6 +626,7 @@ mod tests {
                 ("server-restarting-hold", true),
                 ("server-turn-cut", true),
                 ("server-back", true),
+                ("server-subagent-turn-cut", false),
             ] {
                 let secs = "4";
                 let text = i18n::t(&lang, key, &[("secs", &secs)]).to_string();
@@ -420,5 +639,337 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn subagent<'a>(
+        app: &'a mut App,
+        id: &str,
+        parent: &str,
+    ) -> &'a mut session_state::TuiSessionState {
+        let mut s = session_state::TuiSessionState::new(id.to_string());
+        s.is_subagent = true;
+        s.parent_session_id = Some(parent.to_string());
+        s.sub_agent_turn_active = true;
+        s.is_agent_running = true;
+        s.spawned_at = Some(std::time::Instant::now());
+        app.sessions.insert(id.to_string(), s);
+        app.sessions.get_mut(id).unwrap()
+    }
+
+    /// Encargo 270 (1): the server came back as a NEW process, so every model
+    /// stream that was in flight through the relay died with the old one — and
+    /// a stream behind a front can hang forever instead of erroring, so no
+    /// turn-end event ever clears the member's flags. The member kept its
+    /// panel live, «Razonando…» with the counter running. At reconnect those
+    /// members are marked interrupted; the ones with local work in flight (a
+    /// tool running, an approval or a question waiting for the person) are
+    /// genuinely alive and are left alone.
+    #[tokio::test]
+    async fn reconnect_marks_the_orphaned_subagents_interrupted_and_spares_the_living() {
+        let mut app = server_mode_app();
+        let parent = app.active_session_id.clone().unwrap();
+
+        // The orphan: live flags, nothing running locally, nobody to wait for.
+        subagent(&mut app, "orphan", &parent);
+
+        // Genuinely alive: a local tool running.
+        {
+            let s = subagent(&mut app, "working", &parent);
+            s.messages.push(blazer_common::protocol::ChatMessage {
+                id: "m1".to_string(),
+                role: blazer_common::MessageRole::Assistant,
+                content: String::new(),
+                thinking: None,
+                tools: vec![blazer_common::protocol::ToolExecution {
+                    id: "t1".to_string(),
+                    tool_name: "bash".to_string(),
+                    args: serde_json::json!({"command": "make"}),
+                    status: blazer_common::protocol::ToolStatus::Running {
+                        percent: 0,
+                        elapsed_ms: 0,
+                    },
+                    result: None,
+                }],
+                attachments: vec![],
+                kind: None,
+                timestamp: chrono::Local::now().into(),
+            });
+        }
+
+        // Genuinely alive: waiting for the person's approval.
+        {
+            let s = subagent(&mut app, "waiting", &parent);
+            s.pending_approvals.push(crate::tui::models::PendingApproval {
+                id: "t2".to_string(),
+                tool_name: "bash".to_string(),
+                args: serde_json::json!({"command": "make"}),
+                risk_warning: None,
+                preview: None,
+                review_note: None,
+            });
+        }
+
+        app.apply_link_event(LinkEvent::Up {
+            down_for: Duration::from_secs(3),
+        });
+
+        let orphan = &app.sessions["orphan"];
+        assert!(
+            !orphan.sub_agent_turn_active && !orphan.is_agent_running,
+            "the orphaned member is marked interrupted"
+        );
+        assert!(
+            orphan.completed_at.is_some(),
+            "the counter freezes instead of running forever"
+        );
+        assert!(
+            !sub_agent_panel_is_live(orphan),
+            "the panel drops out of the live grid"
+        );
+        assert!(
+            orphan
+                .messages
+                .iter()
+                .any(|m| m.content.contains("reinició")),
+            "the member's transcript says why it stopped: {:?}",
+            orphan.messages.iter().map(|m| &m.content).collect::<Vec<_>>()
+        );
+
+        for id in ["working", "waiting"] {
+            let s = &app.sessions[id];
+            assert!(
+                s.sub_agent_turn_active && s.is_agent_running,
+                "{id} is genuinely alive and is left alone"
+            );
+            assert!(
+                sub_agent_panel_is_live(s),
+                "{id} keeps its live panel"
+            );
+            assert!(
+                !s.messages.iter().any(|m| m.content.contains("reinició")),
+                "{id} gets no cut notice"
+            );
+        }
+    }
+
+    /// Direct mode never talks to a server: a restart there marks nothing.
+    #[tokio::test]
+    async fn direct_mode_marks_no_subagent_on_reconnect() {
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("direct".into());
+        let parent = app.active_session_id.clone().unwrap();
+        subagent(&mut app, "orphan", &parent);
+
+        app.apply_link_event(LinkEvent::Up {
+            down_for: Duration::from_secs(3),
+        });
+
+        let s = &app.sessions["orphan"];
+        assert!(s.sub_agent_turn_active && s.is_agent_running);
+        assert!(sub_agent_panel_is_live(s));
+    }
+
+    /// A minimal HTTP server that answers canned JSON and records what came
+    /// in, so a test can see which endpoint the TUI actually called.
+    struct MockServer {
+        url: String,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl MockServer {
+        /// `routes` maps a request-line prefix to the JSON body to answer.
+        async fn start(routes: Vec<(&'static str, String)>) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded = requests.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut stream, _) = match listener.accept().await {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    };
+                    let recorded = recorded.clone();
+                    let routes = routes.clone();
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut buf = vec![0u8; 1 << 20];
+                        let mut read = 0;
+                        loop {
+                            let n = stream.read(&mut buf[read..]).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            read += n;
+                            if request_complete(&buf[..read]) {
+                                break;
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&buf[..read]).to_string();
+                        recorded.lock().unwrap().push(text.clone());
+                        let line = text.lines().next().unwrap_or("").to_string();
+                        let body = routes
+                            .iter()
+                            .find(|(prefix, _)| line.starts_with(prefix))
+                            .map(|(_, body)| body.clone())
+                            .unwrap_or_else(|| "{\"error\":\"not found\"}".to_string());
+                        let status = if body.contains("\"error\"") {
+                            "404 Not Found"
+                        } else {
+                            "200 OK"
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    });
+                }
+            });
+            Self {
+                url: format!("http://127.0.0.1:{port}"),
+                requests,
+            }
+        }
+
+        fn saw(&self, needle: &str) -> bool {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request.contains(needle))
+        }
+    }
+
+    /// Whether the buffer holds a whole HTTP request: headers complete and the
+    /// body's Content-Length bytes read.
+    fn request_complete(buf: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(buf);
+        let Some(head_end) = text.find("\r\n\r\n") else {
+            return false;
+        };
+        let head = &text[..head_end];
+        let content_length = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())?
+            })
+            .unwrap_or(0);
+        buf.len() >= head_end + 4 + content_length
+    }
+
+    /// The state a NEW server process answers before its background refresh
+    /// re-learns anything: the session model's per-model window is gone, and
+    /// only the flat figure is left — the window that was persisted for the
+    /// DEFAULT model (450k).
+    fn state_without_learned_windows() -> String {
+        serde_json::json!({
+            "activeProviderId": "P",
+            "activeProviderLabel": "P",
+            "activeModel": "default-model",
+            "providers": [{
+                "id": "P", "label": "P", "provider": "openai", "baseUrl": "http://p",
+                "activeModel": "default-model",
+                "models": ["default-model", "session-model"],
+                "contextSize": 450000,
+                "flatContextSize": 450000,
+                "source": "cloud",
+                "modelContextSizes": { "default-model": 450000 }
+            }]
+        })
+        .to_string()
+    }
+
+    /// The same state after the provider's /models was re-read: the session
+    /// model's real window (1M) is back in the per-model table.
+    fn state_with_learned_windows() -> String {
+        serde_json::json!({
+            "activeProviderId": "P",
+            "activeProviderLabel": "P",
+            "activeModel": "default-model",
+            "providers": [{
+                "id": "P", "label": "P", "provider": "openai", "baseUrl": "http://p",
+                "activeModel": "default-model",
+                "models": ["default-model", "session-model"],
+                "contextSize": 450000,
+                "flatContextSize": 450000,
+                "source": "cloud",
+                "modelContextSizes": { "default-model": 450000, "session-model": 1048576 }
+            }]
+        })
+        .to_string()
+    }
+
+    /// Encargo 270 (2): after a restart the plain GET /api/backend answers with
+    /// the new process's incomplete snapshot — the per-model context windows it
+    /// learned are gone until its background refresh re-learns them — and the
+    /// bar fell back to the flat figure, the DEFAULT model's window (450k),
+    /// while the session's model really has 1M. At reconnect the TUI must ask
+    /// the server to re-read the models of the provider the session runs on and
+    /// recompute the bar with the session's REAL model. Compaction is not
+    /// touched; only the figure is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconnect_relearns_the_session_models_window_instead_of_the_defaults() {
+        let mock = MockServer::start(vec![
+            ("GET /api/backend", state_without_learned_windows()),
+            (
+                "POST /api/backend/refresh-models",
+                state_with_learned_windows(),
+            ),
+        ])
+        .await;
+        let mut app = server_mode_app();
+        app.connection_snapshot.server_url = Some(mock.url.clone());
+        // The session runs on its own model, not the server's default.
+        {
+            let s = app.active_session_mut().unwrap();
+            s.provider_id = Some("P".to_string());
+            s.model = Some("session-model".to_string());
+        }
+        // What the TUI held before the restart: the learned windows were there.
+        let before: crate::tui::models::ServerBackendStateView =
+            serde_json::from_str(&state_with_learned_windows()).unwrap();
+        app.update_server_backend_cache(before);
+        assert_eq!(
+            app.resolved_max_context_tokens(),
+            1_048_576,
+            "before the restart the bar reads the session model's real window"
+        );
+
+        // The channel the run loop would drain; the test drains it here.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.backend_refresh_tx = Some(tx);
+
+        app.apply_link_event(LinkEvent::Up {
+            down_for: Duration::from_secs(3),
+        });
+
+        let result = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+            .await
+            .expect("the reconnect refresh answers")
+            .expect("the channel delivers a result");
+        match result {
+            Ok(state) => app.update_server_backend_cache(state),
+            Err(error) => panic!("the reconnect refresh failed: {error}"),
+        }
+
+        assert!(
+            mock.saw("POST /api/backend/refresh-models"),
+            "the reconnect asks the server to re-read the session provider's models, not just the plain snapshot; saw: {:?}",
+            mock.requests.lock().unwrap()
+        );
+        assert!(
+            mock.saw("\"providerId\":\"P\"") || mock.saw("\"providerId\": \"P\""),
+            "the refresh names the SESSION's provider; saw: {:?}",
+            mock.requests.lock().unwrap()
+        );
+        assert_eq!(
+            app.resolved_max_context_tokens(),
+            1_048_576,
+            "the bar is recomputed with the session model's REAL window, not the default model's 450k"
+        );
     }
 }

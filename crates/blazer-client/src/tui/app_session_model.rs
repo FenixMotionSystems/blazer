@@ -348,8 +348,13 @@ impl App {
 
     /// `/provider <id>` in direct mode: the provider belongs to this session,
     /// not to `client.toml`. When the catalogue knows a default model for it,
-    /// that is what the session starts on.
-    pub(super) fn set_direct_session_provider(&mut self, provider: &str) -> String {
+    /// that is what the session starts on. `Ok` is the notice to say, `Err`
+    /// the refusal — the picker flow tells them apart to hold back only the
+    /// success (encargo 270, 4).
+    pub(super) fn set_direct_session_provider(
+        &mut self,
+        provider: &str,
+    ) -> Result<String, String> {
         let provider = provider.trim();
         let model = if provider.eq_ignore_ascii_case("chatgpt") {
             Some(blazer_common::chatgpt_oauth::DEFAULT_SUBSCRIPTION_MODEL.to_string())
@@ -365,14 +370,14 @@ impl App {
                 self.persist_focused_session_pair();
                 let (model, _) = self.session_model_pair();
                 let model = model.unwrap_or_else(|| "—".into());
-                i18n::t(
+                Ok(i18n::t(
                     &self.lang,
                     "provider-active-session",
                     &[("provider", &provider), ("model", &model)],
                 )
-                .to_string()
+                .to_string())
             }
-            Err(error) => error,
+            Err(error) => Err(error),
         }
     }
 }

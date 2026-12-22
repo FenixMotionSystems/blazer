@@ -367,6 +367,11 @@ impl Agent {
         // the model.
         let mut review_note: Option<String> = None;
         let mut review_refusal: Option<String> = None;
+        // Encargo 270 (3) — set when the question exists because the decision
+        // model did not answer: the card says that and drops the level's
+        // danger warning, which would blame the action for the reviewer's
+        // silence.
+        let mut reviewer_silent = false;
         if self.is_subagent {
             // The person's own `allow` rules vouch for a child too (lote 87,
             // tarea 3): a connector is not on the child's list, so a rule that
@@ -410,7 +415,7 @@ impl Agent {
                             );
                             return ToolGate::refused_with_detail(format!("Error: {reason}"));
                         }
-                        crate::reviewer::ReviewOutcome::AskPerson => {
+                        crate::reviewer::ReviewOutcome::AskPerson { .. } => {
                             // Only reached when the reviewer is absent, failed,
                             // or escalated after too many blocks. A child has
                             // nobody to escalate to: refused, on the child.
@@ -486,7 +491,7 @@ impl Agent {
                             return ToolGate::refused_with_detail(format!("Error: {reason}"));
                         }
                     }
-                    crate::reviewer::ReviewOutcome::AskPerson => {
+                    crate::reviewer::ReviewOutcome::AskPerson { cause } => {
                         // A child has nobody to escalate to: a reviewer that does
                         // not answer fails closed on the CHILD, with a reason it
                         // can act on, never on the person.
@@ -494,6 +499,13 @@ impl Agent {
                             let refusal = super::subagent_policy::Refusal::ReviewerUnavailable;
                             self.report_refusal_to_coordinator(name, arguments, &refusal);
                             return ToolGate::refused(refusal.reason().to_string());
+                        }
+                        if cause == crate::reviewer::AskPersonCause::ReviewerSilent {
+                            // The question exists because the decision model did
+                            // not answer, not because the action is dangerous:
+                            // the card says that (encargo 270, 3).
+                            reviewer_silent = true;
+                            review_note = Some(crate::reviewer::reviewer_silent_note());
                         }
                         Some(crate::tools::Decision::Ask)
                     }
@@ -503,13 +515,20 @@ impl Agent {
         };
         // Lote 232 — the card's sentence is this order's when a rule has words
         // of its own for it (inline code, a program started from elsewhere), and
-        // the level's generic text otherwise.
-        let risk_warning = match &level {
-            Some(level) => crate::tools::risk_warning_for(
-                level.clone(),
-                shell_text(tool_type, &tool_request_args),
-            ),
-            None => None,
+        // the level's generic text otherwise. When the question exists because
+        // the decision model stayed silent, the level's danger warning would
+        // blame the action for the reviewer's silence: the note says why
+        // instead (encargo 270, 3).
+        let risk_warning = if reviewer_silent {
+            None
+        } else {
+            match &level {
+                Some(level) => crate::tools::risk_warning_for(
+                    level.clone(),
+                    shell_text(tool_type, &tool_request_args),
+                ),
+                None => None,
+            }
         };
         let critical_shell = shell_level == Some(crate::tools::RiskLevel::Critical);
         // Decision of 13-12 (tanda A5): an env_request only asks when there is
