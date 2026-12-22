@@ -534,7 +534,8 @@ impl Ledger {
     /// Everything from `start_day` (`2026-10-01`) up to now, oldest first,
     /// reading only the month files that can hold it. The cutoff compares the
     /// timestamp's UTC date; screens that use a local zone should read a wide
-    /// enough range and filter with [`entries_in_local_period`].
+    /// enough range and filter with [`entries_in_local_period`], or pass the
+    /// UTC second their window opens at (`2026-11-30T23:00:00`).
     pub fn read_since(&self, start_day: &str) -> Vec<LedgerEntry> {
         if start_day == "0000-00-00" {
             return self.read_all();
@@ -552,12 +553,24 @@ impl Ledger {
         months.sort();
         months.dedup();
         for month in months {
-            out.extend(self.read_month_cached(&month).iter().cloned());
+            // Filtered before the copy: a month can hold thousands of calls and
+            // the window may want the last few.
+            out.extend(
+                self.read_month_cached(&month)
+                    .iter()
+                    .filter(|e| is_since(&e.ts, start_day))
+                    .cloned(),
+            );
         }
-        out.retain(|e| e.ts.get(..10).is_some_and(|day| day >= start_day));
         out.sort_by(|a, b| a.ts.cmp(&b.ts));
         out
     }
+}
+
+/// Whether a ledger timestamp is at or after `start`, a UTC day or a UTC
+/// second written the way the ledger writes them.
+pub fn is_since(ts: &str, start: &str) -> bool {
+    ts.get(..start.len()).is_some_and(|at| at >= start)
 }
 
 /// `2026-08-17` → `["2026-08", "2026-09", "2026-10"]` (as of today).

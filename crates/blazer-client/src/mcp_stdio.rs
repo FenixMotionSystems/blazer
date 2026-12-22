@@ -650,7 +650,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "agent_list",
-            "description": "List every live and recent headless agent, one short line each: name, state, provider and model, spend, context used (with the model's window), what it is doing now, when it started and last moved, and the first line of where it ended. The whole report is not here: it comes with the stop from agent_wait, or in agent_read. Also says what the day has cost (spend_today_usd, null when the ledger could not be read, and spend_today_unpriced for the calls nobody could price) and `now` (UTC, the clock every ts uses).",
+            "description": "List every live and recent headless agent, one short line each: name, state, provider and model, spend, context used (with the model's window), what it is doing now, when it started and last moved, and the first line of where it ended. The whole report is not here: it comes with the stop from agent_wait, or in agent_read. Also says what the day has cost — the LOCAL day of the machine the host runs on, not the UTC day the timestamps are stamped in (spend_today_usd, null when the ledger could not be read, and spend_today_unpriced for the calls nobody could price) — and `now` (UTC, the clock every ts uses).",
             "inputSchema": {"type": "object", "properties": {}}
         }),
         json!({
@@ -813,7 +813,8 @@ fn read_page(mut events: Vec<TraceRecord>, since: Option<u64>, limit: usize) -> 
 /// caller that reads `null` there knows the ledger could not be read, which is
 /// not the same as a day that cost nothing. `spend_today_unpriced` counts the
 /// calls nobody could price — they are not in the total, so a nonzero count
-/// means the real figure is higher.
+/// means the real figure is higher. The day is the LOCAL one of the machine
+/// the host runs on (encargo 277), not the UTC day the timestamps use.
 ///
 /// Each agent is one short line, never its report: five agents carrying their
 /// whole reports answered 122 KB, more than a tool call can hold (18-11). The
