@@ -40,6 +40,27 @@ export function goesToTheServerWhileWorking(delivery: InjectionDelivery): boolea
   return delivery !== 'queue';
 }
 
+/**
+ * Whether the row's «send now» still has something to send.
+ *
+ * While the agent works, only Enter's queue can be hurried: «ya» and the
+ * redirect already left for the server's injection box, so there is nothing
+ * left to send. When nothing runs, the message never left this tab and can
+ * still go out as a new turn of its own.
+ */
+export function canSendNow(item: QueuedMessage, running: boolean): boolean {
+  return running ? item.delivery === 'queue' : true;
+}
+
+/**
+ * A queue with a message being edited never goes out: a half-written message
+ * must not leave mid-edit. The server holds its own copy the same way (the
+ * lock the web sends when an edit starts).
+ */
+export function heldByEdit(messages: QueuedMessage[]): boolean {
+  return messages.some((m) => m.editing === true);
+}
+
 export function enqueue(queues: Record<string, QueuedMessage[]>, sessionId: string, message: QueuedMessage): void {
   // Read back through `queues`, not the `??=` expression: with a Svelte $state
   // record that expression is the raw array, and pushing to it updates nothing

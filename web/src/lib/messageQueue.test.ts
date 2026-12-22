@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { enqueue, takeDelivered, takeById, takeAll, mergeForResend, goesToTheServerWhileWorking, type QueuedMessage } from './messageQueue';
+import { enqueue, takeDelivered, takeById, takeAll, mergeForResend, goesToTheServerWhileWorking, canSendNow, heldByEdit, type QueuedMessage } from './messageQueue';
 
 function item(id: string, content: string, extra: Partial<QueuedMessage> = {}): QueuedMessage {
   return { id, content, attachments: [], delivery: 'queue', timestamp: '2026-10-22T17:35:00Z', ...extra };
@@ -63,5 +63,31 @@ describe('what goes to the server while the agent works', () => {
   test('«ya» and the redirect go to the running agent', () => {
     expect(goesToTheServerWhileWorking('now')).toBe(true);
     expect(goesToTheServerWhileWorking('steer')).toBe(true);
+  });
+});
+
+// Encargo 267: la fila rediseñada ofrece «enviar ahora» solo cuando queda algo
+// que enviar, y una edición en curso retiene la cola entera.
+describe('when «send now» has something left to send', () => {
+  test('while the agent works, only the end-of-turn queue can be hurried', () => {
+    expect(canSendNow(item('a', 'luego', { delivery: 'queue' }), true)).toBe(true);
+    expect(canSendNow(item('b', 'ya', { delivery: 'now' }), true)).toBe(false);
+    expect(canSendNow(item('c', 'rumbo', { delivery: 'steer' }), true)).toBe(false);
+  });
+
+  test('with nothing running, a pinned message never left this tab and can go out', () => {
+    expect(canSendNow(item('a', 'luego', { delivery: 'queue' }), false)).toBe(true);
+    expect(canSendNow(item('b', 'ya', { delivery: 'now' }), false)).toBe(true);
+  });
+});
+
+describe('an edit in progress holds the queue back', () => {
+  test('any message being edited keeps the rest from going out', () => {
+    expect(heldByEdit([item('a', 'uno'), item('b', 'dos', { editing: true })])).toBe(true);
+  });
+
+  test('a queue with no edit in progress is free to go', () => {
+    expect(heldByEdit([item('a', 'uno'), item('b', 'dos')])).toBe(false);
+    expect(heldByEdit([])).toBe(false);
   });
 });
