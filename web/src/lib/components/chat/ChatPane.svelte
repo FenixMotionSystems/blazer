@@ -12,6 +12,8 @@
   import SkillProposal from './SkillProposal.svelte';
   import CodeRunModal from './CodeRunModal.svelte';
   import BtwPanel from './BtwPanel.svelte';
+  import SelectionActions from './SelectionActions.svelte';
+  import { formatQuote } from '$lib/chat/quotes';
   import { codeRunner } from '$lib/codeRunner.svelte';
   import { extractRunnableBlocks, type RunnableLang } from '$lib/codeRunner';
   
@@ -69,6 +71,24 @@
   // `/btw` came with (empty when it came alone). Nothing of it is stored: the
   // panel IS the margin, and closing it takes the margin with it.
   let asideQuestion = $state<string | null>(null);
+  /** Text the margin's draft starts with, unsent (encargo 268): a selection
+   *  offered as «Pregunta aparte» waits here with the cursor ready. */
+  let asidePrefill = $state('');
+  /** The composer of this pane, so the floating button can hand it a quote. */
+  let composer = $state<{ addQuote: (text: string) => boolean } | null>(null);
+
+  /** «Citar» on a selection: the quote block appears in this pane's composer. */
+  function quoteSelection(text: string) {
+    composer?.addQuote(text);
+  }
+
+  /** «Pregunta aparte» on a selection: the margin opens with the quote already
+   *  in its draft and the cursor ready — the panel that already exists, not a
+   *  new mechanism. */
+  function asideSelection(text: string) {
+    asidePrefill = `${formatQuote(text)}\n\n`;
+    asideQuestion = '';
+  }
 
   const copy = $derived(copyFor(app.locale));
 
@@ -184,6 +204,7 @@
   {#if slashCommands}<SkillProposal /><AgentQuestion /><QueuedMessages />{/if}
   <slot name="dock"></slot>
   <ChatInput
+    bind:this={composer}
     showAttachments={showAttachments}
     showTools={showTools}
     slashCommands={slashCommands}
@@ -203,13 +224,28 @@
           // The pane owns the panel; `onaside` is only the notification a
           // parent may want (a view that has its own place for it).
           onaside?.(question);
+          asidePrefill = '';
           asideQuestion = question;
         }
       : undefined} />
   </div>
+  <!-- Encargo 268: «Citar / Pregunta aparte» over a selection in a reply. Chat
+       and Coder share this pane and its message list, so both get it here. -->
+  <SelectionActions
+    container={msgsContainer}
+    onquote={quoteSelection}
+    onaside={asideSelection}
+  />
   <CodeRunModal />
   {#if asideQuestion !== null}
-    <BtwPanel question={asideQuestion} onclose={() => (asideQuestion = null)} />
+    <BtwPanel
+      question={asideQuestion}
+      prefill={asidePrefill}
+      onclose={() => {
+        asideQuestion = null;
+        asidePrefill = '';
+      }}
+    />
   {/if}
 </div>
 
