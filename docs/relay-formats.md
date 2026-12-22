@@ -121,9 +121,14 @@ Refused with an error that names the feature (never dropped silently):
   `input_image` without a `data:` URL (the relay does not fetch URLs; a
   Responses one degrades to a text note, an Anthropic one is a 400).
 - `input_file` content parts.
+- `stop_sequences` (Anthropic) and a `text.format` other than `text`
+  (Responses).
 
 Known limitations, accepted and logged rather than refused:
 
+- **Images inside a tool result** go to the model in a user message right after
+  the results. Any other non-text block there is replaced by a note the model
+  can read.
 - **Signatures on streaming Anthropic answers.** Thinking text streams as
   `thinking_delta`; a `signature_delta` is only sent while its thinking block
   is still open (typically thinking-only turns). On aggregated answers
@@ -145,9 +150,10 @@ Known limitations, accepted and logged rather than refused:
 
 ## Ledger and sessions
 
-Calls run through the same booking path as `/v1/chat/completions`. The
-Anthropic and Responses formats carry no conversation id of their own, so a
-call is booked in the spending ledger and takes part in per-conversation
-turn-taking only when the request also names Blazer's optional fields
-(`blazer_session_id`, `blazer_call_kind`, `blazer_session_parent`,
-`blazer_turn_state`). Disconnect cancellation works for every call regardless.
+Calls run through the same booking path as `/v1/chat/completions`, under the
+account of the credential. These formats carry no conversation id of their own,
+so a call is booked as `api:/v1/messages` or `api:/v1/responses`. Naming
+Blazer's optional fields (`blazer_session_id`, `blazer_call_kind`,
+`blazer_session_parent`, `blazer_turn_state`) books it under that conversation
+and makes it take part in its turn-taking. Disconnect cancellation works for
+every call regardless.

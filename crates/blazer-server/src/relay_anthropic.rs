@@ -202,6 +202,7 @@ fn relay_request(request: MessagesRequest) -> RelayCallRequest {
         model: request.model,
         session_id: request.session_id,
         session_parent: request.session_parent,
+        book_as: Some("api:/v1/messages"),
         call_kind: request.call_kind,
         turn_state: turn_state_cell_for(request.turn_state_token.as_deref()),
         input: ChatInput {
@@ -228,10 +229,18 @@ fn relay_request(request: MessagesRequest) -> RelayCallRequest {
 ///
 /// `Err` carries the sentence the refusal speaks, and it always NAMES what
 /// could not be translated: nothing is dropped silently. Keys this format
-/// does not declare (`metadata`, `stop_sequences`, …) are accepted and
+/// does not declare (`metadata`, `thinking`, …) are accepted and
 /// ignored — they are Anthropic's, not the provider's, so they never travel
 /// upstream.
 fn translate(body: &Value) -> Result<MessagesRequest, String> {
+    // Ignored, the answer would run past where the caller asked it to stop.
+    if body
+        .get("stop_sequences")
+        .and_then(Value::as_array)
+        .is_some_and(|stops| !stops.is_empty())
+    {
+        return Err("`stop_sequences` cannot be relayed: leave it out".to_string());
+    }
     Ok(MessagesRequest {
         model: text_field(body, "model"),
         system: translate_system(body.get("system"))?,
@@ -351,6 +360,27 @@ fn flush_user_text(
     text_parts.clear();
 }
 
+/// A base64 image block as an attachment.
+fn inline_image(block: &Value, position: usize) -> Result<ImageAttachment, String> {
+    let source = block.get("source").cloned().unwrap_or(Value::Null);
+    let field = |name: &str| source.get(name).and_then(Value::as_str);
+    let source_type = field("type").unwrap_or_default();
+    if source_type != "base64" {
+        return Err(format!(
+            "message {position}: image source type '{source_type}' cannot be relayed: only base64 inline images are accepted (the relay does not fetch URLs)"
+        ));
+    }
+    let media_type = field("media_type").unwrap_or("image/png");
+    let data = field("data").unwrap_or_default();
+    if data.is_empty() {
+        return Err(format!("message {position}: image block carries no data"));
+    }
+    Ok(ImageAttachment {
+        path: format!("data:{media_type};base64,{data}"),
+        mime_type: media_type.to_string(),
+    })
+}
+
 fn translate_blocks(
     role: &str,
     blocks: &[Value],
@@ -359,6 +389,9 @@ fn translate_blocks(
 ) -> Result<(), String> {
     let mut text_parts: Vec<String> = Vec::new();
     let mut images: Vec<ImageAttachment> = Vec::new();
+    // A tool result is text on this side, so its images go in one user turn
+    // after ALL the results: between two of them it would break the pairing.
+    let mut result_images: Vec<ImageAttachment> = Vec::new();
     let mut calls: Vec<NativeToolCall> = Vec::new();
     let mut thinking: Vec<SignedThinkingBlock> = Vec::new();
 
@@ -373,33 +406,7 @@ fn translate_blocks(
                     text_parts.push(text.to_string());
                 }
             }
-            ("user", "image") => {
-                let source = block.get("source").cloned().unwrap_or(Value::Null);
-                let source_type = source
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if source_type != "base64" {
-                    return Err(format!(
-                        "message {position}: image source type '{source_type}' cannot be relayed: only base64 inline images are accepted (the relay does not fetch URLs)"
-                    ));
-                }
-                let media_type = source
-                    .get("media_type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("image/png");
-                let data = source
-                    .get("data")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if data.is_empty() {
-                    return Err(format!("message {position}: image block carries no data"));
-                }
-                images.push(ImageAttachment {
-                    path: format!("data:{media_type};base64,{data}"),
-                    mime_type: media_type.to_string(),
-                });
-            }
+            ("user", "image") => images.push(inline_image(block, position)?),
             ("assistant", "tool_use") => {
                 let name = block
                     .get("name")
@@ -421,9 +428,8 @@ fn translate_blocks(
                 });
             }
             ("user", "tool_result") => {
-                // A result answers the call before it: whatever text came
-                // first goes out as its own turn first.
-                flush_user_text(&mut text_parts, &mut images, turns);
+                // A result answers the call before it, so nothing may come in
+                // between: the text of this message waits for all of them.
                 let content = match block.get("content") {
                     None | Some(Value::Null) => String::new(),
                     Some(Value::String(text)) => text.clone(),
@@ -442,9 +448,15 @@ fn translate_blocks(
                                         texts.push(text.to_string());
                                     }
                                 }
-                                other => warn!(
-                                    "anthropic relay: tool_result block type '{other}' is not sent upstream (documented limitation)"
-                                ),
+                                "image" => {
+                                    result_images.push(inline_image(part, position)?);
+                                    texts.push("[image: see the message after the tool results]".to_string());
+                                }
+                                // Said to the model, not only to the log: it
+                                // must not believe it has read it.
+                                other => texts.push(format!(
+                                    "[a '{other}' block was here; it could not be relayed]"
+                                )),
                             }
                         }
                         texts.join("\n")
@@ -518,7 +530,8 @@ fn translate_blocks(
         }
         turns.push(message);
     } else {
-        flush_user_text(&mut text_parts, &mut images, turns);
+        result_images.append(&mut images);
+        flush_user_text(&mut text_parts, &mut result_images, turns);
     }
     Ok(())
 }
@@ -1251,6 +1264,35 @@ async fn aggregate_response(call: RelayCall, model: Option<String>) -> Response 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_results_image_and_text_wait_for_every_result() {
+        let request = translate(&json!({"model": "p/m", "messages": [
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "a", "name": "read", "input": {}},
+                {"type": "tool_use", "id": "b", "name": "read", "input": {}}]},
+            {"role": "user", "content": [
+                {"type": "text", "text": "mira"},
+                {"type": "tool_result", "tool_use_id": "a", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}]},
+                {"type": "tool_result", "tool_use_id": "b", "content": [{"type": "document"}]}]}
+        ]}))
+        .unwrap();
+        let roles: Vec<&str> = request.messages.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["assistant", "tool", "tool", "user"]);
+        assert!(request.messages[1].content.contains("image"), "the model is told");
+        assert!(request.messages[2].content.contains("'document'"), "and told what is missing");
+        let last = format!("{:?}", request.messages[3]);
+        assert!(last.contains("mira") && last.contains("data:image/png;base64,QUJD"), "{last}");
+    }
+
+    #[test]
+    fn stop_sequences_are_refused_by_name() {
+        let body = |stops: Value| json!({"model": "p/m", "messages": [], "stop_sequences": stops});
+        let error = translate(&body(json!(["FIN"]))).err().expect("refused");
+        assert!(error.contains("stop_sequences"), "{error}");
+        assert!(translate(&body(json!([]))).is_ok(), "an empty list asks for nothing");
+    }
     use crate::relay_test_support::{error_response, sse_response, spawn_upstream, TestServer};
     use axum::body::to_bytes;
     use axum::http::{HeaderValue, Request};

@@ -144,6 +144,7 @@ fn relay_request(request: ResponsesRequest) -> RelayCallRequest {
         model: request.model,
         session_id: request.session_id,
         session_parent: request.session_parent,
+        book_as: Some("api:/v1/responses"),
         call_kind: request.call_kind,
         turn_state: turn_state_cell_for(request.turn_state_token.as_deref()),
         input: ChatInput {
@@ -217,6 +218,16 @@ fn translate(body: &Value) -> Result<ResponsesRequest, String> {
         );
     }
 
+    // A caller that asked for JSON parses the answer as JSON: say no instead of
+    // sending back prose.
+    if let Some(kind) = body
+        .pointer("/text/format/type")
+        .and_then(Value::as_str)
+        .filter(|kind| *kind != "text")
+    {
+        return Err(format!("text.format '{kind}' cannot be relayed: only 'text' is accepted"));
+    }
+
     let mut system_parts: Vec<String> = Vec::new();
     if let Some(instructions) = body.get("instructions").and_then(Value::as_str) {
         if !instructions.trim().is_empty() {
@@ -269,6 +280,17 @@ fn text_field(body: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// What the model reads where an image could not travel.
+const IMAGE_NOT_SENT: &str =
+    "[image attached, but not inline (data:image/…;base64,…): it was not sent to the model]";
+
+/// The images tool results carried, as one user turn after all of them.
+fn flush_result_images(images: &mut Vec<ImageAttachment>, turns: &mut Vec<ChatMessage>) {
+    if !images.is_empty() {
+        turns.push(ChatMessage::with_images("user", "", std::mem::take(images)));
+    }
+}
+
 fn translate_input(
     input: Option<&Value>,
     system_parts: &mut Vec<String>,
@@ -280,8 +302,12 @@ fn translate_input(
             let mut turns: Vec<ChatMessage> = Vec::new();
             let mut pending = PendingReasoning::default();
             let mut pending_calls: Vec<NativeToolCall> = Vec::new();
+            let mut result_images: Vec<ImageAttachment> = Vec::new();
             for (position, item) in items.iter().enumerate() {
                 let kind = item.get("type").and_then(Value::as_str);
+                if kind != Some("function_call_output") {
+                    flush_result_images(&mut result_images, &mut turns);
+                }
                 match kind {
                     // The bare {role, content} form is what this relay's own
                     // provider client builds, so it is accepted beside the
@@ -345,9 +371,20 @@ fn translate_input(
                                                 texts.push(text.to_string());
                                             }
                                         }
-                                        other => warn!(
-                                            "responses relay: function_call_output part type '{other}' is not sent upstream (documented limitation)"
-                                        ),
+                                        "input_image" => match part
+                                            .get("image_url")
+                                            .and_then(Value::as_str)
+                                            .and_then(inline_image)
+                                        {
+                                            Some(image) => {
+                                                result_images.push(image);
+                                                texts.push("[image: see the message after the tool results]".to_string());
+                                            }
+                                            None => texts.push(IMAGE_NOT_SENT.to_string()),
+                                        },
+                                        other => texts.push(format!(
+                                            "[a '{other}' part was here; it could not be relayed]"
+                                        )),
                                     }
                                 }
                                 texts.join("\n")
@@ -400,6 +437,7 @@ fn translate_input(
                     }
                 }
             }
+            flush_result_images(&mut result_images, &mut turns);
             flush_calls(&mut pending_calls, &mut pending, &mut turns);
             // Reasoning that arrived after its turn (this relay's own output
             // can put it there): it attaches to the last assistant turn.
@@ -472,8 +510,7 @@ fn translate_message_item(
                         match inline_image(url) {
                             Some(attachment) => images.push(attachment),
                             None => text_parts.push(
-                                "[image attached, but not inline (data:image/…;base64,…): it was not sent to the model]"
-                                    .to_string(),
+                                IMAGE_NOT_SENT.to_string(),
                             ),
                         }
                     }
@@ -765,6 +802,11 @@ impl StreamState {
         let mut frames = Vec::new();
         if !self.message_open {
             self.message_open = true;
+            // Text after a tool call is another message, not the first again.
+            if !self.message_text.is_empty() {
+                self.message_text.clear();
+                self.message_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
+            }
             self.message_index = self.next_index;
             self.next_index += 1;
             frames.push(frame(
@@ -1367,6 +1409,43 @@ fn gathered_state(gathered: &Gathered) -> StreamState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_function_outputs_image_goes_after_every_output() {
+        let request = translate(&json!({"model": "p/m", "input": [
+            {"type": "function_call", "call_id": "a", "name": "ver", "arguments": "{}"},
+            {"type": "function_call", "call_id": "b", "name": "ver", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "a", "output": [
+                {"type": "input_image", "image_url": "data:image/png;base64,QUJD"}]},
+            {"type": "function_call_output", "call_id": "b", "output": "ok"},
+            {"type": "message", "role": "user", "content": "sigue"}
+        ]}))
+        .unwrap();
+        let roles: Vec<&str> = request.messages.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["assistant", "tool", "tool", "user", "user"]);
+        let image = format!("{:?}", request.messages[3]);
+        assert!(image.contains("data:image/png;base64,QUJD"), "{image}");
+    }
+
+    #[test]
+    fn a_json_format_is_refused_by_name() {
+        let body = |kind: &str| json!({"model": "p/m", "input": "x", "text": {"format": {"type": kind}}});
+        let error = translate(&body("json_schema")).err().expect("refused");
+        assert!(error.contains("json_schema"), "{error}");
+        assert!(translate(&body("text")).is_ok());
+    }
+
+    #[test]
+    fn text_after_a_tool_call_is_a_new_message() {
+        let mut state = StreamState::new();
+        state.deliver_text("uno");
+        state.close_message();
+        state.deliver_text("dos");
+        state.close_message();
+        assert_eq!(state.items.len(), 2);
+        assert_eq!(state.items[1]["content"][0]["text"], json!("dos"), "not «unodos»");
+        assert_ne!(state.items[0]["id"], state.items[1]["id"]);
+    }
     use crate::relay_test_support::{error_response, sse_response, spawn_upstream, TestServer};
     use axum::body::to_bytes;
     use axum::http::HeaderValue;

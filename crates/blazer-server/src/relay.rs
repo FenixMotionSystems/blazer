@@ -703,6 +703,7 @@ pub async fn relay_chat_completions(
             model: request.model,
             session_id,
             session_parent,
+            book_as: None,
             call_kind: slot_kind,
             turn_state,
             input: ChatInput {
@@ -792,10 +793,15 @@ pub(crate) struct RelayCallRequest {
     pub provider_id: Option<String>,
     pub model: Option<String>,
     /// The conversation this call belongs to, when the caller names one.
-    /// Without it nothing is booked in the ledger and the call displaces
-    /// nothing: it is cancelled only by its own surface leaving.
+    /// Without it the call displaces nothing: it is cancelled only by its own
+    /// surface leaving. How it is booked then is `book_as`'s business.
     pub session_id: Option<String>,
     pub session_parent: Option<String>,
+    /// The name the ledger books a call under when it names no conversation.
+    /// Clients of the other formats never do, and their spending has to show.
+    /// It is only a label: it takes no part in turn-taking, or two parallel
+    /// calls of one client would cancel each other.
+    pub book_as: Option<&'static str>,
     pub call_kind: CallKind,
     /// The cell the turn's sticky-routing token lives in, seeded with whatever
     /// the caller already holds.
@@ -883,7 +889,7 @@ pub(crate) async fn run_relay_call(
     let payer = crate::api_auth::user_name_with_api_key(&state.accounts, headers).await;
     let rx = booked_stream(
         rx,
-        request.session_id,
+        booking_name(request.session_id, request.book_as),
         request.session_parent,
         payer,
         resolved.provider,
@@ -895,6 +901,11 @@ pub(crate) async fn run_relay_call(
         turn,
         turn_state: request.turn_state,
     })
+}
+
+/// What a call is booked under: its conversation, or else its format's label.
+fn booking_name(session_id: Option<String>, book_as: Option<&str>) -> Option<String> {
+    session_id.or_else(|| book_as.map(str::to_string))
 }
 
 /// Resolve the route a request names without starting a call: for a format
@@ -2207,6 +2218,18 @@ fn tag_prefix_len(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A client of the other formats names no conversation; its spending is
+    /// booked under the format, and a named conversation always wins.
+    #[test]
+    fn a_call_without_a_conversation_is_booked_under_its_format() {
+        assert_eq!(
+            booking_name(None, Some("api:/v1/messages")).as_deref(),
+            Some("api:/v1/messages")
+        );
+        assert_eq!(booking_name(Some("s".into()), Some("api")).as_deref(), Some("s"));
+        assert_eq!(booking_name(None, None), None, "the chat wire is unchanged");
+    }
     use blazer_common::llm::NativeToolCall;
     use std::sync::atomic::AtomicUsize;
 
