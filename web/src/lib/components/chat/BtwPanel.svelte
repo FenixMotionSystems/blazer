@@ -17,10 +17,16 @@
 
   let {
     question = '',
+    prefill = '',
     onclose,
   }: {
     /** The question that came with `/btw`, when it came with one. */
     question?: string;
+    /** Text to start the draft with, unsent (encargo 268): a selection offered
+     *  as «Pregunta aparte» lands here with the cursor ready, and the person
+     *  writes the question under it. Unlike `question`, it is never asked on
+     *  its own. */
+    prefill?: string;
     onclose: () => void;
   } = $props();
 
@@ -29,7 +35,7 @@
   const canAsk = $derived(parentId.trim().length > 0);
 
   let turns = $state<AsideTurn[]>([]);
-  let draft = $state(question);
+  let draft = $state(question || prefill);
   let busy = $state(false);
   /** What the model has written so far: the bubble grows as it arrives. */
   let streaming = $state('');
@@ -38,8 +44,14 @@
   let inputEl = $state<HTMLTextAreaElement | null>(null);
 
   onMount(() => {
-    if (question.trim()) void ask();
-    else inputEl?.focus();
+    if (question.trim()) {
+      void ask();
+      return;
+    }
+    // A prefill waits to be asked: the cursor goes to the end, ready for the
+    // question the person came to write.
+    inputEl?.focus();
+    if (inputEl && draft) inputEl.setSelectionRange(draft.length, draft.length);
   });
 
   $effect(() => {

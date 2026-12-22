@@ -48,6 +48,7 @@
   } from '$lib/voiceNote';
   import { DictationJob, insertDictated, toBase64 } from '$lib/dictation';
   import { pushToast } from '$lib/stores/toasts.svelte';
+  import { makeQuote, normalizeQuoteText, withQuotes, type QuoteBlock } from '$lib/chat/quotes';
 
   let {
     placeholder,
@@ -101,6 +102,11 @@
   const initialDraft = takeDraft(composerDrafts, draftKey);
   let text = $state(initialDraft.text);
   let pending: Attachment[] = $state(initialDraft.pending);
+  /** Selections waiting above the text (encargo 268). They are part of the
+   *  draft, so a chat switch carries them the way it carries the words. */
+  let quotes: QuoteBlock[] = $state(initialDraft.quotes);
+  /** The blocks shown folded (clamped to two lines) until clicked open. */
+  let expandedQuotes = $state<ReadonlySet<string>>(new Set());
   let taEl = $state<HTMLTextAreaElement | null>(null);
 
   // Runs when the open chat changes. The outgoing draft is saved here, not in a
@@ -116,18 +122,19 @@
       // A dictation already being heard goes on: its words land in the draft
       // of the chat it was said in.
       dictation = null;
-      storeDraft(composerDrafts, draftKey, { text, pending });
+      storeDraft(composerDrafts, draftKey, { text, pending, quotes });
       const next = takeDraft(composerDrafts, key);
       draftKey = key;
       text = next.text;
       pending = next.pending;
+      quotes = next.quotes;
       void tick().then(autoGrow);
     });
   });
   onDestroy(() => {
     disposed = true;
     releaseVoiceMic();
-    storeDraft(composerDrafts, draftKey, { text, pending });
+    storeDraft(composerDrafts, draftKey, { text, pending, quotes });
   });
 
   /** Applies a change to the attachments of the chat an upload started in. When
@@ -139,7 +146,7 @@
       return;
     }
     const saved = takeDraft(composerDrafts, key);
-    storeDraft(composerDrafts, key, { text: saved.text, pending: change(saved.pending) });
+    storeDraft(composerDrafts, key, { text: saved.text, pending: change(saved.pending), quotes: saved.quotes });
   }
   // The slash menu: it opens on "/" and narrows with the word being typed,
   // listing the orders this chat runs (never the TUI's, which it does not
@@ -371,6 +378,35 @@
   function removeAtt(i: number) {
     pending = pending.filter((_, idx) => idx !== i);
   }
+
+  // ── Citas (encargo 268): a selection from the transcript, offered by the
+  // pane's floating button, waits here as a block above the text. On send it
+  // leaves as `> …` lines before the message (see withQuotes), so the queue, an
+  // edit, a reload and a retry carry it the way they carry the words.
+
+  /** Adds a selection as a quote block. `false` when there is nothing to quote
+   *  or the same words are already waiting — quoting twice would send twice. */
+  export function addQuote(raw: string): boolean {
+    const text = normalizeQuoteText(raw);
+    if (!text) return false;
+    if (quotes.some((quote) => quote.text === text)) return false;
+    quotes = [...quotes, makeQuote(text)];
+    // The words are next: the box takes the focus so the person can type.
+    void tick().then(() => taEl?.focus());
+    return true;
+  }
+
+  function removeQuote(id: string) {
+    quotes = quotes.filter((quote) => quote.id !== id);
+  }
+
+  function toggleQuote(id: string) {
+    const next = new Set(expandedQuotes);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    expandedQuotes = next;
+  }
+
   function attachmentPreviewUrl(att: Attachment): string | undefined {
     if (att.previewUrl) return serverAssetUrl(att.previewUrl);
     // A session on the person's computer has no workspace here: the bytes came
@@ -759,7 +795,7 @@
     if (!open) {
       const saved = takeDraft(composerDrafts, take.key);
       const next = insertDictated(saved.text, take.at[0], take.at[1], said);
-      storeDraft(composerDrafts, take.key, { text: next.text, pending: saved.pending });
+      storeDraft(composerDrafts, take.key, { text: next.text, pending: saved.pending, quotes: saved.quotes });
       return;
     }
     const next = insertDictated(text, take.at[0], take.at[1], said);
@@ -1368,10 +1404,13 @@
     // Cleared before the hand-off, not after. Sending can switch the open chat (a
     // new chat gets its id here), and the draft effect saves the box's text at
     // that switch. If the box still held the message, it would come back as a draft.
-    const body = text.trim();
+    const words = text.trim();
+    const body = withQuotes(quotes, words);
     const attachments = pending;
+    const carriedQuotes = quotes;
     text = '';
     pending = [];
+    quotes = [];
     if (taEl) taEl.style.height = 'auto';
     const took = onsend
       ? onsend(body, attachments, { delivery })
@@ -1380,10 +1419,12 @@
     // the box gets both halves back: a session on somebody's computer cannot
     // carry a file mid-turn, and the file has to wait here for the next turn
     // instead of being thrown away (decision 7.1). The words come back with it —
-    // nothing left, so nothing of the message may be lost.
+    // nothing left, so nothing of the message may be lost. The quotes come back
+    // as blocks, not as markdown pasted into the text.
     if (took === false) {
-      text = body;
+      text = words;
       pending = attachments;
+      quotes = carriedQuotes;
       void tick().then(autoGrow);
     }
   }
@@ -1512,6 +1553,32 @@
             {#if item.args}<span class="slash-args">{item.args}</span>{/if}
             <span class="slash-desc">{item.description}</span>
           </button>
+        {/each}
+      </div>
+    {/if}
+    {#if quotes.length > 0}
+      <!-- The quotes wait directly above the words they belong to. Folded they
+           clamp to two lines; a click opens the whole selection. -->
+      <div class="quote-blocks">
+        {#each quotes as quote (quote.id)}
+          <div class="quote-block" class:expanded={expandedQuotes.has(quote.id)}>
+            <button
+              type="button"
+              class="quote-toggle"
+              aria-expanded={expandedQuotes.has(quote.id)}
+              onclick={() => toggleQuote(quote.id)}
+            >
+              <span class="quote-label">{copy.quoteLabel}</span>
+              <span class="quote-text">{quote.text}</span>
+            </button>
+            <button
+              type="button"
+              class="quote-remove"
+              aria-label={copy.quoteRemove}
+              title={copy.quoteRemove}
+              onclick={() => removeQuote(quote.id)}
+            >×</button>
+          </div>
         {/each}
       </div>
     {/if}
@@ -2268,6 +2335,53 @@
 .input-row {
   display: flex; align-items: flex-end;
 }
+
+/* Quote blocks (encargo 268): the accent edge marks them as borrowed words,
+   the same accent the transcript's own blockquotes wear. */
+.quote-blocks {
+  display: flex; flex-direction: column; gap: 6px;
+}
+.quote-block {
+  display: flex; align-items: flex-start; gap: 6px;
+  padding: 6px 8px;
+  border-left: 3px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+.quote-toggle {
+  flex: 1; min-width: 0;
+  display: flex; flex-direction: column; gap: 2px;
+  padding: 0; border: none; background: transparent;
+  font: inherit; text-align: left; cursor: pointer;
+  color: var(--text-2);
+}
+.quote-label {
+  font-size: 10.5px; font-weight: 600;
+  letter-spacing: 0.05em; text-transform: uppercase;
+  color: var(--accent);
+}
+/* Folded: two lines and an ellipsis. The whole selection stays one click away. */
+.quote-text {
+  font-size: 12.5px; line-height: 1.45;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2; line-clamp: 2;
+  overflow: hidden;
+}
+.quote-block.expanded .quote-text {
+  display: block;
+  -webkit-line-clamp: unset; line-clamp: unset;
+  overflow: visible;
+}
+.quote-remove {
+  flex: none;
+  width: 20px; height: 20px; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  border: none; border-radius: 50%;
+  background: transparent; color: var(--text-3);
+  font: inherit; font-size: 14px; line-height: 1; cursor: pointer;
+}
+.quote-remove:hover { background: var(--surface-2); color: var(--text); }
 
 /* The slash menu sits just above the box, as wide as it, and scrolls on a
    phone where eight rows would cover the conversation. */
