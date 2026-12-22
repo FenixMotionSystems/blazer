@@ -12274,9 +12274,36 @@ mod tests {
                 .status();
         }
 
+        /// The host pid of the process whose argv[0] is `token` — the way to
+        /// find a jailed command from outside, whose own PIDs are namespace
+        /// PIDs (lote 264). Only ever matches processes this test started.
+        #[cfg(target_os = "linux")]
+        fn find_by_token(token: &str) -> Option<u32> {
+            for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+                let Some(pid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) else {
+                    continue;
+                };
+                if cmdline.split(|byte| *byte == 0).next() == Some(token.as_bytes()) {
+                    return Some(pid);
+                }
+            }
+            None
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("sleep.pid");
-        let command = format!("echo $$ > {}; sleep 60", pid_file.display());
+        // Lote 264: the command runs inside the jail, whose own PID namespace
+        // hides the host's PIDs, so it also names itself with a token in
+        // argv[0] (`exec -a`); the host finds it by reading /proc (below).
+        let token = format!("blazer-stop-probe-{}", std::process::id());
+        let command = format!("echo $$ > {}; exec -a {token} sleep 60", pid_file.display());
         let call = format!(
             "<tool_call>{{\"name\": \"bash\", \"arguments\": {{\"command\": \"{command}\", \"cwd\": \"{}\"}}}}</tool_call>",
             dir.path().display()
@@ -12289,17 +12316,17 @@ mod tests {
 
         // Wait until the command really runs: the point is stopping work that
         // is in flight, not cancelling a turn that has not reached the tool.
-        let mut pid = None;
+        let mut written = None;
         for _ in 0..250 {
             if let Ok(text) = std::fs::read_to_string(&pid_file) {
                 if let Ok(value) = text.trim().parse::<u32>() {
-                    pid = Some(value);
+                    written = Some(value);
                     break;
                 }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let pid = match pid {
+        let written = match written {
             Some(pid) => pid,
             // Five seconds of nothing is not one failure but three: the
             // call never reached the tool, the tool refused it (a permission
@@ -12329,6 +12356,31 @@ mod tests {
                 panic!("the command must have started; the agent's trace: {trail}");
             }
         };
+        // The host-side pid of the command. Lote 264: inside the jail's own
+        // PID namespace the written pid is a namespace pid the host cannot
+        // check — and signalling it could hit an unrelated process of the
+        // host — so on Linux the command is found by the token in its argv[0]
+        // instead; it appears a moment after the pid file, hence the poll.
+        // Off Linux there is no jail and the written pid is the host's own.
+        #[cfg(target_os = "linux")]
+        let pid = {
+            let mut found = None;
+            for _ in 0..250 {
+                if let Some(pid) = find_by_token(&token) {
+                    found = Some(pid);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            found.unwrap_or_else(|| {
+                panic!(
+                    "the command must have started; no process named {token} appeared \
+                     (the jail wrote the namespace pid {written})"
+                )
+            })
+        };
+        #[cfg(not(target_os = "linux"))]
+        let pid = written;
         assert!(alive(pid), "the command must be running before the stop");
 
         host.stop(&name).unwrap();

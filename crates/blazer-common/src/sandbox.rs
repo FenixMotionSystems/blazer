@@ -201,6 +201,69 @@ pub struct SandboxOptions {
     pub force_seccomp: bool,
 }
 
+/// Whether this machine lets a jail unshare the PID namespace.
+///
+/// The answer is a real probe, not a guess from the environment: a minimal
+/// jail with `--unshare-pid` and a fresh `--proc /proc`, run once per process
+/// and cached. Inside a Docker container the namespace can be created and
+/// still fail at the procfs mount ("Can't mount proc on /newroot/proc:
+/// Operation not permitted") even with CAP_SYS_ADMIN, and «am I in Docker»
+/// gets it wrong in both directions. Where the probe fails the jail runs as
+/// it did before, and the failure leaves a warning in the log saying the
+/// processes are not isolated (lote 264).
+pub fn pid_namespace_supported() -> bool {
+    static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROBE.get_or_init(probe_pid_namespace)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_pid_namespace() -> bool {
+    if !bubblewrap_supported() {
+        return false;
+    }
+    // The same namespace flags the preamble uses, plus the PID one and the
+    // procfs mount that fails where the namespace is refused.
+    let shell = if Path::new("/bin/bash").exists() {
+        "/bin/bash"
+    } else {
+        "/usr/bin/bash"
+    };
+    let ok = std::process::Command::new("bwrap")
+        .args([
+            "--die-with-parent",
+            "--unshare-user-try",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--unshare-cgroup-try",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--",
+        ])
+        .arg(shell)
+        .args(["-c", "true"])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false);
+    if !ok {
+        tracing::warn!(
+            "this machine refuses a PID namespace inside the jail (--unshare-pid with a fresh \
+             /proc): jailed commands keep seeing and signalling the processes outside it"
+        );
+    }
+    ok
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_pid_namespace() -> bool {
+    false
+}
+
 /// The `/tmp` ceiling from a raw `BLAZER_RUNNER_TMPFS_MB`. Unset or unreadable
 /// keeps the default, `0` lifts it, and a positive number is a size in MiB.
 fn tmpfs_bytes_from(raw: Option<&str>) -> Option<u64> {
@@ -255,14 +318,9 @@ impl JailInvocation {
 /// never be present in one and missing from the other.
 fn jail_preamble(options: &SandboxOptions) -> Vec<String> {
     let mut args: Vec<String> = [
-        // Unshare selectively rather than `--unshare-all`. Inside a Docker
-        // container, `--unshare-pid` makes mounting a fresh /proc fail ("Can't
-        // mount proc on /newroot/proc: Operation not permitted") even with
-        // CAP_SYS_ADMIN, because a new PID namespace can't get a usable procfs
-        // without more privilege than we grant. We keep every other namespace
-        // (user/mount/ipc/uts/cgroup) for isolation and skip only the PID
-        // namespace — the runner container runs nothing but the daemon, so
-        // sharing its PID view is an acceptable trade.
+        // Unshare selectively rather than `--unshare-all`. Every namespace is
+        // unshared unconditionally except the PID one, which is asked for
+        // below only when a real probe says this machine allows it.
         "--die-with-parent",
         "--new-session",
         // Drop ALL capabilities unconditionally. `--unshare-user-try` only
@@ -279,6 +337,19 @@ fn jail_preamble(options: &SandboxOptions) -> Vec<String> {
     .iter()
     .map(|arg| arg.to_string())
     .collect();
+    // The PID namespace, when the machine allows it (lote 264). Without it a
+    // jailed command sees every process of the person and can signal them —
+    // in `auto` an agent killed the person's `codex app-server` that way
+    // (21-12). Inside a Docker container `--unshare-pid` can make mounting a
+    // fresh /proc fail even with CAP_SYS_ADMIN, so the decision is
+    // `pid_namespace_supported`: a real minimal jail, run once and cached,
+    // not a guess from the environment. It must come before `--proc /proc`,
+    // the mount that fails where the namespace is refused. Where the probe
+    // fails the jail runs as it did before, and the probe leaves a warning in
+    // the log saying the processes are not isolated.
+    if pid_namespace_supported() {
+        args.push("--unshare-pid".into());
+    }
     if options.no_net {
         args.push("--unshare-net".into());
     } else {
@@ -2131,6 +2202,124 @@ mod tests {
         assert!(
             !text.contains("bwrap:"),
             "and is never bwrap's own text: {text}"
+        );
+    }
+
+    // --- Lote 264: the jail does not share the machine's PID namespace --- //
+
+    /// The PID namespace is asked for in the preamble of EVERY jail that
+    /// passes through it — the agent's `auto` jail and the workspace one —
+    /// exactly when the machine's probe allows it, and always before
+    /// `--proc /proc`, the mount that fails where the namespace is refused.
+    #[test]
+    fn the_preamble_unshares_pids_exactly_when_the_machine_allows_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jail = agent_fixture(tmp.path());
+        let agent = agent_args(&jail);
+        let root = PathBuf::from("/workspaces/abc");
+        let m = manifest(&root);
+        let workspace = args_of(&build_bwrap_command(
+            "echo hi",
+            &root,
+            &m,
+            &root.join("scratch"),
+            &root.join("scratch/tmp"),
+            "general",
+        ));
+        for (name, args) in [("agent", agent), ("workspace", workspace)] {
+            assert_eq!(
+                args.iter().any(|a| a == "--unshare-pid"),
+                pid_namespace_supported(),
+                "{name} jail: --unshare-pid must be there exactly when the probe allows it; \
+                 args: {args:?}"
+            );
+            if let Some(at) = args.iter().position(|a| a == "--unshare-pid") {
+                let proc_at = args
+                    .iter()
+                    .position(|a| a == "--proc")
+                    .expect("the jail mounts its own /proc");
+                assert!(
+                    at < proc_at,
+                    "{name} jail: --unshare-pid must precede --proc; args: {args:?}"
+                );
+            }
+        }
+    }
+
+    /// Lote 264, the case that happened on 21-12: in `auto` a jailed agent
+    /// killed the person's own `codex app-server` by PID, because the jail
+    /// shared the machine's PID namespace and every process outside it was
+    /// visible and signalable from inside. This is the kernel's answer: a
+    /// `sleep` the test starts OUTSIDE the jail must survive a `kill` by its
+    /// host PID attempted from inside, and a process the jail starts itself
+    /// must still be killable from inside. Only processes this test created
+    /// are ever signalled.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_real_jail_cannot_signal_a_process_outside_it() {
+        if !bubblewrap_supported() {
+            eprintln!(
+                "skipped: no bwrap on this machine, so there is no jail to test. \
+                 Install bubblewrap to run this one."
+            );
+            return;
+        }
+        if !pid_namespace_supported() {
+            eprintln!(
+                "skipped: this machine refuses a PID namespace inside the jail, so there is no \
+                 process isolation to test; the jail runs as it did before, with a warning in \
+                 the log."
+            );
+            return;
+        }
+        // A sleep of our own, outside the jail, killed whatever happens below.
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let outside = std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .expect("the outside sleep starts");
+        let outside_pid = outside.id();
+        let _guard = KillOnDrop(outside);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let jail = agent_fixture(tmp.path());
+        let script = format!(
+            "kill {outside_pid} 2>/dev/null && echo MATO_FUERA || echo NO_PUDO_FUERA\n\
+             sleep 30 & inner=$!\n\
+             kill $inner 2>/dev/null && echo MATO_DENTRO || echo NO_PUDO_DENTRO\n\
+             for i in $(seq 1 20); do kill -0 $inner 2>/dev/null || break; sleep 0.05; done\n\
+             kill -0 $inner 2>/dev/null && echo INNER_SIGUE || echo INNER_MUERTO"
+        );
+        let shell = vec!["-lc".to_string(), script];
+        let invocation = build_agent_jail(&shell, &jail.workspace, &jail)
+            .expect("the fixture jail starts in a folder that is there");
+        let output = invocation
+            .into_std_command()
+            .output()
+            .expect("bwrap runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(
+            stdout.contains("NO_PUDO_FUERA") && !stdout.contains("MATO_FUERA"),
+            "a process outside the jail must not be signalable from inside: {stdout}{stderr}"
+        );
+        assert!(
+            stdout.contains("MATO_DENTRO") && stdout.contains("INNER_MUERTO"),
+            "a process inside the jail must still be killable from inside: {stdout}{stderr}"
+        );
+        // The host's own witness: the outside sleep is still alive.
+        // SAFETY: `kill` takes no pointers; signal 0 only asks whether the
+        // process exists, and the pid is this test's own child.
+        assert!(
+            unsafe { libc::kill(outside_pid as i32, 0) } == 0,
+            "the sleep outside the jail must still be alive: {stdout}{stderr}"
         );
     }
 }

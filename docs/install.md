@@ -122,7 +122,7 @@ when one is missing.
 
 | What | For | Without it |
 |---|---|---|
-| `bwrap` (bubblewrap), Linux | the jail that `auto` runs shell commands in: your folder writable, the home read-only, the credential stores hidden | `auto` works and runs commands unsandboxed; the session says it once and `/status` keeps it visible. Install it with `apt install bubblewrap`, `dnf install bubblewrap` or `pacman -S bubblewrap`. Inside a container, user namespaces have to be allowed, or the jail will not come up and `auto` says so |
+| `bwrap` (bubblewrap), Linux | the jail that `auto` runs shell commands in: your folder writable, the home read-only, the credential stores hidden, your other processes out of reach when the machine allows a PID namespace | `auto` works and runs commands unsandboxed; the session says it once and `/status` keeps it visible. Install it with `apt install bubblewrap`, `dnf install bubblewrap` or `pacman -S bubblewrap`. Inside a container, user namespaces have to be allowed, or the jail will not come up and `auto` says so |
 | a Chromium-based browser | `/tools browser` | the browser tools have nothing to open; every other tool works |
 | `speech` (speech.cpp) and a Parakeet GGUF, under `$BLAZER_HOME/dictation/` or wherever `[dictation]` says | `Ctrl+Space`, `/dictation` | the dictation says which file is missing and starts nothing; every other key works. `blazer doctor` lists the same four pieces |
 | an X11 or Wayland session | `/tools computer-use` | the computer-use tools have no screen to look at |
