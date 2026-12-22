@@ -1399,6 +1399,9 @@ impl Agent {
                         .send(AgentMessage::NewGeneration {
                             round: call_index as u32,
                             discards_previous,
+                            // The estimate of THIS call, measured above from the
+                            // exact input about to leave (encargo 278).
+                            estimated_prompt_tokens: estimated_prompt_tokens_for_this_call,
                         })
                         .await;
                     discards_previous = false;
@@ -2265,6 +2268,9 @@ impl Agent {
                             .send(AgentMessage::NewGeneration {
                                 round: call_index as u32,
                                 discards_previous,
+                                // No call starts here: this frame only releases
+                                // a held-back reaction's text.
+                                estimated_prompt_tokens: 0,
                             })
                             .await;
                         // The turn ends here, so the flag dies with it.
@@ -2448,6 +2454,9 @@ impl Agent {
                             .send(AgentMessage::NewGeneration {
                                 round: call_index as u32,
                                 discards_previous,
+                                // No call starts here: this frame only releases
+                                // a held-back reaction's text.
+                                estimated_prompt_tokens: 0,
                             })
                             .await;
                         discards_previous = false;
@@ -2702,6 +2711,9 @@ impl Agent {
                             .send(AgentMessage::NewGeneration {
                                 round: call_index as u32,
                                 discards_previous,
+                                // No call starts here: this frame only releases
+                                // a held-back reaction's text.
+                                estimated_prompt_tokens: 0,
                             })
                             .await;
                         discards_previous = false;
@@ -22918,6 +22930,64 @@ mod new_generation_tests {
             "each generation opens before its own text: {steps:?}"
         );
     }
+
+    /// Encargo 278 B — the generation frame carries what the call about to
+    /// leave costs, measured by the loop from the exact input the provider
+    /// receives. The header shows it (marked «~») until the provider's real
+    /// count arrives, instead of a prompt-and-history figure that never
+    /// counted the native tool schemas (the bar read 12k next to a real 33.3k
+    /// first call).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_generation_frame_carries_the_estimate_of_the_call_about_to_leave() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "respuesta".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, mut event_rx) = mpsc::channel(512);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("generation-estimate".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("primero".into(), vec![])
+            .await
+            .unwrap();
+        drop(agent);
+
+        let mut carried = None;
+        while let Some(msg) = event_rx.recv().await {
+            if let AgentMessage::NewGeneration {
+                estimated_prompt_tokens,
+                ..
+            } = msg
+            {
+                carried = Some(estimated_prompt_tokens);
+                break;
+            }
+        }
+        let expected = {
+            let inputs = provider.inputs.lock().unwrap();
+            let input = inputs.first().expect("a call went out");
+            assert!(
+                input.tools.as_ref().is_some_and(|tools| !tools.is_empty()),
+                "native mode puts the schemas on the wire"
+            );
+            crate::context_metrics::estimate_chat_input_tokens(input).unwrap() as u64
+        };
+        assert!(expected > 0, "the mounted request weighs something");
+        assert_eq!(
+            carried,
+            Some(expected),
+            "the frame carries the estimate of the exact input the provider got"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -25192,6 +25262,7 @@ mod failed_turn_tests {
                 AgentMessage::NewGeneration {
                     round,
                     discards_previous,
+                    ..
                 } => Some((*round, *discards_previous)),
                 _ => None,
             })
@@ -25274,6 +25345,7 @@ mod failed_turn_tests {
                 AgentMessage::NewGeneration {
                     round,
                     discards_previous,
+                    ..
                 } => Some((*round, *discards_previous)),
                 _ => None,
             })

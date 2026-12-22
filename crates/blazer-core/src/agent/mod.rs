@@ -4557,6 +4557,36 @@ impl Agent {
         )
     }
 
+    /// The native tool schemas this agent sends, when its mode carries them on
+    /// the wire: the same list `run_loop` builds `input.tools` from. `None` in
+    /// text mode, where the tools ride inside the system prompt instead.
+    fn native_tool_defs(&self) -> Option<Vec<blazer_common::llm::NativeToolDef>> {
+        matches!(self.tool_mode, blazer_common::llm::ToolMode::Native).then(|| {
+            self.prompt_tools
+                .iter()
+                .map(|tool| {
+                    blazer_common::llm::NativeToolDef::for_surface(tool, &self.config.ask_previews)
+                })
+                .collect()
+        })
+    }
+
+    /// Tokens the native tool schemas cost on the wire, estimated the same way
+    /// `estimate_request_tokens` estimates them. Zero in text mode. A surface
+    /// that shows an estimate of what a call carries adds this to its own
+    /// prompt-and-history figure — the TUI header does, before the first real
+    /// count arrives (encargo 278: the bar read 12k next to a real 33.3k
+    /// because the schemas were never counted).
+    pub fn native_tool_schema_tokens(&self) -> usize {
+        self.native_tool_defs()
+            .map(|tools| {
+                crate::compaction::estimate_tokens(
+                    &serde_json::to_string(&tools).unwrap_or_default(),
+                )
+            })
+            .unwrap_or(0)
+    }
+
     /// What the NEXT call will read, estimated over the whole request — the
     /// system prompt as it will be sent, the tool schemas when they travel
     /// natively, and the model-facing history as it stands now — not the
@@ -4565,15 +4595,7 @@ impl Agent {
     /// really carried 36.1k). The figure a surface shows right after a
     /// compaction, until the provider's next real count replaces it.
     fn estimated_next_call_context_tokens(&self) -> usize {
-        let native = matches!(self.tool_mode, blazer_common::llm::ToolMode::Native);
-        let tools: Option<Vec<blazer_common::llm::NativeToolDef>> = native.then(|| {
-            self.prompt_tools
-                .iter()
-                .map(|tool| {
-                    blazer_common::llm::NativeToolDef::for_surface(tool, &self.config.ask_previews)
-                })
-                .collect()
-        });
+        let tools = self.native_tool_defs();
         crate::context_metrics::estimate_request_tokens(
             &self.combined_system_prompt(),
             &self.history,

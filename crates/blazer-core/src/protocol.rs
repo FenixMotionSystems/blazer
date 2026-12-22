@@ -151,6 +151,17 @@ pub enum AgentMessage {
         /// 2026-12-06 19:00).
         #[serde(default)]
         discards_previous: bool,
+        /// What the call about to leave costs by the estimator, measured by the
+        /// loop from the exact `ChatInput` it is about to hand the provider —
+        /// system prompt, messages and the native tool schemas when they travel
+        /// on the wire. Zero when the call carries images (the estimator refuses
+        /// those) or when this frame opens no call (a held-back reaction's
+        /// text). A surface that shows a context figure before the provider's
+        /// real count arrives shows THIS, marked as an estimate, instead of a
+        /// prompt-and-history figure that never counted the schemas (encargo
+        /// 278: the header read 12k next to a real 33.3k first call).
+        #[serde(default)]
+        estimated_prompt_tokens: u64,
     },
 
     /// Chunk of response being generated

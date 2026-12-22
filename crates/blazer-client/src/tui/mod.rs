@@ -3495,7 +3495,10 @@ impl App {
                 // itself and kept for `/status`: the row the person reads is
                 // the prompt the model pays for, not a rebuild of it (P8, lote
                 // 115).
-                self.note_sent_system_prompt(agent.combined_system_prompt());
+                self.note_sent_system_prompt(
+                    agent.combined_system_prompt(),
+                    agent.native_tool_schema_tokens(),
+                );
                 // Gate that lets us silence this generation's trailing events the
                 // instant it is cancelled (see agent_run_active doc on the session).
                 let run_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));

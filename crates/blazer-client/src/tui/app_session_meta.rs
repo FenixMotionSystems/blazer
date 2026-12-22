@@ -497,9 +497,11 @@ impl App {
             return;
         }
 
-        // The guards are the session's own file: read in the launch folder
-        // they cannot see the name a session from another project already has.
-        let sessions_dir = self.session_store_dir();
+        // The guards are the session's own file, in the session's own folder:
+        // the panel `key`, not the one in front. Read in the focused session's
+        // folder they cannot see the name a background session from another
+        // project already has, and the attempt regenerated over it (encargo 278).
+        let sessions_dir = self.session_store_dir_of(key);
         if blazer_core::session_has_locked_title(&sessions_dir, &session_id) {
             tracing::warn!(target: "blazer::naming", session_id = %session_id, "skip: title locked");
             return;
@@ -750,6 +752,96 @@ mod tests {
     use super::*;
     use crate::tui::session_state::TuiSessionState;
     use blazer_core::SessionIndexEntry;
+
+    /// Encargo 278 A — the disk guards of a naming attempt must read the folder
+    /// of the session being named, not the folder of the session in front.
+    /// Since lote 261 the attempt runs per session (a background turn included),
+    /// but the guards still read `session_store_dir()` — the FOCUSED session's
+    /// folder. A background session whose transcript lives in another project's
+    /// folder had `session_has_generated_meta` and `session_has_locked_title`
+    /// read in the wrong folder: the title already on disk was not seen, and
+    /// the attempt regenerated over it (or over a title the person locked).
+    #[tokio::test]
+    async fn a_background_sessions_title_guards_read_its_own_folder() {
+        use blazer_core::SessionEntry;
+
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let focused_dir = tempfile::tempdir().unwrap();
+        let background_dir = tempfile::tempdir().unwrap();
+        let mut app = App::default();
+        let focused_key = app.active_session_id.clone().expect("default session");
+        let now = chrono::Utc::now().to_rfc3339();
+        let entry = |id: &str| SessionIndexEntry {
+            id: id.to_string(),
+            title: Some("Blazer Session".into()),
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            model: None,
+            provider_id: None,
+            parent_session_id: None,
+            origin: None,
+            created_at: now.clone(),
+            last_updated: now.clone(),
+        };
+        {
+            let s = app.sessions.get_mut(&focused_key).expect("focused session");
+            s.store_dir = Some(focused_dir.path().to_path_buf());
+            s.session = Some(entry("focused-inner"));
+        }
+        // The background session's transcript, in ITS OWN folder, already titled.
+        let bg_key = "bg-key".to_string();
+        let bg_inner = "bg-inner".to_string();
+        {
+            let mut store = SessionStore::new_in_dir(background_dir.path(), &bg_inner).unwrap();
+            store
+                .append(&SessionEntry::User {
+                    content: "el encargo de B".into(),
+                    ts: now.clone(),
+                    kind: None,
+                })
+                .unwrap();
+            store
+                .append(&SessionEntry::Assistant {
+                    content: "la respuesta de B".into(),
+                    thinking: None,
+                    ts: now.clone(),
+                    input_tokens: None,
+                    output_tokens: None,
+                    model: None,
+                    provider: None,
+                    kind: None,
+                })
+                .unwrap();
+            store
+                .append_metadata(Some("Título ya generado"), None, None)
+                .unwrap();
+        }
+        {
+            let mut state = TuiSessionState::new(bg_key.clone());
+            state.store_dir = Some(background_dir.path().to_path_buf());
+            state.session = Some(entry(&bg_inner));
+            state.messages = vec![
+                msg(MessageRole::User, "el encargo de B"),
+                msg(MessageRole::Assistant, "la respuesta de B"),
+            ];
+            app.sessions.insert(bg_key.clone(), state);
+        }
+        // The other session stays in front while B's turn ends.
+        assert_eq!(app.active_session_id.as_deref(), Some(focused_key.as_str()));
+
+        app.maybe_generate_session_metadata_for(&bg_key);
+
+        assert!(
+            !app.session_metadata_inflight.contains(&bg_inner),
+            "no attempt may start: the title is already on disk in the session's OWN folder"
+        );
+        assert_eq!(
+            app.session_title_attempts.get(&bg_inner).copied(),
+            None,
+            "the attempt budget is not spent on an already-titled session"
+        );
+    }
 
     fn msg(role: MessageRole, content: &str) -> ChatMessage {
         ChatMessage {

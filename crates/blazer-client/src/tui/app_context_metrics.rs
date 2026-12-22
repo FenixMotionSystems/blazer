@@ -287,14 +287,27 @@ impl App {
             DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
             Some(response_tokens_used),
         );
+        // When the prompt being measured is the one a built agent sends, the
+        // request also carries that agent's native tool schemas — beside the
+        // prompt, not inside it — and the provider's real count pays for them.
+        // Add what the agent itself reported (encargo 278: the bar read 12k
+        // next to a real 33.3k first call because the schemas were never
+        // counted). With any other prompt source there is nothing to add: the
+        // reconstruction carries its own tool block inside the string.
+        let native_tool_tokens = match self.sent_system_prompt.as_ref() {
+            Some(sent) if sent.key == self.system_prompt_key() => sent.native_tool_tokens,
+            _ => 0,
+        };
+        let estimated = metrics.estimated_context_tokens + native_tool_tokens;
         // Same denominator as the real-count path above (% of the FULL max):
         // showing percent-of-threshold under the same "%" label made
         // 169k/1M read as 21% instead of 17% (live finding 2026-07-06).
-        let pct = metrics.percent_of_max.min(999);
+        let pct = ((estimated as f32 / metrics.max_context_tokens as f32) * 100.0).round() as usize;
+        let pct = pct.min(999);
         (
             format!(
                 "{}/{} ctx est · {}%",
-                compact_token_count(metrics.estimated_context_tokens as u64),
+                compact_token_count(estimated as u64),
                 compact_token_count(metrics.max_context_tokens as u64),
                 pct,
             ),
@@ -1585,5 +1598,61 @@ mod model_switch_window_tests {
         app.set_focused_session_pair(Some("local".into()), Some("fireworks/ember-1".into()))
             .expect("the session takes the pair");
         assert_eq!(app.resolved_max_context_tokens(), 450_000);
+    }
+}
+
+#[cfg(test)]
+mod encargo_278_est_tests {
+    use super::*;
+
+    /// Encargo 278 B — when the prompt being measured is the one a built agent
+    /// sends, the est figure adds the native tool schemas that agent carries
+    /// beside the prompt (the real request pays for both); with a prompt from
+    /// another session state, nothing is added.
+    #[test]
+    fn the_est_figure_adds_the_sent_agents_native_tool_schemas() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = App::default();
+        assert_eq!(
+            app.displayed_token_counts().0,
+            0,
+            "no real count yet: the header is on the est path"
+        );
+
+        // The baseline: what the est path computes with no sent prompt.
+        let entries = app.session_entries_for_current_context();
+        let prompt = app
+            .current_system_prompt_for_metrics()
+            .expect("a prompt to measure");
+        let max_ctx = app.resolved_max_context_tokens();
+        let base = compute_context_window_metrics(
+            &entries,
+            max_ctx,
+            None,
+            Some(&prompt),
+            DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+            None,
+        )
+        .estimated_context_tokens;
+
+        // The agent that just built reports its prompt and its schemas' cost.
+        app.note_sent_system_prompt(prompt.clone(), 20_000);
+        let text = app.context_usage_text();
+        let expected = compact_token_count((base + 20_000) as u64);
+        assert!(
+            text.starts_with(&format!("{expected}/")),
+            "the est figure includes the agent's native schemas: got «{text}», \
+             expected it to start with «{expected}/» (base {base})"
+        );
+
+        // A prompt captured under another session state is not published: the
+        // figure goes back to the prompt-and-history estimate, schemas out.
+        app.sent_system_prompt.as_mut().unwrap().key = "another-state".into();
+        let text = app.context_usage_text();
+        let expected = compact_token_count(base as u64);
+        assert!(
+            text.starts_with(&format!("{expected}/")),
+            "a stale sent prompt adds nothing: got «{text}», expected «{expected}/…» (base {base})"
+        );
     }
 }

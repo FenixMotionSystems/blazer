@@ -68,17 +68,29 @@ pub(crate) struct PromptMeasure {
 /// mode, connection and the two tool doors. When it no longer matches, the
 /// figure goes back to being an estimate rather than describing a prompt nobody
 /// is sending.
+///
+/// `native_tool_tokens` is what the agent's tool schemas cost on the wire when
+/// its mode carries them natively (zero in text mode, where they ride inside
+/// the prompt above): the header's estimate adds them to the prompt figure,
+/// because the real request pays for both and the prompt string alone never
+/// showed the schemas (encargo 278).
 #[derive(Clone, Debug)]
 pub(crate) struct SentSystemPrompt {
     pub text: String,
     pub key: String,
+    pub native_tool_tokens: usize,
 }
 
 impl App {
-    /// Remember the prompt the agent that just finished building will send.
-    pub(super) fn note_sent_system_prompt(&mut self, text: String) {
+    /// Remember the prompt the agent that just finished building will send, and
+    /// what its native tool schemas cost beside it.
+    pub(super) fn note_sent_system_prompt(&mut self, text: String, native_tool_tokens: usize) {
         let key = self.system_prompt_key();
-        self.sent_system_prompt = Some(SentSystemPrompt { text, key });
+        self.sent_system_prompt = Some(SentSystemPrompt {
+            text,
+            key,
+            native_tool_tokens,
+        });
     }
 }
 
@@ -305,7 +317,7 @@ mod tests {
             "{} — la memoria del proyecto viaja antes de las herramientas",
             reconstruction
         );
-        app.note_sent_system_prompt(sent.clone());
+        app.note_sent_system_prompt(sent.clone(), 0);
 
         assert_eq!(
             app.current_system_prompt_for_metrics().as_deref(),
@@ -332,7 +344,7 @@ mod tests {
             app.current_system_prompt_for_metrics()
                 .expect("a prompt to rebuild")
         );
-        app.note_sent_system_prompt(sent.clone());
+        app.note_sent_system_prompt(sent.clone(), 0);
         assert_eq!(
             app.current_system_prompt_for_metrics().as_deref(),
             Some(sent.as_str())

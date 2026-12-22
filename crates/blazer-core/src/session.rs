@@ -947,6 +947,23 @@ impl SessionStore {
             return Ok(());
         }
 
+        // The JSONL append first: `append` opens the file and takes the owner
+        // lock, and a store that does not own the session must not land its
+        // title in the shared index either. The index update used to run before
+        // the lock was taken, so a second process wrote its title into
+        // index.json and only then failed the append — the picker showed a
+        // title the transcript never got (encargo 278).
+        self.append(&SessionEntry::SessionMeta {
+            title: title.clone(),
+            preview: preview.clone(),
+            mode: mode.clone(),
+            ephemeral: None,
+            title_locked: None,
+            model: None,
+            provider_id: None,
+            ts: now_ts(),
+        })?;
+
         // Keep index in sync with title/preview changes.
         if title.is_some() || preview.is_some() {
             let session_id = self
@@ -969,17 +986,7 @@ impl SessionStore {
                 None,
             );
         }
-
-        self.append(&SessionEntry::SessionMeta {
-            title,
-            preview,
-            mode,
-            ephemeral: None,
-            title_locked: None,
-            model: None,
-            provider_id: None,
-            ts: now_ts(),
-        })
+        Ok(())
     }
 
     /// Record the commit co-author switch for this session.
@@ -6530,5 +6537,114 @@ mod rewind_tests {
         assert_eq!(session_token_totals(&entries).total_input, 0);
         assert_eq!(load_session_latest_token_usage(dir.path(), "libro").unwrap().input, Some(1_200));
         assert!(file.exists());
+    }
+}
+
+#[cfg(test)]
+mod concurrent_metadata_tests {
+    use super::*;
+
+    /// Encargo 278 A — several processes save titles at the same time over one
+    /// sessions folder. The index is shared and every writer reads and rewrites
+    /// it whole, so without the sidecar lock two writers read the same version
+    /// and the later write drops the other's entry. This test hammers the index
+    /// from many threads at once and then checks every title survived.
+    #[test]
+    fn concurrent_title_writes_keep_every_sessions_title() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let writers = 8;
+        let rounds = 25;
+        for w in 0..writers {
+            let mut store =
+                SessionStore::new_in_dir(dir.path(), &format!("sess-{w}")).unwrap();
+            store.ensure_open().unwrap();
+        }
+        let barrier = std::sync::Barrier::new(writers);
+        std::thread::scope(|scope| {
+            for w in 0..writers {
+                let barrier = &barrier;
+                let dir = dir.path();
+                scope.spawn(move || {
+                    let mut store =
+                        SessionStore::new_in_dir(dir, &format!("sess-{w}")).unwrap();
+                    barrier.wait();
+                    for r in 0..rounds {
+                        store
+                            .append_metadata(Some(&format!("Título {w}.{r}")), None, None)
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let index = load_session_index_in_dir(dir.path()).unwrap();
+        assert_eq!(
+            index.len(),
+            writers,
+            "no writer's session may be dropped from the index: {index:?}"
+        );
+        for w in 0..writers {
+            let entry = index
+                .iter()
+                .find(|e| e.id == format!("sess-{w}"))
+                .expect("every session keeps its row");
+            assert_eq!(
+                entry.title.as_deref(),
+                Some(format!("Título {w}.{}", rounds - 1).as_str()),
+                "sess-{w} keeps its own last title, not a neighbour's"
+            );
+        }
+    }
+
+    /// Encargo 278 A — a process that does NOT own the session must not land its
+    /// title in the shared index either. `append_metadata` used to update
+    /// index.json BEFORE `append` took the owner lock, so a second process wrote
+    /// its title into the index and only then failed the JSONL append: the
+    /// picker showed a title the transcript never got. The foreign owner here is
+    /// an OS lock taken directly on `owner.lock`, not through
+    /// `claim_session_owner`, so this process's own registry does not know it —
+    /// the same situation a second TUI process creates.
+    #[test]
+    fn a_non_owner_append_metadata_leaves_the_shared_index_untouched() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let session_id = "sess-foreign";
+        {
+            let mut store = SessionStore::new_in_dir(dir.path(), session_id).unwrap();
+            store.ensure_open().unwrap();
+            store
+                .append_metadata(Some("Título del dueño"), None, None)
+                .unwrap();
+        }
+        // The owner is gone; a foreign process takes the OS lock directly.
+        let lock_path =
+            session_dir(dir.path(), session_id).join(crate::session_owner::OWNER_LOCK_FILE);
+        let foreign = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        foreign.try_lock().unwrap();
+
+        let mut second = SessionStore::new_in_dir(dir.path(), session_id).unwrap();
+        let result = second.append_metadata(Some("Título del intruso"), None, None);
+        assert!(
+            result.is_err(),
+            "a non-owner cannot append to the transcript"
+        );
+        let index = load_session_index_in_dir(dir.path()).unwrap();
+        let entry = index
+            .iter()
+            .find(|e| e.id == session_id)
+            .expect("the session keeps its row");
+        assert_eq!(
+            entry.title.as_deref(),
+            Some("Título del dueño"),
+            "the index must keep the owner's title: a non-owner must not overwrite it either"
+        );
+        let entries = load_entries_from_path(&session_file_path(dir.path(), session_id)).unwrap();
+        let metas = entries
+            .iter()
+            .filter(|e| matches!(e, SessionEntry::SessionMeta { .. }))
+            .count();
+        assert_eq!(metas, 1, "the transcript keeps only the owner's metadata");
     }
 }
