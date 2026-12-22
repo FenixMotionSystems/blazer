@@ -88,15 +88,30 @@ impl App {
     /// one), and the token-based estimate below takes over.
     fn ledger_spend_section(&self) -> Option<String> {
         let active = blazer_common::ledger::active()?;
-        let today = chrono::Utc::now().date_naive();
+        let now = chrono::Local::now();
+        let today = now.date_naive();
         let week_start = blazer_common::ledger::Period::Week.start_day(today);
         let month_start = blazer_common::ledger::Period::Month.start_day(today);
-        let from = week_start.clone().min(month_start.clone());
+        // The ledger files are named by UTC day: read a day of margin before
+        // the local window and let each entry count on the day it has in the
+        // local zone — the same filter `/cost` uses. Cutting at the UTC day
+        // shows yesterday's figure between midnight and 1 AM in Spain
+        // (encargo 277).
+        let from = blazer_common::ledger::Period::Week
+            .read_start_day(today)
+            .min(blazer_common::ledger::Period::Month.read_start_day(today));
         let entries = active.read_since(&from);
         let ids = self.conversation_ledger_ids();
+        // The conversation's own window is the wider of week and month,
+        // counted in local days like the totals below.
+        let window_start = week_start.clone().min(month_start.clone());
         let mine: Vec<&blazer_common::ledger::LedgerEntry> = entries
             .iter()
             .filter(|e| ids.contains(&e.session_id))
+            .filter(|e| {
+                blazer_common::ledger::local_day(&e.ts, &chrono::Local)
+                    .is_some_and(|day| day >= window_start)
+            })
             .collect();
         let conversation =
             super::app_session_spend::SessionSpend::from_entries(mine.iter().copied(), &ids);
@@ -139,21 +154,15 @@ impl App {
             }
         }
 
-        let sum = |start: &str| -> f64 {
-            entries
-                .iter()
-                .filter(|e| e.ts.get(..10).is_some_and(|day| day >= start))
-                .filter_map(|e| e.cost_usd)
-                .sum()
-        };
+        let (today_total, week_total, month_total) = period_totals(&entries, now, &chrono::Local);
         out.push('\n');
         out.push_str(&i18n::t(
             &self.lang,
             "usage-all",
             &[
-                ("today", &money(sum(&today.format("%Y-%m-%d").to_string()))),
-                ("week", &money(sum(&week_start))),
-                ("month", &money(sum(&month_start))),
+                ("today", &money(today_total)),
+                ("week", &money(week_total)),
+                ("month", &money(month_total)),
             ],
         ));
         out.push('\n');
@@ -224,6 +233,32 @@ impl App {
         }
         out
     }
+}
+
+/// The today / week / month totals of `entries`, each call counted on the day
+/// it has in `zone` — the same filter `/cost` uses, so `/usage`, `/cost` and
+/// the agents list agree on «today» near midnight (encargo 277). The caller
+/// reads a wide enough UTC range first (one day of margin before the local
+/// window), because the ledger files are named by UTC day.
+fn period_totals<Tz: chrono::TimeZone>(
+    entries: &[blazer_common::ledger::LedgerEntry],
+    now: chrono::DateTime<Tz>,
+    zone: &Tz,
+) -> (f64, f64, f64)
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let sum = |period: blazer_common::ledger::Period| -> f64 {
+        blazer_common::ledger::entries_in_period_in_zone(entries, period, now.clone(), zone)
+            .iter()
+            .filter_map(|e| e.cost_usd)
+            .sum()
+    };
+    (
+        sum(blazer_common::ledger::Period::Today),
+        sum(blazer_common::ledger::Period::Week),
+        sum(blazer_common::ledger::Period::Month),
+    )
 }
 
 /// The pieces of the conversation's line: the money — when at least one call
@@ -440,5 +475,146 @@ mod tests {
         };
         let parts = conversation_spend_parts(&lang_es(), &spend);
         assert_eq!(parts[0], "$0.0200+", "{parts:?}");
+    }
+
+    /// One ledger line with a chosen timestamp, for the period tests.
+    fn ledger_entry(
+        id: &str,
+        ts: &str,
+        cost: Option<f64>,
+    ) -> blazer_common::ledger::LedgerEntry {
+        blazer_common::ledger::LedgerEntry {
+            user: None,
+            id: id.into(),
+            ts: ts.into(),
+            surface: "tui".into(),
+            session_id: "s1".into(),
+            subagent: false,
+            parent_session: None,
+            provider: "p".into(),
+            model: "m".into(),
+            modality: blazer_common::ledger::Modality::Llm,
+            units: None,
+            unit: None,
+            endpoint: None,
+            input_tokens: 0,
+            cached_input_tokens: None,
+            cache_write_tokens: None,
+            output_tokens: 0,
+            latency_ms: None,
+            cost_usd: cost,
+            cost_source: blazer_common::ledger::CostSource::Computed,
+            cache: None,
+            cache_diagnostics: None,
+        }
+    }
+
+    /// Encargo 277: «today» is the local day. In +01:00 a call stamped 23:30Z
+    /// already belongs to the next day and one stamped 22:30Z still to the
+    /// UTC day; the month turns over at the same instant. The clock and the
+    /// zone are parameters, so the test does not depend on the machine's.
+    #[test]
+    fn the_period_totals_count_each_call_on_its_local_day() {
+        let zone = chrono::FixedOffset::east_opt(3600).unwrap();
+        // 2026-12-01 00:45 in +01:00: locally December has started; in UTC it
+        // is still November 30th.
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:45:00+01:00")
+            .unwrap()
+            .with_timezone(&zone);
+        let entries = vec![
+            ledger_entry("late", "2026-11-30T23:30:00Z", Some(0.25)),
+            ledger_entry("early", "2026-11-30T22:30:00Z", Some(0.50)),
+            ledger_entry("week", "2026-11-28T12:00:00Z", Some(1.00)),
+            ledger_entry("old", "2026-11-20T12:00:00Z", Some(9.00)),
+        ];
+        let (today, week, month) = period_totals(&entries, now, &zone);
+        assert!((today - 0.25).abs() < 1e-9, "today: {today}");
+        assert!((week - 1.75).abs() < 1e-9, "week: {week}");
+        assert!((month - 0.25).abs() < 1e-9, "month: {month}");
+    }
+
+    /// The same boundary west of UTC: in -08:00, 07:30Z is still the previous
+    /// local day and 08:30Z already the local one.
+    #[test]
+    fn the_period_totals_also_hold_west_of_utc() {
+        let zone = chrono::FixedOffset::west_opt(8 * 3600).unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-04T00:45:00-08:00")
+            .unwrap()
+            .with_timezone(&zone);
+        let entries = vec![
+            ledger_entry("utc-today-local-yesterday", "2026-11-04T07:30:00Z", Some(0.50)),
+            ledger_entry("local-today", "2026-11-04T08:30:00Z", Some(0.25)),
+        ];
+        let (today, _, _) = period_totals(&entries, now, &zone);
+        assert!((today - 0.25).abs() < 1e-9, "today: {today}");
+    }
+
+    /// Encargo 277: `/usage`, `/cost` and the agents list give the same
+    /// «today» with the same entries. The fixture is stamped on the last day
+    /// of the current UTC month — every line lands in the current UTC month's
+    /// file, which `read_since` always reads — and locally it already crosses
+    /// into the next month, so the month boundary is exercised too.
+    #[test]
+    fn usage_cost_and_the_agents_list_agree_on_today() {
+        use chrono::Datelike;
+        let zone = chrono::FixedOffset::east_opt(3600).unwrap();
+        let real_today = chrono::Utc::now().date_naive();
+        let first_of_next = if real_today.month() == 12 {
+            chrono::NaiveDate::from_ymd_opt(real_today.year() + 1, 1, 1)
+        } else {
+            chrono::NaiveDate::from_ymd_opt(real_today.year(), real_today.month() + 1, 1)
+        }
+        .unwrap();
+        let day = first_of_next - chrono::Duration::days(1);
+        let at = |hour: u32, minute: u32| {
+            format!("{}T{hour:02}:{minute:02}:00Z", day.format("%Y-%m-%d"))
+        };
+        // 23:45Z on that day is 00:45 on the next one in +01:00: the local
+        // day (and month) has already changed, the UTC one has not.
+        let now = chrono::DateTime::parse_from_rfc3339(&at(23, 45))
+            .unwrap()
+            .with_timezone(&zone);
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = blazer_common::ledger::Ledger::new(dir.path());
+        for (id, ts, cost) in [
+            ("late", at(23, 30), Some(0.25)),
+            ("early", at(22, 30), Some(0.50)),
+            ("unpriced", at(23, 45), None),
+        ] {
+            ledger.append(&ledger_entry(id, &ts, cost)).unwrap();
+        }
+
+        // The wide read `/usage` does: a day of margin before the local window.
+        let today = now.date_naive();
+        let from = blazer_common::ledger::Period::Week
+            .read_start_day(today)
+            .min(blazer_common::ledger::Period::Month.read_start_day(today));
+        let wide = ledger.read_since(&from);
+
+        let (usage_today, _, _) = period_totals(&wide, now, &zone);
+        // `/cost` keeps the entries whose local day falls in the period.
+        let cost_today: f64 = blazer_common::ledger::entries_in_period_in_zone(
+            &wide,
+            blazer_common::ledger::Period::Today,
+            now,
+            &zone,
+        )
+        .iter()
+        .filter_map(|e| e.cost_usd)
+        .sum();
+        let (agents_today, agents_unpriced) =
+            crate::host::spend_today_in_zone(Some(&ledger), now, &zone);
+
+        assert!((usage_today - 0.25).abs() < 1e-9, "usage: {usage_today}");
+        assert!((cost_today - 0.25).abs() < 1e-9, "cost: {cost_today}");
+        assert_eq!(agents_today, Some(0.25), "agents: {agents_today:?}");
+        assert_eq!(agents_unpriced, 1);
+        assert_eq!(usage_today, cost_today, "usage and /cost disagree");
+        assert_eq!(
+            Some(usage_today),
+            agents_today,
+            "usage and the agents list disagree"
+        );
     }
 }

@@ -5852,16 +5852,43 @@ fn build_report(slot: &AgentSlot, spec: &LaunchSpec) -> RunReport {
 /// unpriced call is not a zero — it is a hole in the total). `None` when the
 /// ledger is off (tests, a program that never turned it on): a `0.00` there
 /// would claim nothing was spent.
+///
+/// The day is the LOCAL one (encargo 277): the ledger stamps every entry in
+/// UTC and names its files by UTC day, so the read starts a day before the
+/// local midnight and each entry counts on the day it has in the reader's
+/// zone — the same filter `/cost` uses. Cutting at the UTC day shows
+/// yesterday's figure between midnight and 1 AM in Spain.
 fn spend_today(ledger: Option<&blazer_common::ledger::Ledger>) -> (Option<f64>, u64) {
+    spend_today_in_zone(ledger, chrono::Local::now(), &chrono::Local)
+}
+
+/// [`spend_today`] with the clock and the zone as parameters, so a test can
+/// fix both instead of depending on the machine's.
+pub(crate) fn spend_today_in_zone<Tz: chrono::TimeZone>(
+    ledger: Option<&blazer_common::ledger::Ledger>,
+    now: chrono::DateTime<Tz>,
+    zone: &Tz,
+) -> (Option<f64>, u64)
+where
+    Tz::Offset: std::fmt::Display,
+{
     let Some(ledger) = ledger else {
         return (None, 0);
     };
-    // The ledger stamps every entry in UTC, so the day is read in UTC too;
-    // `read_period` reuses the cached parse of the month file.
-    let today = chrono::Utc::now().date_naive();
+    // One day of UTC margin before the local day: an entry stamped on the
+    // UTC evening can already be today locally, and one stamped early on the
+    // UTC day can still be yesterday locally.
+    let wide = ledger.read_since(
+        &blazer_common::ledger::Period::Today.read_start_day(now.date_naive()),
+    );
     let mut total = 0.0;
     let mut unpriced = 0;
-    for entry in ledger.read_period(blazer_common::ledger::Period::Today, today) {
+    for entry in blazer_common::ledger::entries_in_period_in_zone(
+        &wide,
+        blazer_common::ledger::Period::Today,
+        now,
+        zone,
+    ) {
         match entry.cost_usd {
             Some(cost) => total += cost,
             None => unpriced += 1,
@@ -10368,32 +10395,64 @@ mod tests {
     /// 16-11 (Deck, point 5): the auxiliary screen shows what the day has
     /// cost, whoever spent it. A call with no known price is counted apart,
     /// never as a zero. Without a ledger there is no figure at all.
+    ///
+    /// Encargo 277: the day is the LOCAL one. With the zone fixed at +01:00,
+    /// a call stamped 23:30Z already belongs to the next local day and one
+    /// stamped 22:30Z still to the UTC day — cutting at the UTC day would
+    /// count both for the same day. The clock and the zone are parameters,
+    /// so the test does not depend on the machine's.
     #[test]
-    fn todays_spend_adds_every_entry_of_the_day_and_counts_the_unpriced_ones() {
+    fn todays_spend_counts_each_call_on_its_local_day() {
+        use chrono::Datelike;
         assert_eq!(spend_today(None), (None, 0));
+
+        let zone = chrono::FixedOffset::east_opt(3600).unwrap();
+        // The last day of the current UTC month: every entry below is stamped
+        // on that day, in the current UTC month's file, which `read_since`
+        // always reads; locally the fixture already crosses into the next
+        // month, so the month boundary is exercised too.
+        let real_today = chrono::Utc::now().date_naive();
+        let first_of_next = if real_today.month() == 12 {
+            chrono::NaiveDate::from_ymd_opt(real_today.year() + 1, 1, 1)
+        } else {
+            chrono::NaiveDate::from_ymd_opt(real_today.year(), real_today.month() + 1, 1)
+        }
+        .unwrap();
+        let day = first_of_next - chrono::Duration::days(1);
+        let at = |hour: u32, minute: u32| {
+            format!("{}T{hour:02}:{minute:02}:00Z", day.format("%Y-%m-%d"))
+        };
+        // 23:45Z on that day is 00:45 on the next one in +01:00: the local
+        // day (and month) has already changed, the UTC one has not.
+        let now = chrono::DateTime::parse_from_rfc3339(&at(23, 45))
+            .unwrap()
+            .with_timezone(&zone);
 
         let dir = tempfile::tempdir().unwrap();
         let ledger = blazer_common::ledger::Ledger::new(dir.path());
-        let today = chrono::Utc::now().date_naive();
-        let at = |day: chrono::NaiveDate, hour: u32| {
-            day.and_hms_opt(hour, 0, 0).unwrap().and_utc().to_rfc3339()
-        };
-        let yesterday = today - chrono::Duration::days(1);
+        // 00:30 locally on the next day: today.
         ledger
-            .append(&ledger_line("a", &at(today, 9), Some(0.25)))
+            .append(&ledger_line("late", &at(23, 30), Some(0.25)))
             .unwrap();
-        // Another program's call still counts: the ledger has no program column
-        // to filter by, and the day is the day.
+        // 23:30 locally on the UTC day: still yesterday locally.
         ledger
-            .append(&ledger_line("b", &at(today, 10), Some(0.5)))
+            .append(&ledger_line("early", &at(22, 30), Some(0.5)))
             .unwrap();
-        ledger.append(&ledger_line("c", &at(today, 11), None)).unwrap();
         ledger
-            .append(&ledger_line("d", &at(yesterday, 10), Some(9.0)))
+            .append(&ledger_line("unpriced", &at(23, 45), None))
+            .unwrap();
+        // Another day altogether.
+        let older = day - chrono::Duration::days(1);
+        ledger
+            .append(&ledger_line(
+                "older",
+                &format!("{}T10:00:00Z", older.format("%Y-%m-%d")),
+                Some(9.0),
+            ))
             .unwrap();
 
-        let (total, unpriced) = spend_today(Some(&ledger));
-        assert_eq!(total, Some(0.75));
+        let (total, unpriced) = spend_today_in_zone(Some(&ledger), now, &zone);
+        assert_eq!(total, Some(0.25), "only the call past local midnight counts");
         assert_eq!(unpriced, 1);
     }
 

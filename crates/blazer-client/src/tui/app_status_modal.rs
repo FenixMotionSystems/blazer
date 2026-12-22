@@ -1889,7 +1889,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = App::default();
         let sid = app.active_session_id.clone().unwrap();
-        let month = chrono::Utc::now().format("%Y-%m").to_string();
+        // The fixture's month is the local one, the month the report reads
+        // (encargo 277).
+        let month = chrono::Local::now().format("%Y-%m").to_string();
         let call = |id: &str, secs: u32| LedgerEntry {
             user: None,
             id: id.into(),

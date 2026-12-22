@@ -122,7 +122,7 @@
 //!   known, so show the token count and no percentage.
 //! * `profile` — absent means the agent runs on its provider's own model.
 //! * `spend_today_usd` / `spend_today_unpriced` — absent means nothing is
-//!   known about today's spending; show nothing rather than zero.
+//!   known about the local day's spending; show nothing rather than zero.
 //! * `focused` — absent means this session is not the one on screen.
 //! * `ext` — absent means no product said anything extra. Unknown keys inside
 //!   it are ignored, not an error.

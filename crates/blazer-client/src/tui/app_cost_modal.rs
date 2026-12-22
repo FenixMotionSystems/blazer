@@ -804,7 +804,9 @@ impl App {
         let name = format!(
             "blazer-cost-{}-{}.csv",
             modal.period_name(),
-            chrono::Utc::now().format("%Y-%m-%d")
+            // The date in the name is the day the person exports, in their
+            // own zone — not the UTC day (encargo 277).
+            chrono::Local::now().format("%Y-%m-%d")
         );
         let path = dir.join(name);
         match std::fs::write(&path, ledger::to_csv(&modal.entries)) {
