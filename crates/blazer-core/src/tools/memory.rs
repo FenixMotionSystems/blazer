@@ -473,6 +473,9 @@ async fn fetch_shared_index(
     let resp = reqwest::Client::new()
         .get(&url)
         .bearer_auth(&client.token)
+        // The same 10 s the TUI's own reader gives this request: an index
+        // that hangs must not hang the turn that asked for it.
+        .timeout(std::time::Duration::from_secs(10))
         .send()
         .await
         .map_err(|e| e.to_string())?;
@@ -480,19 +483,19 @@ async fn fetch_shared_index(
     if !status.is_success() {
         return Err(format!("HTTP {}", status.as_u16()));
     }
-    let entries: Vec<serde_json::Value> = resp.json().await.map_err(|e| e.to_string())?;
+    let body = resp.text().await.map_err(|e| e.to_string())?;
+    // One parser shared with the TUI's reader (folder_link): the bare list
+    // the per-scope route answers and the {"entries":[…]} wrapper alike. A
+    // body that is not a list of notes is an error here, not an empty index
+    // — an empty index reads as «nothing saved».
+    let entries = blazer_common::agentsmd::remote_memory_entries_from_json(&body, SHARED_SCOPE)
+        .ok_or_else(|| "the answer is not a list of notes".to_string())?;
     let files = entries
         .iter()
-        .filter_map(|entry| {
-            let name = entry.get("name")?.as_str()?.trim();
-            if name.is_empty() {
-                return None;
-            }
-            Some(FileEntry {
-                path: shared_note_path(name),
-                size_bytes: 0,
-                sections: Vec::new(),
-            })
+        .map(|entry| FileEntry {
+            path: shared_note_path(&entry.name),
+            size_bytes: 0,
+            sections: Vec::new(),
         })
         .collect();
     Ok(ScopeIndex {
@@ -786,22 +789,10 @@ pub fn extract_h1_title(content: &str) -> Option<String> {
 // Note descriptions — one line, in the note's frontmatter and in the index
 // =============================================================================
 
-/// Longest a note's description can be. It rides in the frontmatter of the
-/// note and in its MEMORY.md index line, so it stays one short line.
-pub const MAX_DESCRIPTION_CHARS: usize = 200;
-
-/// Collapse a raw description to the one line that gets stored: every
-/// whitespace run (newlines included) becomes a single space, and the text is
-/// cut at [`MAX_DESCRIPTION_CHARS`]. What is stored can therefore never break
-/// the frontmatter line or the index line it is shown in.
-pub fn sanitize_description(raw: &str) -> String {
-    raw.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(MAX_DESCRIPTION_CHARS)
-        .collect()
-}
+// The rule lives in blazer-common so this save path and the index readers
+// (the TUI's and this crate's own) cannot drift to two different caps or two
+// different sanitisers.
+pub use blazer_common::agentsmd::{sanitize_description, MAX_DESCRIPTION_CHARS};
 
 /// The byte range of a note's frontmatter fields: the lines between the
 /// opening `---` and the closing one. `None` when the content does not open
@@ -2372,6 +2363,68 @@ mod tests {
             "{index}"
         );
         assert!(index.contains("— Otra descripción"), "{index}");
+    }
+
+    // --- Encargo 276: the shared index route the server was missing ---
+
+    #[tokio::test]
+    async fn the_shared_index_reader_accepts_the_entries_wrapper_too() {
+        // `GET /api/memory` answers `{"entries":[…]}` and the per-scope route
+        // answers a bare list. One parser reads both, so a server answering
+        // either shape is understood.
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (server, _seen) = fake_server(
+            r#"{"entries":[{"scope":"project:simracing","name":"nota.md","title":"Nota"}]}"#,
+        );
+        let manifest = linked_manifest(&workspace, &server);
+
+        let out = memory_index(
+            &serde_json::json!({"scope": "shared"}),
+            Some(&manifest),
+            Some("t0k"),
+        )
+        .await
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            parsed["shared"]["files"][0]["path"],
+            "shared:nota.md",
+            "{parsed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_shared_index_reader_understands_the_servers_fixed_answer() {
+        // The same fixed text the server's route test answers with and the
+        // TUI's reader checks (encargo 276): the three sides read one
+        // contract, so they cannot drift apart in silence.
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (server, _seen) = fake_server(blazer_common::agentsmd::MEMORY_SCOPE_INDEX_JSON);
+        let manifest = linked_manifest(&workspace, &server);
+
+        let out = memory_index(
+            &serde_json::json!({"scope": "shared"}),
+            Some(&manifest),
+            Some("t0k"),
+        )
+        .await
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let paths: Vec<&str> = parsed["shared"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["shared:decisiones.md", "shared:precios.md", "shared:vieja.md"],
+            "{parsed}"
+        );
     }
 }
 #[cfg(test)]

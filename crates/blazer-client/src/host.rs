@@ -7426,6 +7426,7 @@ mod tests {
                 scope: blazer_core::tools::memory::SHARED_SCOPE.to_string(),
                 name: "decisiones.md".into(),
                 title: Some("Decisiones del proyecto".into()),
+                description: None,
             }],
         };
 

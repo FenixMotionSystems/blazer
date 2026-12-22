@@ -2909,14 +2909,6 @@ async fn main() -> Result<()> {
             get(personalization::settings_get_handler)
                 .post(personalization::settings_update_handler),
         )
-        // Memory API (shared memory as virtual remote folder).
-        .route("/api/memory", get(memory_api::index_handler))
-        .route(
-            "/api/memory/{scope}/{name}",
-            get(memory_api::get_handler)
-                .put(memory_api::put_handler)
-                .delete(memory_api::delete_handler),
-        )
         // Session sync ("git remote for sessions"): per-slug push/pull.
         .route("/api/sync", get(sync::list_slugs_handler))
         .route(
@@ -3117,6 +3109,10 @@ async fn main() -> Result<()> {
 
     let app = browser_routes()
         .merge(protected)
+        // Memory API (shared memory as virtual remote folder): mounted as one
+        // piece with its own copy of the same bearer auth, so the routes a
+        // test hits are the routes the server registers.
+        .merge(memory_api::router(accounts.clone()))
         // Anything no API route claimed is the web: its files, or the app's
         // page when the path is a view. See `web_routes`.
         .fallback_service(web_routes(web_dir))

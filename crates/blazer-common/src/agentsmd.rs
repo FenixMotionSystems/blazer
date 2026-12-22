@@ -7,6 +7,88 @@ pub struct RemoteMemoryEntry {
     pub scope: String,
     pub name: String,
     pub title: Option<String>,
+    /// What the note is for and when to open it, when the note carries one
+    /// in its frontmatter — the same field the server's index exposes.
+    pub description: Option<String>,
+}
+
+/// Longest a note's description can be. It rides in the frontmatter of the
+/// note, in its MEMORY.md index line and in the prompt's index line, so it
+/// stays one short line. It lives here so the save path (blazer-core) and
+/// the index readers cannot drift to two different caps.
+pub const MAX_DESCRIPTION_CHARS: usize = 200;
+
+/// Collapse a text to one line: every whitespace run (newlines included)
+/// becomes a single space.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Collapse a raw description to the one line that gets stored and shown:
+/// one line, cut at [`MAX_DESCRIPTION_CHARS`]. What is stored can therefore
+/// never break the frontmatter line or the index line it is shown in.
+pub fn sanitize_description(raw: &str) -> String {
+    one_line(raw).chars().take(MAX_DESCRIPTION_CHARS).collect()
+}
+
+/// The fixed body `GET /api/memory/{scope}` answers with, shared by the
+/// server's route test and by both client readers (the TUI's and the core
+/// tool's) so the three sides check one contract and cannot drift apart in
+/// silence (encargo 276). One note with a title and a description, one with
+/// only a title, and one old enough to have neither.
+pub const MEMORY_SCOPE_INDEX_JSON: &str = r#"[{"scope":"project:simracing","name":"decisiones.md","title":"Decisiones","description":"Qué se decidió y cuándo abrirla"},{"scope":"project:simracing","name":"precios.md","title":"Precios 2026"},{"scope":"project:simracing","name":"vieja.md","title":null}]"#;
+
+/// The notes of one scope as `GET /api/memory/{scope}` answers them.
+///
+/// Two shapes are accepted on purpose: the bare list the per-scope route
+/// returns and the `{"entries":[…]}` wrapper `GET /api/memory` has always
+/// answered — installed clients already parse both, so a server answering
+/// either is understood. `None` when the body is not a list of notes at all:
+/// the callers decide what that means (the prompt says nothing; the tool
+/// reports that the index could not be read, which is not the same as empty).
+///
+/// `scope` is the name this side gives the entries — `shared` on a linked
+/// machine, the word `memory_read` takes. The server's own scope string
+/// (`project:<slug>`) is its business, not the model's.
+///
+/// Names are trimmed and nameless entries dropped; titles and descriptions
+/// are one line each, the description cut at [`MAX_DESCRIPTION_CHARS`] — the
+/// prompt block must not grow without limit.
+pub fn remote_memory_entries_from_json(
+    body: &str,
+    scope: &str,
+) -> Option<Vec<RemoteMemoryEntry>> {
+    let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
+    let items = match &parsed {
+        serde_json::Value::Array(items) => items,
+        serde_json::Value::Object(map) => map.get("entries")?.as_array()?,
+        _ => return None,
+    };
+    Some(
+        items
+            .iter()
+            .filter_map(|entry| {
+                let name = entry.get("name")?.as_str()?.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                Some(RemoteMemoryEntry {
+                    scope: scope.to_string(),
+                    name: name.to_string(),
+                    title: entry
+                        .get("title")
+                        .and_then(|value| value.as_str())
+                        .map(one_line)
+                        .filter(|title| !title.is_empty()),
+                    description: entry
+                        .get("description")
+                        .and_then(|value| value.as_str())
+                        .map(sanitize_description)
+                        .filter(|description| !description.is_empty()),
+                })
+            })
+            .collect(),
+    )
 }
 
 const MAX_FILE_SIZE_BYTES: u64 = 40 * 1024;
@@ -149,10 +231,17 @@ pub(crate) fn render_memory_prompt(
                 .to_string(),
         );
         for entry in remote_entries {
-            let title = entry.title.as_deref().unwrap_or(&entry.name);
+            // The same rule the local index line (MEMORY.md) uses: the
+            // description when the note carries one — it says what the note
+            // is for and when to open it — and the title otherwise.
+            let text = entry
+                .description
+                .as_deref()
+                .or(entry.title.as_deref())
+                .unwrap_or(&entry.name);
             lines.push(format!(
                 "- [{}] {} — {}:{}",
-                entry.scope, title, entry.scope, entry.name
+                entry.scope, text, entry.scope, entry.name
             ));
         }
     }
@@ -670,11 +759,13 @@ mod tests {
                 scope: "shared".to_string(),
                 name: "precios.md".to_string(),
                 title: Some("Precios 2026".to_string()),
+                description: None,
             },
             RemoteMemoryEntry {
                 scope: "shared".to_string(),
                 name: "project.md".to_string(),
                 title: None,
+                description: None,
             },
         ];
 
@@ -692,6 +783,7 @@ mod tests {
             scope: "shared".to_string(),
             name: "precios.md".to_string(),
             title: Some("Precios 2026".to_string()),
+            description: None,
         }];
         let prompt = render_memory_prompt(Vec::new(), &entries);
         assert!(prompt.contains("coexist"), "{prompt}");
@@ -731,5 +823,111 @@ mod tests {
         let prompt = render_memory_prompt(files, &[]);
         assert!(prompt.contains("Riego"), "{prompt}");
         assert!(!prompt.contains("Cuándo regar"), "{prompt}");
+    }
+
+    // --- Encargo 276: the shared memory index the server lists ---
+
+    #[test]
+    fn the_shared_index_reader_understands_the_servers_fixed_answer() {
+        // The fixed text both sides check (encargo 276): the server's route
+        // test answers with these bytes, and this parser — the one the TUI
+        // and the core tool share — must read them.
+        let entries = remote_memory_entries_from_json(MEMORY_SCOPE_INDEX_JSON, "shared")
+            .expect("the fixed answer is a list of notes");
+        assert_eq!(
+            entries,
+            vec![
+                RemoteMemoryEntry {
+                    scope: "shared".into(),
+                    name: "decisiones.md".into(),
+                    title: Some("Decisiones".into()),
+                    description: Some("Qué se decidió y cuándo abrirla".into()),
+                },
+                RemoteMemoryEntry {
+                    scope: "shared".into(),
+                    name: "precios.md".into(),
+                    title: Some("Precios 2026".into()),
+                    description: None,
+                },
+                RemoteMemoryEntry {
+                    scope: "shared".into(),
+                    name: "vieja.md".into(),
+                    title: None,
+                    description: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_shared_index_reader_also_accepts_the_entries_wrapper() {
+        // `GET /api/memory` has always answered `{"entries":[…]}`: a server
+        // that answers the per-scope route with that shape is understood too.
+        let wrapped = format!("{{\"entries\":{}}}", MEMORY_SCOPE_INDEX_JSON);
+        let entries = remote_memory_entries_from_json(&wrapped, "shared")
+            .expect("the wrapper is a list of notes too");
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        assert_eq!(entries[0].name, "decisiones.md");
+    }
+
+    #[test]
+    fn a_shared_index_that_is_not_a_list_names_no_notes() {
+        assert!(remote_memory_entries_from_json("not json", "shared").is_none());
+        assert!(remote_memory_entries_from_json(r#"{"error":"nope"}"#, "shared").is_none());
+        assert!(
+            remote_memory_entries_from_json(r#"{"entries":"nope"}"#, "shared").is_none()
+        );
+        // A list that is a list, even an empty one, is an answer.
+        assert_eq!(remote_memory_entries_from_json("[]", "shared"), Some(vec![]));
+    }
+
+    #[test]
+    fn a_wire_description_is_one_line_and_keeps_its_cap() {
+        // The prompt block must not grow without limit: a description that
+        // arrives with newlines or past the cap is cut the same way
+        // `memory_save` cuts the ones it writes.
+        let body = serde_json::json!([{
+            "name": "a.md",
+            "description": format!("  línea uno\nlínea dos  {}", "x".repeat(MAX_DESCRIPTION_CHARS))
+        }])
+        .to_string();
+        let entries = remote_memory_entries_from_json(&body, "shared").unwrap();
+        let description = entries[0].description.as_deref().unwrap();
+        assert!(!description.contains('\n'), "{description:?}");
+        assert!(
+            description.chars().count() <= MAX_DESCRIPTION_CHARS,
+            "{description:?}"
+        );
+        assert!(description.starts_with("línea uno línea dos"), "{description:?}");
+    }
+
+    #[test]
+    fn the_prompt_shows_the_description_where_the_local_index_does() {
+        // The local index line (MEMORY.md) shows the note's description when
+        // it has one and its title otherwise; the shared line follows the
+        // same rule, in the same shape — no new format.
+        let entries = vec![
+            RemoteMemoryEntry {
+                scope: "shared".into(),
+                name: "riego.md".into(),
+                title: Some("Riego".into()),
+                description: Some("Cuándo regar".into()),
+            },
+            RemoteMemoryEntry {
+                scope: "shared".into(),
+                name: "precios.md".into(),
+                title: Some("Precios 2026".into()),
+                description: None,
+            },
+        ];
+        let prompt = render_memory_prompt(Vec::new(), &entries);
+        assert!(
+            prompt.contains("[shared] Cuándo regar — shared:riego.md"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("[shared] Precios 2026 — shared:precios.md"),
+            "{prompt}"
+        );
     }
 }
