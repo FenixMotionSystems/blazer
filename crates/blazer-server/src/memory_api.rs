@@ -4,8 +4,10 @@ use std::sync::Arc;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
+    middleware,
     response::IntoResponse,
-    Json,
+    routing::get,
+    Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -146,6 +148,43 @@ fn memory_entry(scope: &str, name: &str, content: &str) -> MemoryIndexEntry {
     }
 }
 
+/// The notes of one memory directory, as the index lists them: the walk
+/// `index_handler` always did, apart so the per-scope route reuses it. The
+/// caller decides what a failure means — the whole index skips a scope it
+/// cannot read; the per-scope route answers with the error.
+fn memory_entries_in(
+    scope: &str,
+    dir: &std::path::Path,
+) -> std::io::Result<Vec<MemoryIndexEntry>> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            if !is_memory_file(&name) {
+                continue;
+            }
+
+            let content = std::fs::read_to_string(&path).ok();
+            let entry = match content.as_deref() {
+                Some(content) => memory_entry(scope, &name, content),
+                None => MemoryIndexEntry {
+                    scope: scope.to_string(),
+                    name,
+                    title: None,
+                    description: None,
+                },
+            };
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
 /// GET /api/memory — Index of all memory files across scopes.
 pub async fn index_handler(State(state): State<Arc<crate::AppState>>) -> impl IntoResponse {
     let mut entries = Vec::new();
@@ -153,37 +192,54 @@ pub async fn index_handler(State(state): State<Arc<crate::AppState>>) -> impl In
     for scope in all_scopes(&state) {
         let scope = scope.as_str();
         if let Ok(dir) = scope_dir(&state, scope) {
-            if let Ok(read_dir) = std::fs::read_dir(&dir) {
-                for entry in read_dir.flatten() {
-                    let path = entry.path();
-                    if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
-                        let name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("")
-                            .to_string();
-                        if !is_memory_file(&name) {
-                            continue;
-                        }
-
-                        let content = std::fs::read_to_string(&path).ok();
-                        let entry = match content.as_deref() {
-                            Some(content) => memory_entry(scope, &name, content),
-                            None => MemoryIndexEntry {
-                                scope: scope.to_string(),
-                                name: name.clone(),
-                                title: None,
-                                description: None,
-                            },
-                        };
-                        entries.push(entry);
-                    }
-                }
+            // A scope that cannot be read is skipped, as it always was: the
+            // whole index must not fail over one unreadable folder.
+            if let Ok(mut scope_entries) = memory_entries_in(scope, &dir) {
+                entries.append(&mut scope_entries);
             }
         }
     }
 
     Json(json!({ "entries": entries }))
+}
+
+/// GET /api/memory/:scope — the notes of one scope, as a bare list.
+///
+/// The shape the linked clients already parse (`[{scope,name,title,description?}]`),
+/// so deploying the server fixes them without an update (encargo 276). Unknown
+/// scope or unusable slug: 404. A valid scope with no folder yet: 200 with an
+/// empty list. A folder that exists but cannot be read: an error, never an
+/// empty list that reads as «nothing saved».
+pub async fn scope_index_handler(
+    State(state): State<Arc<crate::AppState>>,
+    Path(scope): Path<String>,
+) -> impl IntoResponse {
+    let dir = scope_dir(&state, &scope)?;
+    let mut entries = match memory_entries_in(&scope, &dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    // Stable order by name: two clients of one project see the same list.
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(Json(entries))
+}
+
+/// The memory routes as one piece, with the same bearer auth their neighbours
+/// get: `main` merges this and a test hits the registered paths, so the two
+/// cannot drift apart.
+pub fn router(accounts: crate::api_auth::Accounts) -> Router<Arc<crate::AppState>> {
+    Router::new()
+        .route("/api/memory", get(index_handler))
+        .route("/api/memory/{scope}", get(scope_index_handler))
+        .route(
+            "/api/memory/{scope}/{name}",
+            get(get_handler).put(put_handler).delete(delete_handler),
+        )
+        .layer(middleware::from_fn_with_state(
+            accounts,
+            crate::api_auth::require_token,
+        ))
 }
 
 /// GET /api/memory/:scope/:name — Read a memory file.
@@ -483,5 +539,236 @@ mod tests {
         let old = memory_entry("workspace", "vieja.md", "# Vieja\n\nTexto.\n");
         assert_eq!(old.title.as_deref(), Some("Vieja"));
         assert_eq!(old.description, None);
+    }
+
+    // --- Encargo 276: GET /api/memory/{scope}, through the registered route ---
+
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    const PASSWORD: &str = "secreta-de-verdad";
+
+    /// The app as `main` mounts it: the memory routes with their bearer auth,
+    /// over a state whose storage lives in a temp directory. Returns the
+    /// router and a valid token.
+    fn app(worktrees: &std::path::Path) -> (axum::Router, String) {
+        let state = crate::project_root_tests::test_state_with_worktrees_dir(worktrees);
+        let mut store = blazer_common::accounts::AccountStore::default();
+        store.create_admin("ana", PASSWORD).unwrap();
+        let (token, _) = store.login("ana", PASSWORD).unwrap();
+        let state = crate::AppState {
+            accounts: std::sync::Arc::new(tokio::sync::RwLock::new(store)),
+            ..state
+        };
+        let accounts = state.accounts.clone();
+        (router(accounts).with_state(std::sync::Arc::new(state)), token)
+    }
+
+    fn get_request(uri: &str, token: Option<&str>) -> Request<Body> {
+        let builder = Request::builder().method("GET").uri(uri);
+        let builder = match token {
+            Some(token) => builder.header("authorization", format!("Bearer {token}")),
+            None => builder,
+        };
+        builder.body(Body::empty()).unwrap()
+    }
+
+    async fn call(app: &axum::Router, request: Request<Body>) -> (StatusCode, Vec<u8>) {
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        (status, body.to_vec())
+    }
+
+    /// The project fixture the fixed contract text describes: three notes,
+    /// written out of order so the list's order proves the sort, plus the
+    /// files that are not memories.
+    fn simracing(worktrees: &std::path::Path) {
+        let memory = worktrees.join("projects").join("simracing").join("memory");
+        std::fs::create_dir_all(&memory).unwrap();
+        std::fs::write(memory.join("vieja.md"), "Sin encabezado.\n").unwrap();
+        std::fs::write(memory.join("precios.md"), "# Precios 2026\n\n45 EUR.\n").unwrap();
+        std::fs::write(
+            memory.join("decisiones.md"),
+            "---\ndescription: \"Qué se decidió y cuándo abrirla\"\n---\n# Decisiones\n\nLo acordado.\n",
+        )
+        .unwrap();
+        std::fs::write(memory.join("MEMORY.md"), "# MEMORY.md\n").unwrap();
+        std::fs::write(memory.join("SKILLS.md"), "# SKILLS.md\n").unwrap();
+        std::fs::write(memory.join("notas.txt"), "no es markdown").unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_scope_route_lists_the_projects_notes_as_the_fixed_contract() {
+        let tmp = tempfile::tempdir().unwrap();
+        simracing(tmp.path());
+        let (app, token) = app(tmp.path());
+
+        let (status, body) = call(
+            &app,
+            get_request("/api/memory/project:simracing", Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = String::from_utf8(body).unwrap();
+        // The exact shape the installed clients parse (encargo 276): the same
+        // fixed text the shared parser and both readers check.
+        let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let contract: serde_json::Value =
+            serde_json::from_str(blazer_common::agentsmd::MEMORY_SCOPE_INDEX_JSON).unwrap();
+        assert_eq!(answer, contract, "{body}");
+        // Sorted by name, not by creation order, and without the files that
+        // are not memories.
+        let names: Vec<&str> = answer
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["decisiones.md", "precios.md", "vieja.md"],
+            "{body}"
+        );
+        // And the real answer is readable by the parser the clients share.
+        let entries = blazer_common::agentsmd::remote_memory_entries_from_json(&body, "shared")
+            .expect("the route answers a list of notes");
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        assert_eq!(entries[0].name, "decisiones.md");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_scope_or_an_unusable_slug_is_a_404() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, token) = app(tmp.path());
+        for uri in [
+            "/api/memory/invented",
+            "/api/memory/project:",
+            "/api/memory/project:%2E%2E",
+        ] {
+            let (status, _) = call(&app, get_request(uri, Some(&token))).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_valid_scope_with_no_folder_yet_answers_an_empty_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, token) = app(tmp.path());
+        let (status, body) = call(
+            &app,
+            get_request("/api/memory/project:novato", Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(String::from_utf8(body).unwrap(), "[]");
+    }
+
+    #[tokio::test]
+    async fn the_scope_route_asks_for_a_credential_like_its_neighbours() {
+        let tmp = tempfile::tempdir().unwrap();
+        simracing(tmp.path());
+        let (app, token) = app(tmp.path());
+        // No credential, and a wrong one: 401, never the list.
+        let (status, _) = call(&app, get_request("/api/memory/project:simracing", None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(
+            &app,
+            get_request("/api/memory/project:simracing", Some("garbage")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // The neighbouring read route answers the same, so the new route is
+        // not a door the others are not.
+        let (status, _) = call(
+            &app,
+            get_request("/api/memory/project:simracing/precios.md", None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(
+            &app,
+            get_request(
+                "/api/memory/project:simracing/precios.md",
+                Some(&token),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_bound_project_lists_the_owners_notes() {
+        // `.bound-to` is resolved by `scope_dir`, as the read and write
+        // routes already do: the shared index follows it too.
+        let tmp = tempfile::tempdir().unwrap();
+        let projects = tmp.path().join("projects");
+        let owner = projects.join("owner").join("memory");
+        std::fs::create_dir_all(&owner).unwrap();
+        std::fs::write(owner.join("nota.md"), "# Nota del dueño\n").unwrap();
+        let bound = projects.join("bound").join("memory");
+        std::fs::create_dir_all(&bound).unwrap();
+        std::fs::write(bound.join(".bound-to"), "owner").unwrap();
+
+        let (app, token) = app(tmp.path());
+        let (status, body) = call(
+            &app,
+            get_request("/api/memory/project:bound", Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = String::from_utf8(body).unwrap();
+        assert!(body.contains("nota.md"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_read_is_an_error_not_an_empty_list() {
+        // `<project>/memory` as a regular file: the scope exists but cannot
+        // be listed. An empty list here would read as «nothing saved».
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("projects").join("roto");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("memory"), "no soy una carpeta").unwrap();
+
+        let (app, token) = app(tmp.path());
+        let (status, _) = call(&app, get_request("/api/memory/project:roto", Some(&token))).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn the_whole_index_keeps_its_entries_wrapper() {
+        // `GET /api/memory` must not change what it answers (encargo 276).
+        let tmp = tempfile::tempdir().unwrap();
+        simracing(tmp.path());
+        let (app, token) = app(tmp.path());
+        let (status, body) = call(&app, get_request("/api/memory", Some(&token))).await;
+        assert_eq!(status, StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let entries = body["entries"].as_array().expect("the wrapper is kept");
+        let names: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"decisiones.md"), "{body}");
+    }
+
+    #[test]
+    fn the_walk_distinguishes_a_missing_folder_from_an_unreadable_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Missing: NotFound, which the route answers with an empty list.
+        let missing = memory_entries_in("project:x", &tmp.path().join("nope"));
+        assert_eq!(missing.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        // A file where the folder should be: another error, which the route
+        // answers with a 500 — never with an empty list.
+        let file = tmp.path().join("archivo");
+        std::fs::write(&file, "x").unwrap();
+        let not_a_dir = memory_entries_in("project:x", &file);
+        assert_ne!(
+            not_a_dir.unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
     }
 }

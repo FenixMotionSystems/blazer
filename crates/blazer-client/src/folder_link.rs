@@ -154,42 +154,7 @@ pub(crate) fn memory_index_url(base_url: &str, slug: &str) -> String {
     )
 }
 
-/// `GET /api/memory/project:<slug>` → the titles of the project's memory, for
-/// the prompt block.
-///
-/// Titles only: the block is an index, and the note itself is read with
-/// `memory_read shared:<name>` when the model needs it. Anything that is not a
-/// list of named notes leaves an empty index — the prompt then says nothing
-/// about a memory that is not there, instead of naming a note nobody can open.
-pub(crate) fn memory_entries_from_api(
-    body: &str,
-) -> Vec<blazer_common::agentsmd::RemoteMemoryEntry> {
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|parsed| parsed.as_array().cloned())
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(|entry| {
-                    let name = entry.get("name")?.as_str()?.trim();
-                    if name.is_empty() {
-                        return None;
-                    }
-                    Some(blazer_common::agentsmd::RemoteMemoryEntry {
-                        scope: blazer_core::tools::memory::SHARED_SCOPE.to_string(),
-                        name: name.to_string(),
-                        title: entry
-                            .get("title")
-                            .and_then(|t| t.as_str())
-                            .map(str::to_string),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// The project's memory titles, asked of the server.
+/// The project's memory notes, asked of the server.
 ///
 /// One answer for both surfaces: the TUI's block and the prompt of a host
 /// agent (`blazer run`, the MCP) are the same list, fetched the same way, so
@@ -218,7 +183,16 @@ pub(crate) async fn fetch_memory_entries(
     let Ok(body) = response.text().await else {
         return Vec::new();
     };
-    memory_entries_from_api(&body)
+    // One parser shared with the core tool's reader: the bare list the
+    // per-scope route answers and the {"entries":[…]} wrapper alike.
+    // Anything that is not a list of named notes leaves an empty index — the
+    // prompt then says nothing about a memory that is not there, instead of
+    // naming a note nobody can open.
+    blazer_common::agentsmd::remote_memory_entries_from_json(
+        &body,
+        blazer_core::tools::memory::SHARED_SCOPE,
+    )
+    .unwrap_or_default()
 }
 
 /// The body of the announcement the server stores: which machine, which path.
@@ -504,14 +478,16 @@ mod tests {
     /// one addressed the way `memory_read` takes it.
     #[test]
     fn the_memory_index_keeps_the_notes_with_a_name() {
-        let entries = memory_entries_from_api(
+        let entries = blazer_common::agentsmd::remote_memory_entries_from_json(
             &serde_json::json!([
                 { "name": "decisiones.md", "title": "Decisiones" },
                 { "name": "  " },
                 { "title": "sin nombre" }
             ])
             .to_string(),
-        );
+            blazer_core::tools::memory::SHARED_SCOPE,
+        )
+        .unwrap();
 
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert_eq!(entries[0].name, "decisiones.md");
@@ -521,8 +497,45 @@ mod tests {
 
     #[test]
     fn a_memory_index_that_is_not_a_list_names_no_notes() {
-        assert!(memory_entries_from_api(r#"{"error":"nope"}"#).is_empty());
-        assert!(memory_entries_from_api("not json").is_empty());
+        let parse = |body: &str| {
+            blazer_common::agentsmd::remote_memory_entries_from_json(
+                body,
+                blazer_core::tools::memory::SHARED_SCOPE,
+            )
+            .unwrap_or_default()
+        };
+        assert!(parse(r#"{"error":"nope"}"#).is_empty());
+        assert!(parse("not json").is_empty());
+    }
+
+    #[test]
+    fn the_tui_reader_understands_the_servers_fixed_answer() {
+        // The same fixed text the server's route test answers with and the
+        // core's reader checks (encargo 276): the three sides read one
+        // contract, so they cannot drift apart in silence.
+        let entries = blazer_common::agentsmd::remote_memory_entries_from_json(
+            blazer_common::agentsmd::MEMORY_SCOPE_INDEX_JSON,
+            blazer_core::tools::memory::SHARED_SCOPE,
+        )
+        .expect("the fixed answer is a list of notes");
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        assert_eq!(entries[0].name, "decisiones.md");
+        assert_eq!(entries[0].title.as_deref(), Some("Decisiones"));
+        assert_eq!(
+            entries[0].description.as_deref(),
+            Some("Qué se decidió y cuándo abrirla")
+        );
+        // And the wrapper `GET /api/memory` has always answered is read too.
+        let wrapped = format!(
+            "{{\"entries\":{}}}",
+            blazer_common::agentsmd::MEMORY_SCOPE_INDEX_JSON
+        );
+        let entries = blazer_common::agentsmd::remote_memory_entries_from_json(
+            &wrapped,
+            blazer_core::tools::memory::SHARED_SCOPE,
+        )
+        .expect("the wrapper is a list of notes too");
+        assert_eq!(entries.len(), 3, "{entries:?}");
     }
 
     #[test]
