@@ -1242,6 +1242,11 @@ pub async fn memory_save(
     let previous = std::fs::read_to_string(&target)
         .ok()
         .and_then(|old| note_description(&old));
+    // A content with a header of its own that says nothing about the
+    // description has not dropped it either: the old one goes into that header.
+    let description = description
+        .filter(|d| !d.trim().is_empty())
+        .or_else(|| previous.as_deref().filter(|_| note_description(content).is_none()));
     let merged = merge_note_description(content, description, previous.as_deref());
 
     std::fs::write(&target, &merged)
@@ -2094,6 +2099,23 @@ mod tests {
             index.contains("- [riego.md](riego.md) — Cuándo regar los tomates"),
             "{index}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_update_with_a_header_of_its_own_keeps_the_description_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = manifest_with_workspace(dir.path());
+        for args in [
+            serde_json::json!({"scope": "project", "path": "riego.md",
+                "content": "# Riego\n", "description": "Cuándo regar"}),
+            serde_json::json!({"scope": "project", "path": "riego.md",
+                "content": "---\ntags: [huerto]\n---\n# Riego\n\nPor la tarde.\n"}),
+        ] {
+            memory_save(&args, Some(&manifest), None).await.unwrap();
+        }
+        let note = std::fs::read_to_string(dir.path().join("riego.md")).unwrap();
+        assert_eq!(note_description(&note).as_deref(), Some("Cuándo regar"), "{note}");
+        assert!(note.contains("tags: [huerto]") && note.contains("Por la tarde"), "{note}");
     }
 
     #[tokio::test]
