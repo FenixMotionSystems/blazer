@@ -108,12 +108,11 @@ use a different `BLAZER_HOME` do not see each other.
 ## Sessions that share a git worktree
 
 Two live sessions working in the same git worktree step on each other: edits,
-uncommitted changes and commits interleave, and until now neither session knew
-the other was there (three sessions did exactly that on 20-12). Blazer now
-warns, without blocking anybody or asking anything.
+uncommitted changes and commits interleave, and neither session knows the other
+is there. Blazer warns, without blocking anybody or asking anything.
 
 When a session or a headless agent **starts a turn** in a git repository and
-another **live** session of this machine works in the same git worktree:
+another session of this machine is **working** in the same git worktree:
 
 - the person sees one short card naming the other session — once per distinct
   session, and again only when a different one appears;
@@ -126,7 +125,8 @@ The details that matter:
 
 - **«Live» is real live.** The check asks the other processes now, through the
   same doors `list_sessions` uses. A window that closed or was killed does not
-  answer and does not count.
+  answer and does not count. Neither does a session that is open but at rest,
+  or an agent that has finished: only one with a turn in flight does.
 - **The comparison is the git worktree root, not the folder.** Two subfolders
   of one worktree share its root and do warn each other; two worktrees of one
   repository have two roots and never do.

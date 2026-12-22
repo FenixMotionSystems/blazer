@@ -677,7 +677,9 @@ impl App {
         let mut candidates: Vec<Candidate> = Vec::new();
         // This window's other sessions.
         for (id, state) in &self.sessions {
-            if id == session_id {
+            // Open but at rest is not working in the folder: a person keeps
+            // several windows open, and warning about each would be noise.
+            if id == session_id || !state.is_agent_running {
                 continue;
             }
             // The turning session's own subagents do not count.
@@ -693,7 +695,10 @@ impl App {
         // The other processes of this machine, as the look left them. A
         // session on another machine cannot share a folder.
         for peer in self.session_peers.list() {
-            if peer.home != PeerHome::Machine || candidates.iter().any(|c| c.id == peer.id) {
+            if peer.home != PeerHome::Machine
+                || peer.state != PeerState::Working
+                || candidates.iter().any(|c| c.id == peer.id)
+            {
                 continue;
             }
             candidates.push(Candidate {
@@ -2120,6 +2125,7 @@ mod tests {
         for id in [&first, &second] {
             if let Some(state) = app.sessions.get_mut(id) {
                 state.workspace_dir = Some(dir.to_path_buf());
+                state.is_agent_running = true;
             }
         }
         (app, first, second)
@@ -2162,6 +2168,7 @@ mod tests {
         app.new_session();
         let third = app.active_session_id.clone().unwrap();
         app.sessions.get_mut(&third).unwrap().workspace_dir = Some(dir.path().to_path_buf());
+        app.sessions.get_mut(&third).unwrap().is_agent_running = true;
         app.notice_shared_worktree(&first, dir.path()).await;
         assert_eq!(app.shared_folder_toasted.len(), 2, "a new session warns");
         assert_eq!(
@@ -2182,6 +2189,20 @@ mod tests {
 
         assert_eq!(app.toasts.iter().count(), 0);
         assert!(app.sessions.get(&first).unwrap().pending_runtime_notes.is_empty());
+    }
+
+    /// A session that is open but at rest is not working in the folder.
+    #[tokio::test]
+    async fn a_session_at_rest_does_not_warn_until_it_works() {
+        let Some(dir) = git_repo() else { return };
+        let (mut app, first, second) = app_in(dir.path());
+        app.sessions.get_mut(&second).unwrap().is_agent_running = false;
+        app.notice_shared_worktree(&first, dir.path()).await;
+        assert_eq!(app.toasts.iter().count(), 0, "at rest: nothing to say");
+
+        app.sessions.get_mut(&second).unwrap().is_agent_running = true;
+        app.notice_shared_worktree(&first, dir.path()).await;
+        assert_eq!(app.toasts.iter().count(), 1, "working: now it warns");
     }
 
     /// Two worktrees of one repository do not step on each other.

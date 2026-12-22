@@ -2,7 +2,7 @@
 //!
 //! Two live sessions working in the same git worktree step on each other:
 //! edits, uncommitted changes and commits interleave, and neither session
-//! knows the other is there (three sessions did exactly that on 20-12). This
+//! knows the other is there. This
 //! module is the pure half of the notice: given the folders the other live
 //! sessions work in, it says which of them share our worktree, and words the
 //! note the model reads. Who counts as live, and where the note goes, is the

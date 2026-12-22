@@ -2709,7 +2709,11 @@ impl Host {
             .list()
             .into_iter()
             .filter(|peer| {
-                peer.id != exclude && peer.home != blazer_core::peer_sessions::PeerHome::Server
+                // A finished agent stays registered, to be written to: only
+                // one with a turn in flight is working in the folder.
+                peer.id != exclude
+                    && peer.home != blazer_core::peer_sessions::PeerHome::Server
+                    && peer.state == blazer_core::peer_sessions::PeerState::Working
             })
             .map(|peer| blazer_core::shared_folder::Candidate {
                 id: peer.id,
@@ -2736,6 +2740,18 @@ impl Host {
         // changes in the origin are reported, not moved: they do not travel.
         let mut worktree = None;
         if let Some(name) = spec.worktree.clone() {
+            // The refusal for a taken agent name comes before anything is
+            // created: after it, it would leave a worktree nobody works in.
+            if let Some(agent) = spec.name.as_deref().filter(|agent| !agent.trim().is_empty()) {
+                if self
+                    .lock()
+                    .agents
+                    .get(agent)
+                    .is_some_and(|slot| status_is_live(&slot.summary.status))
+                {
+                    return Err(anyhow!("ya hay un agente llamado «{agent}»"));
+                }
+            }
             let base = blazer_core::blazer_dir().join("worktrees");
             match blazer_core::worktree::create_own_worktree(&spec.cwd, &base, &name) {
                 Ok(created) => {
@@ -8005,6 +8021,51 @@ mod tests {
         let _ = host
             .wait_stop(&[name], Some(Duration::from_secs(15)))
             .await;
+    }
+
+    /// An agent name already in use is refused before the worktree exists: a
+    /// refused start must not leave a folder and a branch nobody works in.
+    #[test]
+    fn a_refused_agent_name_leaves_no_worktree_behind() {
+        let Some(repo) = git_repo() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_with(dir.path());
+        host.lock().agents.insert("vega".into(), a_slot("vega", "running"));
+        let mut spec = spec(repo.path(), "x");
+        spec.name = Some("vega".into());
+        spec.worktree = Some("huerfano".into());
+        let error = host
+            .start_with_test_provider(
+                spec,
+                ScriptedProvider::new(vec![text("listo")]),
+                "fake",
+                "fake-model",
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("vega"), "{error}");
+        assert_eq!(git_output(repo.path(), &["branch", "--list", "blazer/huerfano"]), "");
+    }
+
+    /// Only an agent with a turn in flight shares the folder: a finished one
+    /// stays registered for messages, and would warn for ever.
+    #[tokio::test]
+    async fn a_finished_agent_does_not_share_the_folder() {
+        use blazer_core::peer_sessions::{PeerHome, PeerRegistration, PeerState};
+        let Some(repo) = git_repo() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_with(dir.path());
+        let _inbox = host.peers.register(PeerRegistration {
+            id: "otro".into(),
+            name: "vega".into(),
+            project: "repo".into(),
+            cwd: Some(repo.path().to_string_lossy().to_string()),
+            machine: "casa".into(),
+            home: PeerHome::Instance,
+            state: PeerState::Idle,
+        });
+        assert!(host.shared_folder_sharers("yo", repo.path()).await.is_empty());
+        host.peers.set_state("otro", PeerState::Working);
+        assert_eq!(host.shared_folder_sharers("yo", repo.path()).await.len(), 1);
     }
 
     /// A folder that is not a git repository is a clear error, and no agent is
