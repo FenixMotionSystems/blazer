@@ -15,7 +15,7 @@ use super::*;
 
 /// Whether a tool name is a paid generation: the one kind of call the plain
 /// permission window must never answer, not even with «allow always».
-fn is_generation_tool(tool_name: &str) -> bool {
+pub(super) fn is_generation_tool(tool_name: &str) -> bool {
     matches!(
         ToolType::from_name(tool_name),
         Some(ToolType::GenerateImage | ToolType::GenerateVideo)
@@ -63,6 +63,20 @@ impl App {
                     "generation approval card queued"
                 );
                 self.generation_queue.push(card);
+                // Its card waits until that session is in front: say so, or
+                // the generation waits for somebody who does not know.
+                if self.active_session_id.as_deref() != Some(session_id) {
+                    let name = self
+                        .sessions
+                        .get(session_id)
+                        .map(|s| super::app_peers::peer_name(session_id, s))
+                        .unwrap_or_default();
+                    let title = crate::tr!(self, "genapp-background-title").to_string();
+                    let body =
+                        crate::tr!(self, "genapp-background-body", name = name).to_string();
+                    self.toasts
+                        .push(crate::tui::toast::ToastKind::Warning, title, body);
+                }
                 self.pump_generation_queue();
             }
             Err(reason) => {
@@ -323,6 +337,12 @@ mod tests {
     }
 
     fn ask_generation(app: &mut App, session_id: &str, tool_id: &str, args: serde_json::Value) {
+        // A turn in flight always has its answer open; that is where the call
+        // is painted and its status kept.
+        if let Some(s) = app.sessions.get_mut(session_id) {
+            s.streaming_response
+                .get_or_insert_with(crate::tui::models::StreamingResponse::new);
+        }
         app.handle_session_agent_message(
             session_id,
             AgentMessage::ToolRequest {
@@ -442,6 +462,35 @@ mod tests {
         }
     }
 
+    /// Stopping the turn takes its card with it: approved afterwards, it would
+    /// pay for a generation nobody is waiting for.
+    #[test]
+    fn stopping_the_turn_drops_its_cards_covered_or_not() {
+        let mut app = App::default();
+        let sid = app.active_session_id.clone().expect("default session");
+        ask_generation(&mut app, &sid, "t-1", image_call());
+        ask_generation(&mut app, &sid, "t-2", image_call());
+        app.modal = Some(AppModal::ImagePreview("/tmp/otra.png".into()));
+        app.abandon_active_turn();
+        assert!(app.generation_queue.is_empty());
+        app.close_modal();
+        app.pump_generation_queue();
+        assert!(!card_open(&app), "no card comes back for a stopped turn");
+    }
+
+    /// Once answered, the session works: it no longer says it waits.
+    #[test]
+    fn an_approved_generation_no_longer_waits_for_the_person() {
+        let mut app = App::default();
+        let sid = app.active_session_id.clone().expect("default session");
+        ask_generation(&mut app, &sid, "t-1", image_call());
+        assert!(app.sessions[&sid].generation_waits());
+        arm_card(&mut app);
+        app.handle_generation_approval_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!card_open(&app));
+        assert!(!app.sessions[&sid].generation_waits());
+    }
+
     /// A generation of a session that is not on screen waits until that
     /// session is in front; it does not cover the session the person is
     /// reading.
@@ -457,6 +506,10 @@ mod tests {
         app.pump_generation_queue();
         assert!(!card_open(&app), "the card of a background session waits");
         assert_eq!(app.generation_queue.len(), 1);
+        // And it does not wait in silence.
+        assert_eq!(app.toasts.iter().count(), 1, "the person is told");
+        assert!(app.sessions["otra"].generation_waits());
+        assert!(!app.sessions[&front].generation_waits());
         app.active_session_id = Some("otra".into());
         app.pump_generation_queue();
         assert_eq!(shown_tool_id(&app).as_deref(), Some("t-gen"));

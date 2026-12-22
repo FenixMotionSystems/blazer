@@ -6,7 +6,10 @@ use blazer_common::llm::ImageAttachment;
 use blazer_common::ChatMessage;
 use blazer_core::protocol::HostMessage;
 
-use super::models::{PendingApproval, PendingUserQuestion, StreamingResponse, ToolStub};
+use super::models::{
+    PendingApproval, PendingUserQuestion, StreamingResponse, ToolStub,
+};
+use blazer_common::protocol::ToolStatus;
 use blazer_core::command_queue::CommandQueue;
 use blazer_core::tools::SuperShellState;
 
@@ -256,6 +259,18 @@ pub struct StashedDraft {
 }
 
 impl TuiSessionState {
+    /// Whether a paid generation of this session waits for the person. It never
+    /// enters `pending_approvals` (its card is queued apart), so whoever reports
+    /// «waiting for permission» has to ask here too.
+    pub fn generation_waits(&self) -> bool {
+        self.streaming_response.as_ref().is_some_and(|stream| {
+            stream.tool_results.iter().any(|tool| {
+                matches!(tool.status, ToolStatus::AwaitingApproval)
+                    && super::app_generation_queue::is_generation_tool(&tool.tool_name)
+            })
+        })
+    }
+
     /// Cómo se llama a este miembro en un panel, un título o una tarjeta: el
     /// nombre y, cuando el encargo traía etiqueta, la etiqueta al lado —
     /// «Vega · persistencia» (lote 226).

@@ -671,7 +671,18 @@ impl App {
             .get(&session_id)
             .and_then(|s| s.session.as_ref().map(|e| e.id.clone()))
             .unwrap_or_else(|| session_id.clone());
-        if let Some(s) = self.sessions.get(&session_id) {
+        if let Some(s) = self.sessions.get_mut(&session_id) {
+            // Answered: from here on it works, it does not wait.
+            if let Some(tool) = s
+                .streaming_response
+                .as_mut()
+                .and_then(|stream| stream.tool_results.iter_mut().find(|t| t.id == tool_id))
+            {
+                tool.status = ToolStatus::Running {
+                    percent: 0,
+                    elapsed_ms: 0,
+                };
+            }
             if let Some(tx) = &s.agent_host_tx {
                 let _ = tx.send(HostMessage::ApproveToolWithPayload {
                     tool_id: tool_id.clone(),

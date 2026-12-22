@@ -2264,6 +2264,11 @@ impl App {
     /// Anything that stops a turn early belongs here rather than in a third
     /// copy of these seven lines.
     pub(super) fn abandon_active_turn(&mut self) {
+        // A card left waiting would come back over a turn that is gone, and
+        // approving it there still pays for the generation.
+        if let Some(id) = self.active_session_id.clone() {
+            self.purge_generation_session(&id);
+        }
         let mut finalize_live_segment = false;
         if let Some(s) = self.active_session_mut() {
             if let Some(tx) = &s.agent_host_tx {
