@@ -4802,7 +4802,10 @@ impl Agent {
                 // generation whose answer would be a second final message.
                 // Anything that arrived while the list moved keeps the turn
                 // alive, exactly as the ordinary close does.
-                if close_after_list_only {
+                // Not while a goal is set: its judge only runs at the ordinary
+                // close, so closing here would leave the goal unjudged and the
+                // work stopped.
+                if close_after_list_only && self.active_goal.is_none() {
                     self.drain_host_reminders();
                     let queued = self.deliver_boxed_injections(true).await;
                     if !self.pending_user_reminders.is_empty()
@@ -4859,9 +4862,8 @@ impl Agent {
             // Encargo 265: the turn closed after a reaction that only touched
             // the list. It ends like any clean close — completion event, idle —
             // with the first answer as the final message on screen and on disk.
-            // The skill reflection and the goal check of the ordinary close are
-            // skipped: this turn's last word was the first answer, and a goal
-            // still active is judged at the next close.
+            // The skill reflection of the ordinary close is skipped: this turn's
+            // last word was the first answer. A turn with a goal never gets here.
             if closed_after_list_only_reaction {
                 let _ = self
                     .event_tx
@@ -8567,6 +8569,64 @@ pub(crate) mod native_loop_tests {
             "the reaction is not on disk: {texts:?}"
         );
         assert_eq!(usage_rows, 3, "the reaction call is billed");
+    }
+
+    /// Encargo 265: with a goal set, a reaction that only moves the list must
+    /// not end the turn, because the goal is judged at the ordinary close.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_list_only_reaction_does_not_skip_the_goal_check() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("work.txt");
+        std::fs::write(&target, "body").unwrap();
+        let answer = |text: &str| {
+            vec![
+                StreamEvent::Token {
+                    content: text.into(),
+                },
+                done(),
+            ]
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            work_batch(&target),
+            answer("primera respuesta"),
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "complete".into(),
+                    name: "todo_complete".into(),
+                    arguments: serde_json::json!({"item_ids": [1]}),
+                }]),
+                done(),
+            ],
+            answer("todo listo"),
+            answer("PASS: the work is done"),
+        ]));
+        let state = crate::session::session_state_dir(dir.path(), "close-goal");
+        super::super::goal::GoalStore::in_state_dir(&state).save(&super::super::goal::Goal {
+            objective: "the work is done".into(),
+            ..Default::default()
+        });
+        let (event_tx, log) = EventLog::channel();
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("close-goal".into())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("hazlo".into(), vec![])
+            .await
+            .expect("turn completes");
+        drop(agent);
+        let events = log.finish().await;
+        assert!(
+            events
+                .iter()
+                .any(|m| matches!(m, AgentMessage::GoalFinished { achieved: true, .. })),
+            "the goal must be judged before the turn ends"
+        );
     }
 
     /// Encargo 265, case three: the reaction resumes real work. Its text shows

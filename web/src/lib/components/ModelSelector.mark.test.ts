@@ -55,6 +55,9 @@ afterEach(() => {
   if (mounted) unmount(mounted as never);
   mounted = null;
   document.body.innerHTML = '';
+  // The picked pair is module state: left behind, it filters the rows of
+  // whichever test file the disk order runs next.
+  clearSelectedPair();
 });
 
 function row(model: string): HTMLElement {

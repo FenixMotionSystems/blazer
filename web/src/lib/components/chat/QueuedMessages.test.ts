@@ -39,6 +39,10 @@ function item(id: string, content: string, extra: Partial<QueuedMessage> = {}): 
 
 let card: any = null;
 let seq = 0;
+// bun runs every file in one process: what this one changes goes back.
+const realWebSocket = globalThis.WebSocket;
+const realMode = conn.config.mode;
+const realLocale = app.locale;
 
 function show(): HTMLElement {
   const el = target();
@@ -89,6 +93,9 @@ afterEach(() => {
   app.messages = [];
   app.isGenerating = false;
   app.activeChatId = null;
+  app.locale = realLocale;
+  conn.config.mode = realMode;
+  globalThis.WebSocket = realWebSocket;
 });
 
 describe('la cabecera', () => {
