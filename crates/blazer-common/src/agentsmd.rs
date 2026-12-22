@@ -18,6 +18,10 @@ pub struct RemoteMemoryEntry {
 /// the index readers cannot drift to two different caps.
 pub const MAX_DESCRIPTION_CHARS: usize = 200;
 
+/// How many of the project's shared notes the prompt lists. The rest are one
+/// `memory_index` away; hundreds of lines would ride in every request.
+pub const MAX_SHARED_NOTES_IN_PROMPT: usize = 100;
+
 /// Collapse a text to one line: every whitespace run (newlines included)
 /// becomes a single space.
 fn one_line(text: &str) -> String {
@@ -52,8 +56,8 @@ pub const MEMORY_SCOPE_INDEX_JSON: &str = r#"[{"scope":"project:simracing","name
 /// (`project:<slug>`) is its business, not the model's.
 ///
 /// Names are trimmed and nameless entries dropped; titles and descriptions
-/// are one line each, the description cut at [`MAX_DESCRIPTION_CHARS`] — the
-/// prompt block must not grow without limit.
+/// are one line each, cut at [`MAX_DESCRIPTION_CHARS`] — the prompt block must
+/// not grow without limit.
 pub fn remote_memory_entries_from_json(
     body: &str,
     scope: &str,
@@ -78,7 +82,7 @@ pub fn remote_memory_entries_from_json(
                     title: entry
                         .get("title")
                         .and_then(|value| value.as_str())
-                        .map(one_line)
+                        .map(sanitize_description)
                         .filter(|title| !title.is_empty()),
                     description: entry
                         .get("description")
@@ -230,7 +234,7 @@ pub(crate) fn render_memory_prompt(
              say which in the note itself when it matters."
                 .to_string(),
         );
-        for entry in remote_entries {
+        for entry in remote_entries.iter().take(MAX_SHARED_NOTES_IN_PROMPT) {
             // The same rule the local index line (MEMORY.md) uses: the
             // description when the note carries one — it says what the note
             // is for and when to open it — and the title otherwise.
@@ -242,6 +246,15 @@ pub(crate) fn render_memory_prompt(
             lines.push(format!(
                 "- [{}] {} — {}:{}",
                 entry.scope, text, entry.scope, entry.name
+            ));
+        }
+        // Said, not hidden: a list cut in silence reads as the whole memory.
+        let left_out = remote_entries
+            .len()
+            .saturating_sub(MAX_SHARED_NOTES_IN_PROMPT);
+        if left_out > 0 {
+            lines.push(format!(
+                "[… {left_out} more shared notes; list them all with memory_index scope=\"shared\"]"
             ));
         }
     }
@@ -899,6 +912,30 @@ mod tests {
             "{description:?}"
         );
         assert!(description.starts_with("línea uno línea dos"), "{description:?}");
+    }
+
+    #[test]
+    fn the_prompt_caps_the_shared_notes_and_says_how_many_it_left_out() {
+        let entries = |count: usize| -> Vec<RemoteMemoryEntry> {
+            (0..count)
+                .map(|n| RemoteMemoryEntry {
+                    scope: "shared".into(),
+                    name: format!("nota-{n}.md"),
+                    title: None,
+                    description: None,
+                })
+                .collect()
+        };
+        let listed = |prompt: &str| prompt.matches("- [shared] ").count();
+
+        let full = render_memory_prompt(Vec::new(), &entries(MAX_SHARED_NOTES_IN_PROMPT));
+        assert_eq!(listed(&full), MAX_SHARED_NOTES_IN_PROMPT);
+        assert!(!full.contains("more shared notes"), "{full}");
+
+        let cut = render_memory_prompt(Vec::new(), &entries(MAX_SHARED_NOTES_IN_PROMPT + 3));
+        assert_eq!(listed(&cut), MAX_SHARED_NOTES_IN_PROMPT);
+        assert!(cut.contains("3 more shared notes"), "{cut}");
+        assert!(cut.contains("memory_index"), "{cut}");
     }
 
     #[test]
