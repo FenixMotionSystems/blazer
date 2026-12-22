@@ -139,7 +139,10 @@ impl App {
             // the one before it and is closed first, so two generations never
             // share a message or a reasoning block. Most of the time the stream
             // is already empty (a tool request rolled it) and this does nothing.
-            AgentMessage::NewGeneration { .. } => {
+            AgentMessage::NewGeneration {
+                estimated_prompt_tokens,
+                ..
+            } => {
                 let carries_words = self
                     .sessions
                     .get(session_id)
@@ -152,6 +155,34 @@ impl App {
                 if carries_words {
                     self.seal_streaming_message(session_id, is_active);
                     self.begin_streaming_segment();
+                }
+                // The loop measured what the call about to leave costs, from
+                // the exact request it hands the provider: system prompt,
+                // messages and the native tool schemas when they travel on the
+                // wire. Until the provider's real count arrives, the header
+                // shows THIS — marked «~» — instead of a prompt-and-history
+                // figure that never counted the schemas (encargo 278: the bar
+                // read 12k next to a real 33.3k first call). Zero means the
+                // frame opens no call (a held-back reaction's text) or the
+                // request carries images: keep whatever is on screen. So does a
+                // count the provider already reported: every step of a turn
+                // opens a generation, and the bar would jump between the real
+                // figure and a guess.
+                if estimated_prompt_tokens > 0 {
+                    if let Some(s) = self.sessions.get_mut(session_id) {
+                        if s.last_input_tokens == 0 || s.context_counts_are_estimate {
+                            s.last_input_tokens = estimated_prompt_tokens;
+                            s.last_output_tokens = 0;
+                            s.context_counts_are_estimate = true;
+                        }
+                    }
+                    if is_active
+                        && (self.last_input_tokens == 0 || self.context_counts_are_estimate)
+                    {
+                        self.last_input_tokens = estimated_prompt_tokens;
+                        self.last_output_tokens = 0;
+                        self.context_counts_are_estimate = true;
+                    }
                 }
             }
             AgentMessage::ResponseChunk(content) => {
@@ -4140,6 +4171,7 @@ mod generation_split_tests {
             AgentMessage::NewGeneration {
                 round: 2,
                 discards_previous: false,
+                estimated_prompt_tokens: 0,
             },
         );
         answer(&mut app, &sid, "Ya lo tengo: respondo.", "Bien el resultado es 4.");
@@ -4223,6 +4255,7 @@ mod generation_split_tests {
             AgentMessage::NewGeneration {
                 round: 2,
                 discards_previous: false,
+                estimated_prompt_tokens: 0,
             },
         );
         answer(&mut app, &sid, "Ya lo tengo: respondo.", "Bien el resultado es 4.");
@@ -4479,5 +4512,88 @@ mod generation_approval_queue_tests {
                 .map(|a| &a.tool_name)
                 .collect::<Vec<_>>()
         );
+    }
+}
+
+#[cfg(test)]
+mod generation_estimate_tests {
+    use super::*;
+
+    /// Encargo 278 B — the generation frame's estimate becomes the header's
+    /// figure, marked «~», until a real count replaces it; a frame that opens
+    /// no call (zero) changes nothing.
+    #[test]
+    fn a_generation_estimate_becomes_the_displayed_count_until_a_real_one_arrives() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = App::default();
+        let key = app.active_session_id.clone().expect("default session");
+
+        // A frame that opens no call (a held-back reaction's text, or a
+        // request with images the estimator refuses) changes nothing.
+        app.handle_session_agent_message(
+            &key,
+            AgentMessage::NewGeneration {
+                round: 1,
+                discards_previous: false,
+                estimated_prompt_tokens: 0,
+            },
+        );
+        assert_eq!(app.sessions[&key].last_input_tokens, 0);
+        assert!(!app.sessions[&key].context_counts_are_estimate);
+
+        // The call about to leave costs 33.3k by the loop's own measurement.
+        app.handle_session_agent_message(
+            &key,
+            AgentMessage::NewGeneration {
+                round: 1,
+                discards_previous: false,
+                estimated_prompt_tokens: 33_300,
+            },
+        );
+        {
+            let s = &app.sessions[&key];
+            assert_eq!(s.last_input_tokens, 33_300);
+            assert!(
+                s.context_counts_are_estimate,
+                "it is an estimate and the bar must say so with a «~»"
+            );
+        }
+        assert_eq!(
+            app.last_input_tokens, 33_300,
+            "the App-global twin follows for the focused session"
+        );
+        assert!(app.context_counts_are_estimate);
+
+        // The provider's real count replaces it and clears the mark.
+        app.handle_session_agent_message(
+            &key,
+            AgentMessage::LlmCallUsage {
+                input_tokens: 33_300,
+                output_tokens: 120,
+                cached_input_tokens: None,
+                cache_write_input_tokens: None,
+            },
+        );
+        let s = &app.sessions[&key];
+        assert_eq!(s.last_input_tokens, 33_300);
+        assert_eq!(s.last_output_tokens, 120);
+        assert!(
+            !s.context_counts_are_estimate,
+            "a real count is not an estimate"
+        );
+
+        // The next step of the same turn opens a generation of its own: the
+        // reported figure stays, not a guess in its place.
+        app.handle_session_agent_message(
+            &key,
+            AgentMessage::NewGeneration {
+                round: 2,
+                discards_previous: false,
+                estimated_prompt_tokens: 30_000,
+            },
+        );
+        assert_eq!(app.sessions[&key].last_input_tokens, 33_300);
+        assert_eq!(app.last_input_tokens, 33_300);
+        assert!(!app.sessions[&key].context_counts_are_estimate);
     }
 }

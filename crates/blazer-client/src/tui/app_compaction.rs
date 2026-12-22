@@ -543,3 +543,132 @@ mod compaction_retry_tests {
 // `session_handler.rs`'s `compacted_event_tests` module, on the
 // `AgentMessage::Compacted` handler — see
 // `compacted_report_replaces_stale_token_counters_with_tokens_after` there.
+
+#[cfg(test)]
+mod backend_retry_wire_tests {
+    //! Encargo 278 A — a fake server that fails or stalls the first time. The
+    //! title call must retry a transient failure and must end in a reported
+    //! error, never in a silent hang: the attempt's inflight flag is released
+    //! by the failure event either way.
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// A raw HTTP/1.1 responder: one scripted status per connection, counted.
+    /// Status 0 means "accept and stay silent" (the stalled server).
+    async fn spawn_scripted_server(
+        script: Vec<u16>,
+    ) -> (String, Arc<Mutex<Vec<u16>>>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = Arc::clone(&seen);
+        let handle = tokio::spawn(async move {
+            let mut script = script.into_iter();
+            loop {
+                let (mut socket, _) = match listener.accept().await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let status = script.next().unwrap_or(500);
+                seen2.lock().unwrap().push(status);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    if status == 0 {
+                        // Stalled: read the request and answer nothing.
+                        let mut buf = [0u8; 2048];
+                        let _ = socket.read(&mut buf).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        return;
+                    }
+                    let mut buf = vec![0u8; 4096];
+                    let mut read = 0;
+                    loop {
+                        match socket.read(&mut buf[read..]).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                read += n;
+                                if buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                        if read == buf.len() {
+                            break;
+                        }
+                    }
+                    let body = b"{}";
+                    let head = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), seen, handle)
+    }
+
+    fn client(timeout_ms: u64) -> reqwest::Client {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(timeout_ms))
+            .build()
+            .unwrap()
+    }
+
+    /// A gateway hiccup on the first try is retried and the title arrives.
+    #[tokio::test]
+    async fn a_transient_failure_is_retried_and_the_call_succeeds() {
+        let (base, seen, server) = spawn_scripted_server(vec![503, 200]).await;
+        let url = format!("{base}/api/backend/title");
+        let result =
+            backend_post_with_retry(&client(5_000), &url, &serde_json::json!({"a":1}), None).await;
+        assert!(result.is_ok(), "the retry must succeed: {result:?}");
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[503, 200],
+            "exactly one retry after the 503"
+        );
+        server.abort();
+    }
+
+    /// A server that keeps failing ends in a reported error after the bounded
+    /// attempts — never in a silent hang.
+    #[tokio::test]
+    async fn a_server_that_keeps_failing_ends_in_an_error_after_the_bounded_attempts() {
+        let (base, seen, server) = spawn_scripted_server(vec![503, 503, 503, 503, 503]).await;
+        let url = format!("{base}/api/backend/title");
+        let result =
+            backend_post_with_retry(&client(5_000), &url, &serde_json::json!({"a":1}), None).await;
+        let err = result.unwrap_err();
+        assert!(
+            err.starts_with("HTTP 503"),
+            "the last failure is reported: {err}"
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            BACKEND_MAX_ATTEMPTS as usize,
+            "initial try plus retries, bounded"
+        );
+        server.abort();
+    }
+
+    /// A server that accepts and never answers: the client's timeout fires,
+    /// the call is retried, and it ends in an error — the task does not hang
+    /// forever holding the session's inflight flag.
+    #[tokio::test]
+    async fn a_stalled_server_ends_in_an_error_not_in_a_hang() {
+        let (base, seen, server) = spawn_scripted_server(vec![0, 0, 0, 0]).await;
+        let url = format!("{base}/api/backend/title");
+        let result =
+            backend_post_with_retry(&client(300), &url, &serde_json::json!({"a":1}), None).await;
+        assert!(result.is_err(), "a stalled server must end in an error");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            BACKEND_MAX_ATTEMPTS as usize,
+            "each attempt is bounded by the client timeout and retried"
+        );
+        server.abort();
+    }
+}

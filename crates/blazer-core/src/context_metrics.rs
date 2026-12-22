@@ -1323,3 +1323,78 @@ mod prompt_estimate_tests {
         assert_eq!(estimate_chat_input_tokens(&request), None);
     }
 }
+
+#[cfg(test)]
+mod encargo_278_numbers {
+    //! Encargo 278 B — with numbers, what the header's «ctx est» counts and
+    //! what it misses. The header estimates
+    //! `estimate_context_window_tokens(entries, None, system_prompt)`: the
+    //! system prompt string plus the conversation. The request the model
+    //! actually reads is `estimate_request_tokens(system, messages, tools)`:
+    //! the same prompt, the same messages, AND the native tool schemas when
+    //! the mode carries them on the wire. Mounted side by side, the difference
+    //! is exactly the schemas (plus the pair overhead the header adds for the
+    //! system role).
+    use super::*;
+    use crate::SessionEntry;
+
+    #[test]
+    fn the_header_estimate_misses_the_native_tool_schemas_by_exactly_their_tokens() {
+        // No trailing whitespace: the header's estimator trims the prompt
+        // before counting it, and the whole-request one does not.
+        let system = "You are Blazer, a coding agent.".repeat(200);
+        let messages = vec![
+            blazer_common::llm::ChatMessage::text("user", "revisa el parser de la API"),
+            blazer_common::llm::ChatMessage::text("assistant", "voy a leer el código"),
+        ];
+        let tools = vec![
+            blazer_common::llm::NativeToolDef {
+                name: "read_file".into(),
+                description: "Read a file from disk and return its contents".into(),
+                parameters: serde_json::json!({"type":"object","properties":{"path":{"type":"string"}}}),
+            },
+            blazer_common::llm::NativeToolDef {
+                name: "bash".into(),
+                description: "Run a shell command in the workspace".into(),
+                parameters: serde_json::json!({"type":"object","properties":{"command":{"type":"string"}}}),
+            },
+        ];
+        let whole = estimate_request_tokens(&system, &messages, Some(&tools));
+        // The same conversation as SessionEntry pairs, the way the header builds it.
+        let entries = vec![
+            SessionEntry::User {
+                content: "revisa el parser de la API".into(),
+                ts: "t1".into(),
+                kind: None,
+            },
+            SessionEntry::Assistant {
+                content: "voy a leer el código".into(),
+                thinking: None,
+                ts: "t2".into(),
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+                kind: None,
+            },
+        ];
+        let header = estimate_context_window_tokens(&entries, None, Some(&system));
+        let schema_tokens = estimate_tokens(&serde_json::to_string(&tools).unwrap());
+        // Both estimators count a message identically (4 + role + content); the
+        // system prompt differs only by the pair overhead the header adds.
+        let pair_overhead = 4 + estimate_tokens("system");
+        assert_eq!(
+            whole,
+            header + schema_tokens - pair_overhead,
+            "the whole request is the header figure plus the schemas: \
+             whole={whole} header={header} schemas={schema_tokens}"
+        );
+        assert!(schema_tokens > 0, "the schemas weigh something");
+        // The missed share, in the terms the person saw: 12k next to 33.3k.
+        let missed_pct = (schema_tokens as f64 / whole as f64) * 100.0;
+        println!(
+            "whole request={whole} tokens, header est={header}, \
+             native schemas missed={schema_tokens} ({missed_pct:.1}%)"
+        );
+    }
+}
