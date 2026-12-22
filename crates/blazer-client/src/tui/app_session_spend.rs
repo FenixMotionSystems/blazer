@@ -19,6 +19,9 @@ pub struct SessionSpend {
     pub calls: u64,
     /// Calls with no known price: the real total is higher than `usd`.
     pub unpriced: u64,
+    /// Calls included in a subscription plan: no per-token price, and not a
+    /// hole — the plan already paid for them (encargo 269).
+    pub subscription: u64,
     pub image_usd: f64,
     pub video_usd: f64,
 }
@@ -44,7 +47,13 @@ impl SessionSpend {
                         Modality::Llm => {}
                     }
                 }
-                None => spend.unpriced += 1,
+                None => match ledger::unpriced_kind(&entry.provider, &entry.model) {
+                    ledger::UnpricedKind::Unknown => spend.unpriced += 1,
+                    ledger::UnpricedKind::Subscription => spend.subscription += 1,
+                    // Local and `:free` are known zeros (encargo 269): they
+                    // add nothing to the sum and are not holes.
+                    _ => {}
+                },
             }
         }
         spend
@@ -52,16 +61,15 @@ impl SessionSpend {
 
     /// The money this conversation has cost, with a trailing `+` when some call
     /// could not be priced (the figure is then a floor). `None` before the first
-    /// call and when no call has a price at all: `money()` would say `$0.00`,
-    /// and a zero nobody computed is a claim.
+    /// call and when no call carries a price or a known zero: `money()` would
+    /// say `$0.00`, and a zero nobody computed is a claim. A local or `:free`
+    /// call IS a known zero (encargo 269), so a fully local conversation
+    /// honestly shows `$0.00`; a fully plan-covered one shows nothing.
     pub fn money_text(&self) -> Option<String> {
         if self.calls == 0 {
             return None;
         }
-        // Every call unpriced: there is no figure, only the count. `$0.00+` is
-        // the floor of an empty sum, and /usage's help promises no money for a
-        // model without a tariff (lote 204).
-        if self.unpriced == self.calls {
+        if self.calls == self.unpriced + self.subscription {
             return None;
         }
         let floor = if self.unpriced > 0 { "+" } else { "" };
@@ -249,6 +257,7 @@ impl App {
             value.usd += earlier.usd;
             value.calls += earlier.calls;
             value.unpriced += earlier.unpriced;
+            value.subscription += earlier.subscription;
             value.image_usd += earlier.image_usd;
             value.video_usd += earlier.video_usd;
         }
@@ -338,6 +347,41 @@ mod tests {
         ];
         let spend = SessionSpend::from_entries(&entries, &["mine".into()]);
         assert_eq!(spend.header_text().as_deref(), Some("$0.0200+"));
+    }
+
+    /// Encargo 269, point 4: local and `:free` calls are known zeros and
+    /// plan-covered calls are their own count — the header stops treating
+    /// them as holes.
+    #[test]
+    fn local_free_and_subscription_calls_are_not_holes_in_the_header() {
+        let mut local = entry("mine", Modality::Llm, None);
+        local.provider = "local".into();
+        let mut free = entry("mine", Modality::Llm, None);
+        free.model = "m:free".into();
+        let mut plan = entry("mine", Modality::Llm, None);
+        plan.provider = "chatgpt".into();
+        let entries = vec![
+            entry("mine", Modality::Llm, Some(0.02)),
+            local.clone(),
+            free,
+            plan.clone(),
+        ];
+        let spend = SessionSpend::from_entries(&entries, &["mine".into()]);
+        assert_eq!(spend.calls, 4);
+        assert_eq!(spend.unpriced, 0, "no real hole here");
+        assert_eq!(spend.subscription, 1);
+        assert_eq!(
+            spend.header_text().as_deref(),
+            Some("$0.0200"),
+            "no floor mark without a hole"
+        );
+
+        // A conversation that is nothing but local calls honestly shows $0.00.
+        let only_local = SessionSpend::from_entries(&[local], &["mine".into()]);
+        assert_eq!(only_local.header_text().as_deref(), Some("$0.00"));
+        // ...and one that is nothing but plan-covered shows no figure at all.
+        let only_plan = SessionSpend::from_entries(&[plan], &["mine".into()]);
+        assert_eq!(only_plan.header_text(), None);
     }
 
     #[test]

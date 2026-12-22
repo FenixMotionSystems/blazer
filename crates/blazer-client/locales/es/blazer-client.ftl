@@ -664,6 +664,11 @@ cost-by-day = Por día
 cost-empty = Aún no hay llamadas apuntadas en { $month }. El libro se llena desde ahora, con cada respuesta del modelo.
 cost-unpriced = +? { $n } llamadas sin precio conocido: el total real es mayor.
 cost-unpriced-help = Para poner un precio a mano, edita ~/.blazer/prices.json (o BLAZER_PRICE_BOOK); formato y ejemplo en docs/spending.md.
+# Encargo 269: cuales son las llamadas sin precio, y que las de plan o locales no lo son.
+cost-unpriced-which = Sin precio conocido: { $list }
+cost-unpriced-more = (y { $n } más)
+cost-subscription = { $n } llamadas incluidas en la suscripción: no tienen precio por token.
+cost-subscription-word = incluido
 cost-estimated = ~ { $n } llamadas con coste estimado: es un máximo, el proveedor no dijo cuánto vino de caché.
 # Lote 205: la misma marca «~», pero la cifra no es un techo: este modelo cobra
 # la escritura de la caché más que la entrada nueva, así que un turno que

@@ -16,6 +16,7 @@
     summarizeSessions,
     toCsv,
     totals,
+    unpricedPairs,
     type AccountRow,
     type SpendPeriod,
   } from '$lib/spend';
@@ -37,6 +38,10 @@
     ),
   );
   const total = $derived(totals(spend.entries));
+  /** The pairs whose missing price is a real hole, so the screen can name
+   *  them next to the how-to (encargo 269, point 5). Known zeros — local,
+   *  subscription, `:free` — are not holes and are never listed. */
+  const unpricedList = $derived(unpricedPairs(spend.entries));
   const breakdown = $derived(
     openSession ? sessionBreakdown(spend.entries, spend.subagentParents, openSession) : null,
   );
@@ -47,7 +52,7 @@
   /** The figure a balance row shows for «spent»: none when it spent nothing. */
   function spentBy(provider: string): string {
     const row = byProvider.get(provider);
-    return row ? rowAmount(row) : '—';
+    return row ? rowAmount(row, copy.spendIncluded) : '—';
   }
 
   /** What one account says, in the reader's language, and its tone. */
@@ -133,7 +138,7 @@
     <p class="notice">{copy.spendEmpty}</p>
   {:else}
     <div class="total">
-      <span class="total-amount">{rowAmount(total)}</span>
+      <span class="total-amount">{rowAmount(total, copy.spendIncluded)}</span>
       <span class="total-detail">
         {total.calls} {copy.spendCalls.toLowerCase()} · {sessions.length}
         {copy.spendConversations.toLowerCase()} · {formatTokens(total.inputTokens)}/{formatTokens(total.outputTokens)}
@@ -141,6 +146,16 @@
     </div>
     {#if total.unpricedCalls > 0}
       <p class="notice dim">{copy.spendUnpriced.replace('{calls}', String(total.unpricedCalls))}</p>
+      {#if unpricedList.length > 0}
+        <p class="notice dim">
+          {copy.spendUnpricedWhich.replace('{list}', unpricedList.slice(0, 5).join(', '))}{unpricedList.length > 5
+            ? ` ${copy.spendUnpricedMore.replace('{n}', String(unpricedList.length - 5))}`
+            : ''}
+        </p>
+      {/if}
+    {/if}
+    {#if total.subscriptionCalls > 0}
+      <p class="notice dim">{copy.spendSubscription.replace('{calls}', String(total.subscriptionCalls))}</p>
     {/if}
     {#if spend.truncated}
       <p class="notice dim">{copy.spendTruncated}</p>
@@ -168,13 +183,13 @@
               {#if session.subagent}<span class="tag">{copy.spendSubagent}</span>{/if}
               {#if session.subagentCalls > 0}
                 <span class="tag">
-                  {copy.spendIncludesSubagents.replace('{amount}', subagentAmount(session))}
+                  {copy.spendIncludesSubagents.replace('{amount}', subagentAmount(session, copy.spendIncluded))}
                 </span>
               {/if}
             </td>
             <td class="num">{session.calls}</td>
             <td class="num">{formatTokens(session.inputTokens)}/{formatTokens(session.outputTokens)}</td>
-            <td class="num amount">{rowAmount(session)}</td>
+            <td class="num amount">{rowAmount(session, copy.spendIncluded)}</td>
           </tr>
           {#if openSession === session.sessionId}
             <tr class="detail">
@@ -185,27 +200,27 @@
                       <tr class="part">
                         <td class="key">{copy.spendConversationOwn}</td>
                         <td class="num">{breakdown.ownTotal.calls}</td>
-                        <td class="num">{rowAmount(breakdown.ownTotal)}</td>
+                        <td class="num">{rowAmount(breakdown.ownTotal, copy.spendIncluded)}</td>
                       </tr>
                     {/if}
                     {#each breakdown?.own ?? [] as row (row.key)}
                       <tr>
                         <td class="key">{row.key}</td>
                         <td class="num">{row.calls}</td>
-                        <td class="num">{rowAmount(row)}</td>
+                        <td class="num">{rowAmount(row, copy.spendIncluded)}</td>
                       </tr>
                     {/each}
                     {#if breakdown && breakdown.subagentTotal.calls > 0}
                       <tr class="part">
                         <td class="key">{copy.spendSubagents}</td>
                         <td class="num">{breakdown.subagentTotal.calls}</td>
-                        <td class="num">{rowAmount(breakdown.subagentTotal)}</td>
+                        <td class="num">{rowAmount(breakdown.subagentTotal, copy.spendIncluded)}</td>
                       </tr>
                       {#each breakdown.subagents as row (row.key)}
                         <tr>
                           <td class="key">{row.key}</td>
                           <td class="num">{row.calls}</td>
-                          <td class="num">{rowAmount(row)}</td>
+                          <td class="num">{rowAmount(row, copy.spendIncluded)}</td>
                         </tr>
                       {/each}
                     {/if}

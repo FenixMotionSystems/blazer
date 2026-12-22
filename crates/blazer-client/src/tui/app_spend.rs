@@ -43,12 +43,20 @@ fn shorten(text: &str, width: usize) -> String {
 }
 
 /// `$0.0005`, with `~` after a figure that is a maximum and `?` where there is no
-/// price at all — never a bare `$0.00` for either.
-fn cost_cell(entry: &LedgerEntry) -> String {
+/// price at all. Since encargo 269 a local or `:free` call is a known zero and
+/// shows `$0.00`, and a plan-covered one says so in words — only a real hole
+/// keeps the `?`.
+fn cost_cell(entry: &LedgerEntry, lang: &unic_langid::LanguageIdentifier) -> String {
     match (entry.cost_usd, entry.cost_source) {
         (Some(usd), CostSource::Estimated) => format!("{}~", money(usd)),
         (Some(usd), _) => money(usd),
-        (None, _) => "?".to_string(),
+        (None, _) => match ledger::unpriced_kind(&entry.provider, &entry.model) {
+            ledger::UnpricedKind::Local | ledger::UnpricedKind::FreeVariant => money(0.0),
+            ledger::UnpricedKind::Subscription => {
+                i18n::t_simple(lang, "cost-subscription-word").to_string()
+            }
+            ledger::UnpricedKind::Unknown => "?".to_string(),
+        },
     }
 }
 
@@ -132,7 +140,7 @@ impl App {
                             &format!("{:>6}", compact_token_count(entry.output_tokens)),
                         ),
                         ("latency", &format!("{:>6}", latency)),
-                        ("cost", &cost_cell(entry)),
+                        ("cost", &cost_cell(entry, &self.lang)),
                     ],
                 )
                 .to_string(),
@@ -337,8 +345,15 @@ impl App {
                 let rows: Vec<LedgerEntry> = if all {
                     entries.to_vec()
                 } else {
-                    ledger::in_period(entries, month)
-                        .into_iter()
+                    // Encargo 269, point 3: the export's month is the local
+                    // one. The day is read per timestamp in the local zone, so
+                    // a DST change moves no boundary.
+                    entries
+                        .iter()
+                        .filter(|e| {
+                            ledger::local_day(&e.ts, &chrono::Local)
+                                .is_some_and(|day| day.starts_with(month))
+                        })
                         .cloned()
                         .collect()
                 };
@@ -374,30 +389,42 @@ impl App {
         let Some(active) = ledger::active() else {
             return tr!(self, "cost-off").to_string();
         };
-        let month = chrono::Utc::now().format("%Y-%m").to_string();
-        let entries = Self::ledger_entries_for(&active, args, &month);
+        // Encargo 269, point 3: the month a person means is the local one. The
+        // ledger stamps every line in UTC, so near midnight on the 1st the two
+        // months disagree; the zone is applied per timestamp further down,
+        // which is what keeps a DST change from moving the boundary.
+        let now = chrono::Local::now();
+        let month = now.format("%Y-%m").to_string();
+        let entries = Self::ledger_entries_for(&active, args, &month, now);
         self.spend_command_with(args, &entries, &month)
     }
 
     /// Reads only what the question needs: a month, or everything for `csv all`.
-    fn ledger_entries_for(active: &Ledger, args: &[&str], month: &str) -> Vec<LedgerEntry> {
+    fn ledger_entries_for(
+        active: &Ledger,
+        args: &[&str],
+        month: &str,
+        now: chrono::DateTime<chrono::Local>,
+    ) -> Vec<LedgerEntry> {
         let wants_all = matches!(args, ["csv", "all", ..]);
         if wants_all {
             return active.read_all();
         }
-        let mut entries = active.read_month(month);
-        // A session can straddle midnight on the 1st.
-        if matches!(args.first().copied(), Some("session")) {
-            let previous = (chrono::Utc::now() - chrono::Duration::days(31))
-                .format("%Y-%m")
-                .to_string();
-            if previous != month {
-                let mut older = active.read_month(&previous);
-                older.append(&mut entries);
-                entries = older;
-            }
+        if matches!(args.first().copied(), Some("csv")) {
+            // The export's month is the local one: read wide enough that a line
+            // stamped in UTC on the other side of the boundary is not lost;
+            // the csv branch keeps the local month itself.
+            return active.read_since(&ledger::Period::Month.read_start_day(now.date_naive()));
         }
-        entries
+        if matches!(args.first().copied(), Some("session")) {
+            // A session can straddle midnight on the 1st: read a wide window
+            // and let the report pick its own calls.
+            let start = (now - chrono::Duration::days(31))
+                .format("%Y-%m-%d")
+                .to_string();
+            return active.read_since(&start);
+        }
+        active.read_month(month)
     }
 
     /// For `/status`: this session's last calls, ready to print.
@@ -405,8 +432,9 @@ impl App {
         let Some(active) = ledger::active() else {
             return Vec::new();
         };
-        let month = chrono::Utc::now().format("%Y-%m").to_string();
-        let entries = Self::ledger_entries_for(&active, &["session"], &month);
+        let now = chrono::Local::now();
+        let month = now.format("%Y-%m").to_string();
+        let entries = Self::ledger_entries_for(&active, &["session"], &month, now);
         let ids = self.ledger_session_ids();
         let mine: Vec<&LedgerEntry> = entries
             .iter()
@@ -628,6 +656,98 @@ mod tests {
         assert!(report.contains("98%"), "26816/27391: {report}");
         assert!(report.contains("$0.0005"), "{report}");
         assert!(!report.contains("ornith"), "{report}");
+    }
+
+    /// Encargo 269, point 4: the per-call cell tells known zeros and plan-covered
+    /// calls apart from a real hole.
+    #[test]
+    fn the_cost_cell_classifies_a_priceless_call() {
+        let es = crate::tui::i18n::lang_es();
+        let en = crate::tui::i18n::lang_en();
+        let mut local = e(
+            "1",
+            "2026-10-03T10:00:00Z",
+            "m",
+            1000,
+            None,
+            10,
+            None,
+            CostSource::Unknown,
+        );
+        local.provider = "local".into();
+        assert_eq!(cost_cell(&local, &es), "$0.00", "local is a known zero");
+        let mut free = e(
+            "2",
+            "2026-10-03T10:00:00Z",
+            "m:free",
+            1000,
+            None,
+            10,
+            None,
+            CostSource::Unknown,
+        );
+        free.provider = "openrouter".into();
+        assert_eq!(cost_cell(&free, &es), "$0.00", ":free is a known zero");
+        let mut plan = e(
+            "3",
+            "2026-10-03T10:00:00Z",
+            "m",
+            1000,
+            None,
+            10,
+            None,
+            CostSource::Unknown,
+        );
+        plan.provider = "chatgpt".into();
+        assert_eq!(cost_cell(&plan, &es), "incluido");
+        assert_eq!(cost_cell(&plan, &en), "included");
+        let hole = e(
+            "4",
+            "2026-10-03T10:00:00Z",
+            "m",
+            1000,
+            None,
+            10,
+            None,
+            CostSource::Unknown,
+        );
+        assert_eq!(cost_cell(&hole, &es), "?", "a real hole keeps the mark");
+    }
+
+    /// Encargo 269, point 3: the csv export's month is the local one. The
+    /// fixtures sit at hours that fall inside the same local month under every
+    /// real UTC offset, so the test holds on any machine.
+    #[test]
+    fn the_csv_export_keeps_the_local_month() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.csv");
+        let entries = vec![
+            e(
+                "1",
+                "2026-10-01T12:00:00Z",
+                "mimo",
+                1000,
+                None,
+                10,
+                Some(0.01),
+                CostSource::Computed,
+            ),
+            e(
+                "2",
+                "2026-09-30T06:00:00Z",
+                "old",
+                1000,
+                None,
+                10,
+                Some(0.01),
+                CostSource::Computed,
+            ),
+        ];
+        let app = app_in_session("sess");
+        app.spend_command_with(&["csv", path.to_str().unwrap()], &entries, "2026-10");
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("mimo"), "{written}");
+        assert!(!written.contains("old"), "{written}");
     }
 
     #[test]

@@ -10,6 +10,11 @@ export interface SessionCost {
   costUsd?: number;
   /** Calls nobody publishes a price for: the real total is higher. */
   unpricedCalls?: number;
+  /** Calls included in a subscription plan: no per-token price, not a hole
+   *  (encargo 269). Absent on an older server. */
+  subscriptionCalls?: number;
+  /** The `provider/model` pairs of the real holes, so the card can name them. */
+  unpricedPairs?: string[];
   inputTokens?: number;
   outputTokens?: number;
   cachedTokens?: number;
@@ -20,8 +25,11 @@ export interface SessionCost {
 export function formatSessionCost(cost: SessionCost | null): string {
   if (!cost?.enabled || !cost.calls) return '';
   const usd = cost.costUsd ?? 0;
-  const priced = cost.calls - (cost.unpricedCalls ?? 0);
-  if (priced === 0) return '';
+  // Plan-covered calls carry no per-token price and are not holes: they are
+  // left out of the count of calls that have a figure (encargo 269). Local
+  // and `:free` calls are known zeros and stay in it.
+  const priced = cost.calls - (cost.unpricedCalls ?? 0) - (cost.subscriptionCalls ?? 0);
+  if (priced <= 0) return '';
   const amount = usd > 0 && usd < 0.01 ? '<$0.01' : `$${usd.toFixed(usd >= 10 ? 1 : 2)}`;
   return (cost.unpricedCalls ?? 0) > 0 ? `${amount}+` : amount;
 }
@@ -44,6 +52,9 @@ export function describeSessionCost(cost: SessionCost | null): string {
   ];
   if ((cost.unpricedCalls ?? 0) > 0) {
     parts.push(`${cost.unpricedCalls} sin precio conocido: el total real es algo mayor`);
+  }
+  if ((cost.subscriptionCalls ?? 0) > 0) {
+    parts.push(`${cost.subscriptionCalls} incluidas en la suscripción: sin precio por token`);
   }
   return parts.join('\n');
 }

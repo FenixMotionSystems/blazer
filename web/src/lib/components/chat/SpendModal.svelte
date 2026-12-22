@@ -14,6 +14,7 @@
     summarizeSessions,
     toCsv,
     totals,
+    unpricedPairs,
     type SpendPeriod,
     type SpendView,
   } from '$lib/spend';
@@ -34,9 +35,20 @@
           copy.spendUntitled,
           spend.subagentParents,
         ).map((row) => ({ ...row, label: row.title }))
-      : summarize(spend.entries, view).map((row) => ({ ...row, label: row.key, subagent: false, subagentCalls: 0, subagentCostUsd: 0, subagentUnpricedCalls: 0 })),
+      : summarize(spend.entries, view).map((row) => ({
+          ...row,
+          label: row.key,
+          subagent: false,
+          subagentCalls: 0,
+          subagentCostUsd: 0,
+          subagentUnpricedCalls: 0,
+          subagentSubscriptionCalls: 0,
+        })),
   );
   const total = $derived(totals(spend.entries));
+  /** The pairs whose missing price is a real hole, named next to the how-to
+   *  (encargo 269, point 5). */
+  const unpricedList = $derived(unpricedPairs(spend.entries));
 
   const periodLabel = $derived<Record<SpendPeriod, string>>({
     today: copy.spendPeriod_today,
@@ -106,13 +118,23 @@
     <p class="notice">{copy.spendEmpty}</p>
   {:else}
     <div class="total">
-      <span class="total-amount">{rowAmount(total)}</span>
+      <span class="total-amount">{rowAmount(total, copy.spendIncluded)}</span>
       <span class="total-detail">
         {total.calls} {copy.spendCalls.toLowerCase()} · {formatTokens(total.inputTokens)}/{formatTokens(total.outputTokens)}
       </span>
     </div>
     {#if total.unpricedCalls > 0}
       <p class="notice dim">{copy.spendUnpriced.replace('{calls}', String(total.unpricedCalls))}</p>
+      {#if unpricedList.length > 0}
+        <p class="notice dim">
+          {copy.spendUnpricedWhich.replace('{list}', unpricedList.slice(0, 5).join(', '))}{unpricedList.length > 5
+            ? ` ${copy.spendUnpricedMore.replace('{n}', String(unpricedList.length - 5))}`
+            : ''}
+        </p>
+      {/if}
+    {/if}
+    {#if total.subscriptionCalls > 0}
+      <p class="notice dim">{copy.spendSubscription.replace('{calls}', String(total.subscriptionCalls))}</p>
     {/if}
     {#if spend.truncated}
       <p class="notice dim">{copy.spendTruncated}</p>
@@ -135,13 +157,13 @@
               {#if row.subagent}<span class="tag">{copy.spendSubagent}</span>{/if}
               {#if row.subagentCalls > 0}
                 <span class="tag">
-                  {copy.spendIncludesSubagents.replace('{amount}', subagentAmount(row))}
+                  {copy.spendIncludesSubagents.replace('{amount}', subagentAmount(row, copy.spendIncluded))}
                 </span>
               {/if}
             </td>
             <td class="num">{row.calls}</td>
             <td class="num">{formatTokens(row.inputTokens)}/{formatTokens(row.outputTokens)}</td>
-            <td class="num amount">{rowAmount(row)}</td>
+            <td class="num amount">{rowAmount(row, copy.spendIncluded)}</td>
           </tr>
         {/each}
       </tbody>

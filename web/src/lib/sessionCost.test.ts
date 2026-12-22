@@ -29,3 +29,30 @@ describe('gasto de la sesión', () => {
     expect(formatSessionCost({ enabled: true, calls: 3, costUsd: 0, unpricedCalls: 3 })).toBe('');
   });
 });
+
+describe('encargo 269: planes y ceros conocidos', () => {
+  test('las llamadas de plan no son huecos: la cifra no lleva + y el detalle lo dice', () => {
+    const cost = {
+      enabled: true,
+      calls: 3,
+      costUsd: 0.1,
+      unpricedCalls: 0,
+      subscriptionCalls: 1,
+      inputTokens: 12000,
+      cachedTokens: 9000,
+      outputTokens: 800,
+    };
+    expect(formatSessionCost(cost)).toBe('$0.10');
+    expect(describeSessionCost(cost)).toContain('incluidas en la suscripción');
+  });
+
+  test('una sesión solo de plan no inventa un $0: no hay cifra por tokens', () => {
+    expect(formatSessionCost({ enabled: true, calls: 2, costUsd: 0, subscriptionCalls: 2 })).toBe('');
+  });
+
+  test('una sesión solo local sí es un cero conocido', () => {
+    // The server no longer counts local calls as unpriced, so they stay in
+    // `calls` and the figure is an honest $0.00.
+    expect(formatSessionCost({ enabled: true, calls: 2, costUsd: 0, unpricedCalls: 0 })).toBe('$0.00');
+  });
+});

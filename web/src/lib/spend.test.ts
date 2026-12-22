@@ -6,6 +6,7 @@ import {
   periodStartDay,
   entriesInPeriod,
   rowAmount,
+  unpricedPairs,
   rootSession,
   sessionBreakdown,
   summarize,
@@ -393,5 +394,55 @@ describe('accounts', () => {
     expect(accountSay({ provider: 'a', state: 'left', remaining_usd: null, note: '50.00 CNY' })).toEqual(
       { kind: 'note', note: '50.00 CNY' },
     );
+  });
+});
+
+describe('priceless calls (encargo 269)', () => {
+  test('local, :free and subscription calls are not holes', () => {
+    const rows = summarize(
+      [
+        entry({ provider: 'local', model: 'qwen', cost_usd: null }),
+        entry({ provider: 'openrouter', model: 'm:free', cost_usd: null }),
+        entry({ provider: 'chatgpt', model: 'gpt-5.2-codex', cost_usd: null }),
+        entry({ provider: 'mistral-1', model: 'mistral-5-flash', cost_usd: null }),
+        entry({ cost_usd: 0.02 }),
+      ],
+      'models',
+    );
+    const byKey = new Map(rows.map((r) => [r.key, r]));
+    expect(byKey.get('local/qwen')!.unpricedCalls).toBe(0);
+    expect(byKey.get('local/qwen')!.subscriptionCalls).toBe(0);
+    expect(byKey.get('openrouter/m:free')!.unpricedCalls).toBe(0);
+    expect(byKey.get('chatgpt/gpt-5.2-codex')!.unpricedCalls).toBe(0);
+    expect(byKey.get('chatgpt/gpt-5.2-codex')!.subscriptionCalls).toBe(1);
+    expect(byKey.get('mistral-1/mistral-5-flash')!.unpricedCalls).toBe(1);
+  });
+
+  test('a pure subscription row says so in words instead of a bare $0.00', () => {
+    const rows = summarize(
+      [
+        entry({ provider: 'chatgpt', model: 'gpt-5.2-codex', cost_usd: null }),
+        entry({ provider: 'local', model: 'qwen', cost_usd: null }),
+      ],
+      'models',
+    );
+    const plan = rows.find((r) => r.key === 'chatgpt/gpt-5.2-codex')!;
+    expect(rowAmount(plan, 'incluido')).toBe('incluido');
+    expect(rowAmount(plan)).toBe('$0.00');
+    const local = rows.find((r) => r.key === 'local/qwen')!;
+    expect(rowAmount(local, 'incluido')).toBe('$0.00');
+  });
+
+  test('unpricedPairs names the real holes, distinct and sorted', () => {
+    const pairs = unpricedPairs([
+      entry({ provider: 'prima', model: 'b', cost_usd: null }),
+      entry({ provider: 'prima', model: 'b', cost_usd: null }),
+      entry({ provider: 'mistral-1', model: 'mistral-5-flash', cost_usd: null }),
+      entry({ provider: 'local', model: 'qwen', cost_usd: null }),
+      entry({ provider: 'chatgpt', model: 'm', cost_usd: null }),
+      entry({ provider: 'openrouter', model: 'm:free', cost_usd: null }),
+      entry({ cost_usd: 0.01 }),
+    ]);
+    expect(pairs).toEqual(['mistral-1/mistral-5-flash', 'prima/b']);
   });
 });
