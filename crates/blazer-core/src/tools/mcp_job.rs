@@ -44,15 +44,9 @@ pub(crate) async fn run_mcp_call(
     };
 
     tokio::select! {
-        // A failure the executor reports is already Blazer's answer, block and
-        // all: `McpConnectionManager` wraps the reason in
-        // `<untrusted_mcp_error>` and names the server and the tool there, so
-        // the model can say why it failed instead of guessing. Adding the old
-        // "Error executing native tool" sentence on top would bury the block.
         joined = &mut call => match outcome_of(joined) {
             Ok(text) => text,
-            Err(error) if error.starts_with("<untrusted_mcp_error") => error,
-            Err(error) => format!("Error executing native tool '{tool}' on '{server}': {error}"),
+            Err(error) => failure_text(error, &server, &tool),
         },
         _ = cancel.cancelled() => {
             call.abort();
@@ -67,8 +61,61 @@ pub(crate) async fn run_mcp_call(
     }
 }
 
+/// What a failed call says. A failure the executor reports is already Blazer's
+/// answer, block and all: `McpConnectionManager` wraps the reason in
+/// `<untrusted_mcp_error>` and names the server and the tool there, so the model
+/// can say why it failed instead of guessing. Adding the old "Error executing
+/// native tool" sentence on top would bury the block.
+fn failure_text(error: String, server: &str, tool: &str) -> String {
+    if error.starts_with("<untrusted_mcp_error") {
+        error
+    } else {
+        format!("Error executing native tool '{tool}' on '{server}': {error}")
+    }
+}
+
 fn outcome_of(joined: Result<CallResult, JoinError>) -> CallResult {
     joined.unwrap_or_else(|error| Err(format!("the call crashed: {error}")))
+}
+
+/// What a script reads from an MCP call: the answer itself, or the failure.
+///
+/// Unlike `run_mcp_call` this never moves the call to the background. A script
+/// is a chain of calls, and a notice that the call is "still running" would be
+/// read as its result. It waits until the answer, the call's own cancel token,
+/// or `deadline`, which is the script's time limit.
+pub(crate) async fn await_mcp_call(
+    executor: Arc<dyn McpToolExecutor>,
+    server: String,
+    tool: String,
+    arguments: serde_json::Value,
+    cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+) -> CallResult {
+    let (task_server, task_tool) = (server.clone(), tool.clone());
+    let mut call: JoinHandle<CallResult> = tokio::spawn(async move {
+        executor
+            .call_mcp_tool(&task_server, &task_tool, arguments)
+            .await
+            .map_err(|error| error.to_string())
+    });
+
+    tokio::select! {
+        joined = &mut call => match outcome_of(joined) {
+            Ok(text) => Ok(text),
+            Err(error) => Err(failure_text(error, &server, &tool)),
+        },
+        _ = cancel.cancelled() => {
+            call.abort();
+            Err(format!("the call to '{tool}' on '{server}' was cancelled"))
+        }
+        _ = tokio::time::sleep_until(deadline) => {
+            call.abort();
+            Err(format!(
+                "the call to '{tool}' on '{server}' did not answer before the script's time ran out"
+            ))
+        }
+    }
 }
 
 fn move_to_background(

@@ -47,10 +47,14 @@ impl Agent {
             .map(|tool| tool.name().to_string())
             .collect();
 
+        let limits = Limits::default();
+        // The script's own clock. A call the script waits on, such as an MCP
+        // call that never answers, ends when this does.
+        let deadline = tokio::time::Instant::now() + limits.timeout;
         let (task, mut calls) = script::start(
             code.to_string(),
             tools,
-            Limits::default(),
+            limits,
             // The call's own token: Esc cancels this one, and the script's
             // thread — and every call it makes — has to end with the turn
             // (lote 179).
@@ -91,6 +95,7 @@ impl Agent {
                             tool_id,
                             &format!("{tool_id}-{answered}"),
                             &call,
+                            deadline,
                             &mut watch,
                         )
                         .await;
@@ -139,6 +144,7 @@ impl Agent {
         script_tool_id: &str,
         tool_id: &str,
         call: &ScriptRequest,
+        deadline: tokio::time::Instant,
         watch: &mut Option<super::ToolHostWatch>,
     ) -> Result<String, String> {
         // The second door over the names (the first is what the engine
@@ -324,17 +330,24 @@ impl Agent {
         // cancel this one, and a command a script started is a command the
         // person stopped when they stopped the turn (lote 179).
         let cancel = self.current_tool_cancel.clone().unwrap_or_default();
-        let outcome = self
-            .tool_executor
-            .execute_with_cancel(tool.clone(), call.arguments.clone(), Some(cancel))
-            .await;
-        let answer = match outcome {
-            Ok(result) if result.success => Ok(result.output),
-            Ok(result) => Err(result
-                .error
-                .filter(|error| !error.trim().is_empty())
-                .unwrap_or(result.output)),
-            Err(error) => Err(format!("{error}")),
+        // `mcp_call` is not the executor's: the loop answers it, and so does a
+        // script, with the executor of the session (the executor refuses it).
+        let answer = if tool == ToolType::McpCall {
+            self.call_mcp_for_script(&call.arguments, &cancel, deadline)
+                .await
+        } else {
+            match self
+                .tool_executor
+                .execute_with_cancel(tool.clone(), call.arguments.clone(), Some(cancel))
+                .await
+            {
+                Ok(result) if result.success => Ok(result.output),
+                Ok(result) => Err(result
+                    .error
+                    .filter(|error| !error.trim().is_empty())
+                    .unwrap_or(result.output)),
+                Err(error) => Err(format!("{error}")),
+            }
         };
         // A result that reaches the script is the same text a call from the
         // model would have read, cut by the same ceiling: a script is a chain
@@ -346,6 +359,39 @@ impl Agent {
         self.announce_script_call(script_tool_id, tool_id, &call.name, &answer)
             .await;
         answer
+    }
+
+    /// An `mcp_call` from a script, answered as the loop answers it: the server
+    /// and the tool it names, through the session's MCP executor. The loop
+    /// hands a slow call to the background and returns a notice; a script must
+    /// wait for the answer, so it uses `await_mcp_call`, which ends at the
+    /// script's own time or with Esc.
+    async fn call_mcp_for_script(
+        &self,
+        arguments: &serde_json::Value,
+        cancel: &tokio_util::sync::CancellationToken,
+        deadline: tokio::time::Instant,
+    ) -> Result<String, String> {
+        let Some(mcp) = &self.mcp_executor else {
+            return Err("MCP is not configured for this agent run.".to_string());
+        };
+        let resolved = self.resolve_mcp_call(arguments)?;
+        let text = crate::tools::mcp_job::await_mcp_call(
+            mcp.clone(),
+            resolved.server_name,
+            resolved.tool_name,
+            resolved.arguments,
+            cancel,
+            deadline,
+        )
+        .await?;
+        // The loop's own test for a failed call, so the script and the model
+        // read the same thing as a failure.
+        if super::run_loop::tool_result_failed(false, &text) {
+            Err(text)
+        } else {
+            Ok(text)
+        }
     }
 
     /// The completed row of an inner call, so the person sees what ran and
@@ -616,5 +662,362 @@ mod code_mode_tests {
             read_by_the_model.contains("ran"),
             "the script actually ran inside run_script_tool: {read_by_the_model}"
         );
+    }
+
+    /// What an MCP executor does when a script calls it.
+    #[derive(Clone, Copy)]
+    enum FakeMcpBehaviour {
+        Answers(&'static str),
+        /// Answers, but only after this long: a slow call is still the answer.
+        AnswersLater(std::time::Duration, &'static str),
+        Fails,
+        NeverAnswers,
+    }
+
+    /// An MCP executor that counts every call it receives. It asks for every
+    /// call to be moved to the background after 50 ms, so a script that were
+    /// handed that notice instead of the answer would read it.
+    struct FakeMcp {
+        behaviour: FakeMcpBehaviour,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::agent::McpToolExecutor for FakeMcp {
+        async fn call_mcp_tool(
+            &self,
+            _server: &str,
+            _tool: &str,
+            _arguments: serde_json::Value,
+        ) -> anyhow::Result<String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.behaviour {
+                FakeMcpBehaviour::Answers(text) => Ok(text.to_string()),
+                FakeMcpBehaviour::AnswersLater(delay, text) => {
+                    tokio::time::sleep(delay).await;
+                    Ok(text.to_string())
+                }
+                FakeMcpBehaviour::Fails => Err(anyhow::anyhow!("the server is down")),
+                FakeMcpBehaviour::NeverAnswers => {
+                    std::future::pending::<()>().await;
+                    unreachable!("a call that never answers")
+                }
+            }
+        }
+
+        fn live_mcp_tools(&self) -> Option<Vec<crate::tools::search::McpToolEntry>> {
+            Some(vec![crate::tools::search::McpToolEntry {
+                server_name: "kicad".into(),
+                tool_name: "open_board".into(),
+                description: "abre un tablero".into(),
+                input_schema: serde_json::json!({ "type": "object" }),
+                annotations: Default::default(),
+            }])
+        }
+
+        fn foreground_limit(&self) -> Option<std::time::Duration> {
+            Some(std::time::Duration::from_millis(50))
+        }
+    }
+
+    /// What the person does while the script waits.
+    enum Person {
+        /// Nobody touches the host channel.
+        Silent,
+        /// Approves `run_script` and says no to the MCP call it makes.
+        RejectsTheMcpCall,
+        /// Presses Esc after this long.
+        StopsAfter(std::time::Duration),
+    }
+
+    /// What one turn with a script that calls MCP left behind.
+    struct McpScriptRun {
+        /// What the model read back: the second request it received.
+        read: String,
+        /// How many calls the MCP executor received.
+        calls: usize,
+        /// Whether the person was asked about the MCP call.
+        asked: bool,
+    }
+
+    /// One turn: the model runs `code` as a script, the script's answer goes
+    /// back, and the model answers. `mcp` is `None` for a session with no MCP
+    /// executor at all.
+    async fn run_mcp_script(
+        code: &str,
+        mcp: Option<FakeMcpBehaviour>,
+        mode: PermissionMode,
+        project_rules: Option<&str>,
+        person: Person,
+    ) -> McpScriptRun {
+        let _blazer_home = blazer_home_guard();
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".blazer")).unwrap();
+        if let Some(rules) = project_rules {
+            std::fs::write(dir.path().join(".blazer").join("permissions.json"), rules).unwrap();
+        }
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "r1".into(),
+                    name: "run_script".into(),
+                    arguments: serde_json::json!({ "code": code }),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "ok".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (host_tx, host_rx) = mpsc::unbounded_channel::<HostMessage>();
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut builder = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().join("sessions"))
+            .session_id("code-mode-mcp".into())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(mode)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .session_tools(crate::tools::SessionTools {
+                run_script: true,
+                ..crate::tools::SessionTools::CLOSED
+            })
+            // The tool the model is offered comes from the hint: without it the
+            // MCP call is not in the script's catalog at all.
+            .mcp_summary_hint("kicad: open_board".to_string())
+            .host_message_receiver(host_rx);
+        if let Some(behaviour) = mcp {
+            builder = builder.mcp_executor(Arc::new(FakeMcp {
+                behaviour,
+                calls: calls.clone(),
+            }));
+        }
+        let mut agent = builder.build(event_tx).expect("agent builds");
+
+        let mut asked = false;
+        let turn = agent.run_with_images("usa el guion".to_string(), vec![]);
+        let person = async {
+            match person {
+                Person::Silent => {}
+                Person::RejectsTheMcpCall => {
+                    while let Some(message) = event_rx.recv().await {
+                        if let AgentMessage::ToolRequest {
+                            tool_id,
+                            tool_name,
+                            requires_approval: true,
+                            ..
+                        } = message
+                        {
+                            if tool_name == "run_script" {
+                                let _ = host_tx.send(HostMessage::ApproveTool { tool_id });
+                            } else if tool_name == "mcp_call" {
+                                asked = true;
+                                let _ = host_tx.send(HostMessage::RejectTool {
+                                    tool_id,
+                                    reason: None,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+                Person::StopsAfter(delay) => {
+                    tokio::time::sleep(delay).await;
+                    let _ = host_tx.send(HostMessage::Cancel);
+                }
+            }
+        };
+        let (turn, ()) = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            async { tokio::join!(turn, person) },
+        )
+        .await
+        .expect("the turn ends: a call that never answers does not hold it");
+        turn.expect("the turn completes");
+
+        let inputs = provider.inputs.lock().unwrap();
+        let read = inputs
+            .get(1)
+            .map(|request| {
+                request
+                    .messages
+                    .iter()
+                    .map(|message| message.content.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        McpScriptRun {
+            read,
+            calls: calls.load(std::sync::atomic::Ordering::SeqCst),
+            asked,
+        }
+    }
+
+    /// The script that every failure test runs: it catches what the call
+    /// throws and keeps going, so "the script goes on" shows it did not die.
+    const CATCH_THE_MCP_CALL: &str = r#"
+        let outcome;
+        try {
+          const text = await mcp_call({ server_name: "kicad", tool_name: "open_board", arguments: {} });
+          outcome = "answer: " + text;
+        } catch (error) {
+          outcome = "caught: " + String(error);
+        }
+        ({ outcome, after: "the script goes on" });
+    "#;
+
+    /// The point of the door: `mcp_call` from a script is answered by the
+    /// executor and the script gets the text, not an error.
+    #[tokio::test]
+    async fn a_script_gets_the_text_an_mcp_call_answers() {
+        let run = run_mcp_script(
+            r#"
+            const text = await mcp_call({ server_name: "kicad", tool_name: "open_board", arguments: {} });
+            ({ got: text });
+            "#,
+            Some(FakeMcpBehaviour::Answers("tablero abierto: placa.kicad_pcb")),
+            PermissionMode::Yolo,
+            None,
+            Person::Silent,
+        )
+        .await;
+        assert_eq!(run.calls, 1, "the executor gets the call once");
+        assert!(
+            run.read.contains("tablero abierto: placa.kicad_pcb"),
+            "the script reads the MCP's answer: {}",
+            run.read
+        );
+    }
+
+    /// A slow answer is the answer. The loop would move this call to the
+    /// background after 50 ms and hand back a notice; a script must wait.
+    #[tokio::test]
+    async fn a_script_waits_for_a_slow_mcp_call_instead_of_a_background_notice() {
+        let run = run_mcp_script(
+            CATCH_THE_MCP_CALL,
+            Some(FakeMcpBehaviour::AnswersLater(
+                std::time::Duration::from_millis(400),
+                "respuesta lenta",
+            )),
+            PermissionMode::Yolo,
+            None,
+            Person::Silent,
+        )
+        .await;
+        assert!(
+            run.read.contains("answer: respuesta lenta"),
+            "the script reads the real answer: {}",
+            run.read
+        );
+        assert!(
+            !run.read.contains("moved to background"),
+            "no background notice reaches the script: {}",
+            run.read
+        );
+    }
+
+    /// A failed MCP call is an `Error` the script can catch, not text that
+    /// looks like a result.
+    #[tokio::test]
+    async fn a_failed_mcp_call_is_an_error_the_script_catches() {
+        let run = run_mcp_script(
+            CATCH_THE_MCP_CALL,
+            Some(FakeMcpBehaviour::Fails),
+            PermissionMode::Yolo,
+            None,
+            Person::Silent,
+        )
+        .await;
+        assert_eq!(run.calls, 1);
+        assert!(
+            run.read.contains("caught: Error") && run.read.contains("the server is down"),
+            "the failure reaches the script as an Error: {}",
+            run.read
+        );
+        assert!(run.read.contains("the script goes on"), "{}", run.read);
+    }
+
+    /// A session with no MCP executor: the call is refused as an error the
+    /// script can catch, and the script goes on.
+    #[tokio::test]
+    async fn an_mcp_call_with_no_mcp_configured_is_a_catchable_error() {
+        let run = run_mcp_script(
+            CATCH_THE_MCP_CALL,
+            None,
+            PermissionMode::Yolo,
+            None,
+            Person::Silent,
+        )
+        .await;
+        assert_eq!(run.calls, 0);
+        assert!(
+            run.read.contains("MCP is not configured"),
+            "the script learns MCP is not configured: {}",
+            run.read
+        );
+        assert!(run.read.contains("the script goes on"), "{}", run.read);
+    }
+
+    /// The person's deny rule on that MCP call stops it at the gate: the
+    /// executor is never reached.
+    #[tokio::test]
+    async fn a_project_deny_rule_on_an_mcp_call_keeps_it_from_the_executor() {
+        let run = run_mcp_script(
+            CATCH_THE_MCP_CALL,
+            Some(FakeMcpBehaviour::Answers("no debería verse")),
+            PermissionMode::Yolo,
+            Some(r#"{"deny": ["mcp_call(kicad/open_board)"]}"#),
+            Person::Silent,
+        )
+        .await;
+        assert_eq!(run.calls, 0, "a denied MCP call never reaches the executor");
+        assert!(
+            run.read.contains("permission rule"),
+            "the script reads which rule refused it: {}",
+            run.read
+        );
+        assert!(!run.read.contains("no debería verse"), "{}", run.read);
+    }
+
+    /// In a mode that asks, the person's «no» keeps the call from the executor.
+    #[tokio::test]
+    async fn a_no_from_the_person_keeps_an_mcp_call_from_the_executor() {
+        let run = run_mcp_script(
+            CATCH_THE_MCP_CALL,
+            Some(FakeMcpBehaviour::Answers("no debería verse")),
+            PermissionMode::Default,
+            None,
+            Person::RejectsTheMcpCall,
+        )
+        .await;
+        assert!(run.asked, "the mode asks, so the person was asked");
+        assert_eq!(run.calls, 0, "a rejected MCP call never reaches the executor");
+        assert!(
+            run.read.contains("the person rejected this call"),
+            "the script reads the person's no: {}",
+            run.read
+        );
+        assert!(!run.read.contains("no debería verse"), "{}", run.read);
+    }
+
+    /// Esc cuts a call that never answers: the turn ends, and the executor was
+    /// reached once, not forever.
+    #[tokio::test]
+    async fn esc_cuts_an_mcp_call_that_never_answers() {
+        let run = run_mcp_script(
+            CATCH_THE_MCP_CALL,
+            Some(FakeMcpBehaviour::NeverAnswers),
+            PermissionMode::Yolo,
+            None,
+            Person::StopsAfter(std::time::Duration::from_millis(300)),
+        )
+        .await;
+        assert_eq!(run.calls, 1, "the call was made and then cut");
     }
 }
