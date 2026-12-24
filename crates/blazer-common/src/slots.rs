@@ -108,10 +108,7 @@ impl SlotConfig {
 ///
 /// A model variant — a LoRA, say — is a different KV state in llama-server, so
 /// it is a different occupant of a slot: `conv-a` and `conv-a#qwen4+lora` are
-/// two keys, and each keeps its own cache. The name is also what the saved
-/// cache is called (`cache_file_name` keeps only `[A-Za-z0-9-]`, so the
-/// separator never reaches a file name), which is why the two never overwrite
-/// each other's memory on disk.
+/// two keys, and each keeps its own cache, in memory and on disk.
 pub fn slot_key(session: &str, adapter: Option<&str>) -> String {
     match adapter.map(str::trim).filter(|adapter| !adapter.is_empty()) {
         Some(adapter) => format!("{session}#{adapter}"),
@@ -140,20 +137,30 @@ pub fn slots_url(base_url: &str, slot: u32, action: &str) -> String {
     )
 }
 
-/// The file name a conversation's cache gets on disk.
+/// The name of a file Blazer asks llama-server to write: `memory-3`,
+/// `opening-0`.
 ///
-/// Named after the session and nothing else: a file name is not a place to keep
-/// what the conversation was about. Only `[A-Za-z0-9-]` survives — stricter
-/// than llama-server's own check (it refuses separators, `..` and spaces) — and
-/// the provider hash keeps two providers' caches of the same session apart.
-pub fn cache_file_name(provider_id: &str, session_id: &str) -> String {
+/// Only `[A-Za-z0-9-]` survives — stricter than llama-server's own check (it
+/// refuses separators, `..` and spaces) — and the provider hash keeps two
+/// providers' files apart.
+pub fn cache_file_name(provider_id: &str, name: &str) -> String {
     let provider = short_hash(provider_id);
-    let session: String = session_id
+    let name: String = name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    let session = session.trim_matches('-');
-    format!("blazer-{provider}-{session}.bin")
+    let name = name.trim_matches('-');
+    format!("blazer-{provider}-{name}.bin")
+}
+
+/// The file a conversation's cache goes to, by number and not by session.
+///
+/// llama-server cannot delete a file, only write over one. Named after the
+/// session, every conversation left its own behind for good: 45 GB of them
+/// filled a disk on 24-12 under a ceiling of 10. A number is used again, by the
+/// next save and after a restart too.
+fn memory_file_name(provider_id: &str, file: usize) -> String {
+    cache_file_name(provider_id, &format!("memory-{file}"))
 }
 
 fn short_hash(value: &str) -> String {
@@ -166,6 +173,8 @@ fn short_hash(value: &str) -> String {
 struct DiskEntry {
     /// The session the file belongs to — the id, never its content.
     session: String,
+    /// The number of the file it is in (`memory_file_name`).
+    file: usize,
     /// Bytes, when they are known. llama-server does not report a saved
     /// cache's size outside the `n_written` of the save response, so these are
     /// usually unknown and the entry budget below is what bounds the disk.
@@ -189,9 +198,13 @@ struct SlotState {
     /// The conversations queued right now, oldest request first. Kept by id
     /// because the surfaces say "this one is queued", not "one is queued".
     waiting: Vec<String>,
-    /// Saved caches, oldest first (that is the order they were written in:
-    /// the newest is the one about to be restored).
+    /// Saved caches, the one written or restored longest ago first.
     disk: Vec<DiskEntry>,
+    /// Files whose cache was forgotten, with their size: still on disk, and
+    /// the first ones to be written over.
+    stale: Vec<(usize, u64)>,
+    /// How many file numbers have been handed out.
+    files: usize,
     /// The instructions new conversations start with, kept already read.
     openings: opening::Openings,
 }
@@ -283,7 +296,6 @@ pub struct SlotHandover {
 pub struct CacheMove {
     pub slot: u32,
     pub session: String,
-    pub file: String,
 }
 
 impl SlotScheduler {
@@ -550,9 +562,8 @@ impl SlotScheduler {
         let restore = self
             .config
             .cache_to_disk
-            .then(|| state.disk.iter().any(|entry| entry.session == session))
-            .filter(|saved| *saved)
-            .map(|_| cache_file_name(&self.provider_id, session));
+            .then(|| self.file_to_restore(&mut state, session))
+            .flatten();
         state.holders.insert(slot, session.to_string());
         *state.busy.entry(slot).or_insert(0) += 1;
         state.last_used.insert(slot, Instant::now());
@@ -593,11 +604,8 @@ impl SlotScheduler {
         // Coming back into a slot whose memory is on disk: bring it back
         // instead of paying a full re-read. A slot that is still serving this
         // conversation has its memory in the GPU already.
-        let restore = if !state.busy.contains_key(&own)
-            && self.config.cache_to_disk
-            && state.disk.iter().any(|entry| entry.session == session)
-        {
-            Some(cache_file_name(&self.provider_id, session))
+        let restore = if !state.busy.contains_key(&own) && self.config.cache_to_disk {
+            self.file_to_restore(&mut state, session)
         } else {
             None
         };
@@ -645,7 +653,6 @@ impl SlotScheduler {
                 if self.config.cache_to_disk {
                     handover.save = Some(CacheMove {
                         slot,
-                        file: cache_file_name(&self.provider_id, &previous),
                         session: previous,
                     });
                 }
@@ -656,9 +663,8 @@ impl SlotScheduler {
         }
         if let Some(session) = session {
             state.holders.insert(slot, session.to_string());
-            if self.config.cache_to_disk && state.disk.iter().any(|entry| entry.session == session)
-            {
-                handover.restore = Some(cache_file_name(&self.provider_id, session));
+            if self.config.cache_to_disk {
+                handover.restore = self.file_to_restore(&mut state, session);
             }
         }
         *state.busy.entry(slot).or_insert(0) += 1;
@@ -666,11 +672,47 @@ impl SlotScheduler {
         Some((slot, handover))
     }
 
+    /// The file holding a conversation's cache, when there is one. It becomes
+    /// the last to be forgotten: it is about to be read.
+    fn file_to_restore(&self, state: &mut SlotState, session: &str) -> Option<String> {
+        let position = state.disk.iter().position(|entry| entry.session == session)?;
+        let entry = state.disk.remove(position);
+        let file = entry.file;
+        state.disk.push(entry);
+        Some(memory_file_name(&self.provider_id, file))
+    }
+
+    /// The file the next save of `session` goes to: its own, else the largest
+    /// forgotten one, else a new number. Until the save ends nobody else gets
+    /// it and nothing can be restored from it, so every claim is followed by
+    /// [`Self::note_cache_saved`] or [`Self::note_cache_failed`].
+    fn claim_cache_file(&self, session: &str) -> Option<usize> {
+        let mut state = self.state.lock().ok()?;
+        if let Some(position) = state.disk.iter().position(|entry| entry.session == session) {
+            return Some(state.disk.remove(position).file);
+        }
+        let largest = (0..state.stale.len()).max_by_key(|at| state.stale[*at].1);
+        if let Some(at) = largest {
+            return Some(state.stale.swap_remove(at).0);
+        }
+        state.files += 1;
+        Some(state.files - 1)
+    }
+
+    /// The save did not work: whatever is in the file is no use to anybody.
+    fn note_cache_failed(&self, file: usize) {
+        if let Ok(mut state) = self.state.lock() {
+            state.stale.push((file, 0));
+        }
+    }
+
     /// Record that a conversation's cache was written, and forget the oldest
     /// ones until the ceiling is met again.
     ///
     /// llama-server can save, restore and erase a slot, but has no endpoint to
-    /// delete a saved file (checked against the server source, 27-11). The
+    /// delete a saved file (checked against the server source, 27-11), so a
+    /// forgotten cache keeps its place on disk until the next saves write over
+    /// it: the disk holds the ceiling plus what was forgotten last. The
     /// size comes from the save's own `n_written` (`slot_save`); when a save
     /// does not say it, the ceiling falls back to counting entries. So the
     /// ceiling governs what the scheduler keeps and will restore: by bytes when
@@ -678,13 +720,18 @@ impl SlotScheduler {
     /// because a 100k-token cache is roughly 2.8 GB and the default ceiling is
     /// 10 — when one is not. The newest is never forgotten: it is the one about
     /// to be restored.
-    pub fn note_cache_saved(&self, session: &str, bytes: Option<u64>) {
+    fn note_cache_saved(&self, session: &str, file: usize, bytes: Option<u64>) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        state.disk.retain(|entry| entry.session != session);
+        // Two saves of one conversation at once: the one that ends last stays.
+        if let Some(position) = state.disk.iter().position(|entry| entry.session == session) {
+            let older = state.disk.remove(position);
+            state.stale.push((older.file, older.bytes.unwrap_or(0)));
+        }
         state.disk.push(DiskEntry {
             session: session.to_string(),
+            file,
             bytes,
         });
         let total =
@@ -700,7 +747,8 @@ impl SlotScheduler {
             }
         };
         while over_ceiling(&state) {
-            state.disk.remove(0);
+            let forgotten = state.disk.remove(0);
+            state.stale.push((forgotten.file, forgotten.bytes.unwrap_or(0)));
         }
     }
 
@@ -986,11 +1034,16 @@ impl SlotPinnedProvider {
     /// Save the conversation leaving the slot, then restore the one arriving.
     async fn hand_over(&self, lease: &SlotLease, handover: SlotHandover) {
         if let Some(save) = handover.save {
-            let (saved, bytes) = self.slot_save(save.slot, &save.file).await;
-            if saved {
-                // The ceiling is by bytes from here on, and by entry budget
-                // only when the server did not say how big the file is.
-                self.scheduler.note_cache_saved(&save.session, bytes);
+            if let Some(file) = self.scheduler.claim_cache_file(&save.session) {
+                let name = memory_file_name(self.scheduler.provider_id(), file);
+                let (saved, bytes) = self.slot_save(save.slot, &name).await;
+                if saved {
+                    // The ceiling is by bytes from here on, and by entry budget
+                    // only when the server did not say how big the file is.
+                    self.scheduler.note_cache_saved(&save.session, file, bytes);
+                } else {
+                    self.scheduler.note_cache_failed(file);
+                }
             }
         }
         if let Some(file) = handover.restore {

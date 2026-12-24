@@ -223,7 +223,13 @@ disk first only when `slotCacheToDisk` is on (the ceiling is `slotCacheMaxGb`,
 10 GB by default, and the save costs ~3.5 s against ~61 s of re-reading);
 without it that conversation simply re-reads on return. The ceiling is counted by
 bytes from the size llama-server reports when it saves, and by caches kept —
-three per main slot — for a save that reports none. A provider that declares
+three per main slot — for a save that reports none. llama-server cannot delete a
+file, so a cache dropped to meet the ceiling is written over by a later save: the
+files are numbered (`blazer-…-memory-0.bin`, `-1.bin`…), the same names are used
+again after a restart, and the folder can hold a little more than the ceiling.
+Versions before 24-12-2026 named each file after its session and never reused
+one; those can be deleted by hand, and the conversations are not in them: one
+whose file is missing is simply read again. A provider that declares
 no main slots keeps the behaviour it had: `auxSlot` is all there is.
 
 With `slotCacheToDisk` on, Blazer also keeps **the instructions new chats start

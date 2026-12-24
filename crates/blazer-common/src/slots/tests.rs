@@ -5,6 +5,20 @@ use std::sync::Mutex as StdMutex;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+impl SlotScheduler {
+    /// A whole save, without the server: which file it went to.
+    fn cache_was_saved(&self, session: &str, bytes: Option<u64>) -> usize {
+        let file = self.claim_cache_file(session).unwrap();
+        self.note_cache_saved(session, file, bytes);
+        file
+    }
+
+    /// The file `session` would be restored from.
+    fn cache_file_of(&self, session: &str) -> Option<String> {
+        self.file_to_restore(&mut self.state.lock().unwrap(), session)
+    }
+}
+
 /// One request the fake llama-server saw, in the order it arrived.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Seen {
@@ -24,6 +38,8 @@ struct FakeLlama {
     seen: Arc<StdMutex<Vec<Seen>>>,
     /// The `user-agent` every request carried, with the path it went to.
     agents: Arc<StdMutex<Vec<(String, String)>>>,
+    /// The file of every `/slots` action: `save blazer-….bin`.
+    files: Arc<StdMutex<Vec<String>>>,
 }
 
 impl FakeLlama {
@@ -45,6 +61,8 @@ impl FakeLlama {
         let recorder = Arc::clone(&seen);
         let agents = Arc::new(StdMutex::new(Vec::new()));
         let agent_recorder = Arc::clone(&agents);
+        let files = Arc::new(StdMutex::new(Vec::new()));
+        let file_recorder = Arc::clone(&files);
         tokio::spawn(async move {
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else {
@@ -52,6 +70,7 @@ impl FakeLlama {
                 };
                 let recorder = Arc::clone(&recorder);
                 let agent_recorder = Arc::clone(&agent_recorder);
+                let file_recorder = Arc::clone(&file_recorder);
                 tokio::spawn(async move {
                     let Some((head, body)) = read_request(&mut socket).await else {
                         return;
@@ -81,14 +100,16 @@ impl FakeLlama {
                             kind: "slot".into(),
                             detail: format!("{slot}:{action}"),
                         });
+                        let file = serde_json::from_str::<serde_json::Value>(&body)
+                            .ok()
+                            .and_then(|value| value["filename"].as_str().map(str::to_string))
+                            .unwrap_or_default();
+                        file_recorder.lock().unwrap().push(format!("{action} {file}"));
                         (
                             "200 OK",
                             serde_json::json!({
                                 "id_slot": slot,
-                                "filename": serde_json::from_str::<serde_json::Value>(&body)
-                                    .ok()
-                                    .and_then(|value| value["filename"].as_str().map(str::to_string))
-                                    .unwrap_or_default(),
+                                "filename": file,
                                 "n_saved": 1,
                                 "n_written": 1024,
                             }),
@@ -153,6 +174,7 @@ impl FakeLlama {
             base_url: format!("http://{addr}/v1"),
             seen,
             agents,
+            files,
         }
     }
 
@@ -308,7 +330,7 @@ fn the_slots_endpoint_lives_at_the_server_root() {
 }
 
 #[test]
-fn a_cache_file_is_named_after_the_session_and_nothing_else() {
+fn a_file_name_is_one_llama_server_accepts() {
     let name = cache_file_name("local", "0f3a/../secreto mío");
     assert!(name.starts_with("blazer-"), "{name}");
     assert!(name.ends_with(".bin"), "{name}");
@@ -446,7 +468,7 @@ async fn a_third_conversation_saves_the_idle_one_and_restores_its_own() {
         .unwrap();
     assert_eq!(b.0.as_ref().map(SlotLease::slot), Some(0));
     drop(b.0);
-    scheduler.note_cache_saved("conv-b", Some(1024));
+    scheduler.cache_was_saved("conv-b", Some(1024));
 
     // conv-a works in the slot nobody had ever used, and finishes.
     let a = scheduler
@@ -463,7 +485,7 @@ async fn a_third_conversation_saves_the_idle_one_and_restores_its_own() {
 
     // conv-c arrives with a cache of its own on disk; both holders are idle, so
     // the one idle longest (conv-b) has to be saved first.
-    scheduler.note_cache_saved("conv-c", Some(2048));
+    scheduler.cache_was_saved("conv-c", Some(2048));
     let c = scheduler
         .acquire(Some("conv-c"), CallKind::Session, &CancellationToken::new())
         .await
@@ -473,7 +495,7 @@ async fn a_third_conversation_saves_the_idle_one_and_restores_its_own() {
     assert_eq!(save.slot, 0);
     assert_eq!(
         c.1.restore.as_deref(),
-        Some(cache_file_name("local", "conv-c").as_str()),
+        Some(memory_file_name("local", 1).as_str()),
         "conv-c's own cache is restored into the slot it takes"
     );
 
@@ -671,7 +693,7 @@ fn the_disk_ceiling_forgets_the_oldest_caches() {
     );
     // 0.4 GB each: two fit under 1 GB, three do not.
     for session in ["a", "b", "c"] {
-        scheduler.note_cache_saved(session, Some(400_000_000));
+        scheduler.cache_was_saved(session, Some(400_000_000));
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(
@@ -694,7 +716,7 @@ fn unknown_sizes_are_bounded_by_an_entry_budget() {
         SlotConfig::new(vec![0], None).with_disk_cache(true, Some(10)),
     );
     for session in ["a", "b", "c", "d", "e"] {
-        scheduler.note_cache_saved(session, None);
+        scheduler.cache_was_saved(session, None);
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(
@@ -712,8 +734,8 @@ fn saving_the_same_conversation_again_does_not_duplicate_it() {
         "local",
         SlotConfig::new(vec![0], None).with_disk_cache(true, Some(10)),
     );
-    scheduler.note_cache_saved("a", Some(100));
-    scheduler.note_cache_saved("a", Some(300));
+    scheduler.cache_was_saved("a", Some(100));
+    scheduler.cache_was_saved("a", Some(300));
     assert_eq!(scheduler.cached_sessions(), vec!["a".to_string()]);
     assert_eq!(scheduler.view().cache_bytes, 300);
 }
@@ -727,7 +749,7 @@ async fn the_handover_reaches_llama_server_before_the_completion() {
         &fake,
         SlotConfig::new(vec![0, 1], None).with_disk_cache(true, Some(10)),
     );
-    provider.scheduler().note_cache_saved("conv-b", Some(1024));
+    provider.scheduler().cache_was_saved("conv-b", Some(1024));
 
     // conv-a takes slot 0 and its turn runs to the end.
     turn(&provider, input(Some("conv-a"), CallKind::Session)).await;
@@ -865,9 +887,83 @@ async fn the_conversation_leaving_is_saved_before_the_new_one_arrives() {
         Some("conv-a"),
         "the conversation that left is the one saved"
     );
+}
+
+/// 24-12: every conversation left a file of its own that nothing ever deleted,
+/// and 45 GB of them filled a disk under a ceiling of 10. The files are bounded
+/// now, not only what the scheduler remembers.
+#[test]
+fn a_hundred_conversations_do_not_leave_a_hundred_files() {
+    let scheduler = SlotScheduler::new(
+        "local",
+        SlotConfig::new(vec![0, 1], None).with_disk_cache(true, Some(1)),
+    );
+    // What is on the disk: each file with the size it was last written with.
+    let mut disk: HashMap<usize, u64> = HashMap::new();
+    for n in 0..100u64 {
+        let bytes = 300_000_000 + (n % 5) * 50_000_000;
+        let file = scheduler.cache_was_saved(&format!("conv-{n}"), Some(bytes));
+        disk.insert(file, bytes);
+    }
+    assert!(disk.len() <= 4, "{disk:?}");
+    assert!(disk.values().sum::<u64>() <= 2_000_000_000, "{disk:?}");
+}
+
+/// Two conversations that can both come back are never in the same file, and
+/// one that was forgotten is not looked for in a file that is another's now.
+#[test]
+fn a_file_used_again_belongs_only_to_the_last_one() {
+    let scheduler = SlotScheduler::new(
+        "local",
+        SlotConfig::new(vec![0, 1], None).with_disk_cache(true, Some(1)),
+    );
+    let a = scheduler.cache_was_saved("a", Some(400_000_000));
+    scheduler.cache_was_saved("b", Some(400_000_000));
+    scheduler.cache_was_saved("c", Some(400_000_000));
+    assert_eq!(scheduler.cache_file_of("a"), None, "over the ceiling");
+    assert_eq!(scheduler.cache_was_saved("d", Some(100_000_000)), a);
+    let files: std::collections::HashSet<_> = ["b", "c", "d"]
+        .iter()
+        .map(|session| scheduler.cache_file_of(session).expect("it is kept"))
+        .collect();
+    assert_eq!(files.len(), 3);
+}
+
+/// A save that fails leaves nothing to restore, and its file is used again.
+#[test]
+fn a_failed_save_gives_its_file_back() {
+    let scheduler = SlotScheduler::new(
+        "local",
+        SlotConfig::new(vec![0], None).with_disk_cache(true, Some(10)),
+    );
+    scheduler.cache_was_saved("a", Some(100));
+    let file = scheduler.claim_cache_file("a").unwrap();
+    scheduler.note_cache_failed(file);
+    assert_eq!(scheduler.cache_file_of("a"), None);
+    assert_eq!(scheduler.cache_was_saved("b", Some(100)), file);
+}
+
+/// On the wire: a conversation is read back from the file it was saved to.
+#[tokio::test]
+async fn a_conversation_comes_back_from_its_own_file() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(
+        &fake,
+        SlotConfig::new(vec![0], None).with_disk_cache(true, Some(10)),
+    );
+    for session in ["conv-a", "conv-b", "conv-a", "conv-b"] {
+        turn(&provider, input(Some(session), CallKind::Session)).await;
+    }
+    let (a, b) = (memory_file_name("local", 0), memory_file_name("local", 1));
     assert_eq!(
-        b.1.save.as_ref().map(|save| save.file.as_str()),
-        Some(cache_file_name("local", "conv-a").as_str())
+        *fake.files.lock().unwrap(),
+        vec![
+            format!("save {a}"),
+            format!("save {b}"),
+            format!("restore {a}"),
+            format!("save {a}"),
+            format!("restore {b}"),
+        ]
     );
 }
 
@@ -1398,17 +1494,21 @@ async fn the_client_names_the_variant_its_requests_run() {
     assert_eq!(held, vec!["conv-a#qwen4+lora"]);
 }
 
-/// A saved cache is named after the conversation AND the model it ran: two
-/// adapters of one conversation must not overwrite each other's memory.
+/// A saved cache belongs to the conversation AND the model it ran: two adapters
+/// of one conversation must not overwrite each other's memory.
 #[test]
 fn a_variants_cache_file_is_its_own() {
     let key = slot_key("conv-a", Some("qwen4+lora"));
     assert_eq!(key, "conv-a#qwen4+lora");
     assert_eq!(slot_key("conv-a", None), "conv-a");
     assert_eq!(slot_key("conv-a", Some("  ")), "conv-a");
+    let scheduler = SlotScheduler::new(
+        "local",
+        SlotConfig::new(vec![0], None).with_disk_cache(true, Some(10)),
+    );
     assert_ne!(
-        cache_file_name("local", &key),
-        cache_file_name("local", "conv-a")
+        scheduler.cache_was_saved(&key, Some(100)),
+        scheduler.cache_was_saved("conv-a", Some(100))
     );
 }
 
@@ -1450,7 +1550,7 @@ async fn every_request_to_llama_server_names_blazer() {
     );
     // conv-b has a cache on disk, so the first turn restores it; conv-a then
     // leaves the slot and is saved, which is the action under test.
-    provider.scheduler().note_cache_saved("conv-b", Some(1024));
+    provider.scheduler().cache_was_saved("conv-b", Some(1024));
     turn(&provider, input(Some("conv-a"), CallKind::Session)).await;
     turn(&provider, input(Some("conv-b"), CallKind::Session)).await;
     assert!(
