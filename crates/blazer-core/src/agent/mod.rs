@@ -15298,7 +15298,7 @@ pub fn attachment_paths_note(images: &[blazer_common::llm::ImageAttachment]) -> 
                     "video"
                 };
                 line.push_str(&format!(
-                    " — the {word} is already in this message (models without {word} ignore it); the path is only for tools that need the file"
+                    " — the {word} is already in this message; the path is only for tools that need the file"
                 ));
             }
             line
@@ -15653,13 +15653,13 @@ mod attachment_path_tests {
         ]);
         assert!(
             note.contains(
-                "[Audio 1] → /capturas/nota.mp3 — the audio is already in this message (models without audio ignore it); the path is only for tools that need the file"
+                "[Audio 1] → /capturas/nota.mp3 — the audio is already in this message; the path is only for tools that need the file"
             ),
             "{note}"
         );
         assert!(
             note.contains(
-                "[Video 2] → /capturas/clip.mp4 — the video is already in this message (models without video ignore it); the path is only for tools that need the file"
+                "[Video 2] → /capturas/clip.mp4 — the video is already in this message; the path is only for tools that need the file"
             ),
             "{note}"
         );
@@ -15701,7 +15701,7 @@ mod attachment_path_tests {
         let body_text = body.to_string();
         assert!(
             body_text.contains(
-                "the audio is already in this message (models without audio ignore it); the path is only for tools that need the file"
+                "the audio is already in this message; the path is only for tools that need the file"
             ),
             "{body}"
         );
