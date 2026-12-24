@@ -15264,7 +15264,8 @@ mod session_write_failure_tests {
 ///
 /// Numbered as in the text: `[Image 1] → /ruta/foto.png (2871×828)`. Audio and
 /// video get their path and no size — their dimensions say nothing about a
-/// clip.
+/// clip — plus the reminder that the recording already travels in the message,
+/// so the model does not open it just to hear or watch it.
 ///
 /// Public because the TUI's transcript must be proven to carry the markers
 /// WITHOUT it: the note belongs to the model's copy of the message, never to
@@ -15277,7 +15278,7 @@ pub fn attachment_paths_note(images: &[blazer_common::llm::ImageAttachment]) -> 
             let marker = blazer_common::llm::attachment_marker(index + 1, &image.mime_type);
             let measurable = !image.mime_type.starts_with("audio/")
                 && !image.mime_type.starts_with("video/");
-            match measurable
+            let mut line = match measurable
                 .then(|| {
                     blazer_common::image_limits::image_dimensions(std::path::Path::new(
                         &image.path,
@@ -15289,7 +15290,18 @@ pub fn attachment_paths_note(images: &[blazer_common::llm::ImageAttachment]) -> 
                     format!("{marker} → {} ({width}×{height})", image.path)
                 }
                 None => format!("{marker} → {}", image.path),
+            };
+            if image.mime_type.starts_with("audio/") || image.mime_type.starts_with("video/") {
+                let word = if image.mime_type.starts_with("audio/") {
+                    "audio"
+                } else {
+                    "video"
+                };
+                line.push_str(&format!(
+                    " — the {word} is already in this message (models without {word} ignore it); the path is only for tools that need the file"
+                ));
             }
+            line
         })
         .collect();
     format!("\n\n{}", lines.join("\n"))
@@ -15631,6 +15643,73 @@ mod attachment_path_tests {
             0,
             "neither file is an image that can be measured: {note}"
         );
+    }
+
+    #[test]
+    fn audio_and_video_notes_say_they_travel_in_the_message_and_keep_the_path() {
+        let note = attachment_paths_note(&[
+            ImageAttachment::from_path("/capturas/nota.mp3"),
+            ImageAttachment::from_path("/capturas/clip.mp4"),
+        ]);
+        assert!(
+            note.contains(
+                "[Audio 1] → /capturas/nota.mp3 — the audio is already in this message (models without audio ignore it); the path is only for tools that need the file"
+            ),
+            "{note}"
+        );
+        assert!(
+            note.contains(
+                "[Video 2] → /capturas/clip.mp4 — the video is already in this message (models without video ignore it); the path is only for tools that need the file"
+            ),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn an_image_note_is_unchanged() {
+        let note = attachment_paths_note(&[ImageAttachment::from_path("/capturas/foto.png")]);
+        assert_eq!(note, "\n\n[Image 1] → /capturas/foto.png");
+    }
+
+    /// The same turn seen by a model that does not accept audio: the path note
+    /// and the provider's own note must not contradict each other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_model_without_audio_gets_both_notes_without_contradiction() {
+        use blazer_common::fake_llama::{client_for, FakeLlama};
+
+        let fake = FakeLlama::start().await;
+        let provider = client_for(&fake, None);
+        let voice = ImageAttachment::from_path("/capturas/nota.wav");
+        let content = format!(
+            "puedes transcribir esto [Audio 1]{}",
+            attachment_paths_note(&[voice.clone()])
+        );
+        let input = ChatInput {
+            messages: vec![ChatMessage::with_images("user", content, vec![voice])],
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+        let _stream = provider.stream_completion(input, cancel.clone());
+        assert!(
+            fake.wait_for_a_stream(std::time::Duration::from_secs(5))
+                .await,
+            "the request reaches the provider"
+        );
+        let body = fake.bodies().last().cloned().expect("the request body");
+        cancel.cancel();
+
+        let body_text = body.to_string();
+        assert!(
+            body_text.contains(
+                "the audio is already in this message (models without audio ignore it); the path is only for tools that need the file"
+            ),
+            "{body}"
+        );
+        assert!(
+            body_text.contains("does not accept audio") && body_text.contains("file ignored"),
+            "{body}"
+        );
+        assert!(!body_text.contains("input_audio"), "{body}");
     }
 
     /// A voice note with nothing typed IS the message. With the path line as

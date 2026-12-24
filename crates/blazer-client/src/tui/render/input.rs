@@ -78,12 +78,10 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     } else {
         String::new()
     };
-    let image_count = app.active_session().map_or(0, |s| s.pending_images.len());
-    let image_chip = if image_count > 0 {
-        format!(" 📷 {} ", image_count)
-    } else {
-        String::new()
-    };
+    let image_chip = app
+        .active_session()
+        .map(|session| attachment_title_chip(&session.pending_images))
+        .unwrap_or_default();
     // «Otra respuesta» borrowed this box: the title says the text is the answer
     // to the pending question, not a chat message (2026-11-11).
     let answering_question = app
@@ -593,6 +591,28 @@ pub fn attachment_icon(mime_type: &str) -> &'static str {
         "🎬"
     } else {
         "📷"
+    }
+}
+
+/// Icon of the attachment counter in the composer title: one kind keeps its
+/// icon, a mixed turn wears the paperclip.
+fn attachment_title_icon(images: &[blazer_common::llm::ImageAttachment]) -> &'static str {
+    let mut kinds = images.iter().map(|image| attachment_icon(&image.mime_type));
+    let Some(first) = kinds.next() else {
+        return "📎";
+    };
+    if kinds.all(|icon| icon == first) {
+        first
+    } else {
+        "📎"
+    }
+}
+
+fn attachment_title_chip(images: &[blazer_common::llm::ImageAttachment]) -> String {
+    if images.is_empty() {
+        String::new()
+    } else {
+        format!(" {} {} ", attachment_title_icon(images), images.len())
     }
 }
 
@@ -1267,6 +1287,46 @@ mod input_render_tests {
         // ImageAttachment::from_path falls back to image/png.
         assert_eq!(attachment_icon(""), "📷");
         assert_eq!(attachment_icon("application/pdf"), "📷");
+    }
+
+    #[test]
+    fn the_composer_title_uses_the_attachment_kind_icon_or_the_mixed_icon() {
+        use blazer_common::llm::ImageAttachment;
+        let mut app = App::default();
+        app.active_session_mut()
+            .unwrap()
+            .pending_images
+            .push(ImageAttachment::from_path("/tmp/a.wav"));
+        let audio = render_the_composer(&mut app, 80, 4);
+        assert!(audio.contains('🎵'), "{audio}");
+        assert!(audio.contains('1'), "{audio}");
+        assert!(!audio.contains('📷'), "{audio}");
+
+        let mut app = App::default();
+        app.active_session_mut()
+            .unwrap()
+            .pending_images
+            .extend([
+                ImageAttachment::from_path("/tmp/una.png"),
+                ImageAttachment::from_path("/tmp/otra.png"),
+            ]);
+        let images = render_the_composer(&mut app, 80, 4);
+        assert!(images.contains('📷'), "{images}");
+        assert!(images.contains('2'), "{images}");
+
+        let mut app = App::default();
+        app.active_session_mut()
+            .unwrap()
+            .pending_images
+            .extend([
+                ImageAttachment::from_path("/tmp/a.wav"),
+                ImageAttachment::from_path("/tmp/una.png"),
+            ]);
+        let mixed = render_the_composer(&mut app, 80, 4);
+        assert!(mixed.contains('📎'), "{mixed}");
+        assert!(mixed.contains('2'), "{mixed}");
+        assert!(!mixed.contains('📷'), "{mixed}");
+        assert!(!mixed.contains('🎵'), "{mixed}");
     }
 
     // Reported 2026-11-11: the queue line showed only the first message, so

@@ -1141,7 +1141,19 @@ fn build_message_lines(
             let lead = "  ";
             let mut spans = vec![Span::styled(lead, Style::default())];
             for att in &msg.attachments {
-                let label = format!(" 📷 {} ", att.name);
+                let mime_type = att
+                    .mime_type
+                    .as_deref()
+                    .filter(|mime| !mime.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        blazer_common::llm::ImageAttachment::from_path(att.name.as_str()).mime_type
+                    });
+                let label = format!(
+                    " {} {} ",
+                    crate::tui::render::input::attachment_icon(&mime_type),
+                    att.name
+                );
                 let chip_style = if is_reminder {
                     Style::default().fg(theme.fg_dim).bg(theme.bg_alt)
                 } else {
@@ -4146,6 +4158,74 @@ mod image_result_card_tests {
 
         let (_terminal, screen) = draw(&mut app);
         assert!(!screen.contains("ver imagen"), "screen: {screen}");
+    }
+}
+
+#[cfg(test)]
+mod attachment_chip_icon_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn attachment(name: &str, mime_type: Option<&str>) -> blazer_common::ChatAttachment {
+        blazer_common::ChatAttachment {
+            id: name.into(),
+            name: name.into(),
+            mime_type: mime_type.map(str::to_string),
+            kind: Some("image".into()),
+            relative_path: None,
+            size_bytes: None,
+        }
+    }
+
+    fn screen_with(attachments: Vec<blazer_common::ChatAttachment>) -> String {
+        let mut app = App::default();
+        if let Some(session) = app.active_session_mut() {
+            let mut message = ChatMessage::new_user("mira estos adjuntos".into());
+            message.attachments = attachments;
+            session.messages.push(message);
+            session.scroll_offset = usize::MAX;
+        }
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        terminal
+            .draw(|frame| render_chat_area(frame, frame.area(), &mut app, &theme))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn sent_message_attachment_chips_use_the_icon_of_their_kind() {
+        let screen = screen_with(vec![
+            attachment("a.wav", Some("audio/wav")),
+            attachment("clip.mp4", Some("video/mp4")),
+            attachment("foto.png", Some("image/png")),
+        ]);
+
+        assert!(screen.contains('🎵'), "{screen}");
+        assert!(screen.contains("a.wav"), "{screen}");
+        assert!(screen.contains('🎬'), "{screen}");
+        assert!(screen.contains("clip.mp4"), "{screen}");
+        assert!(screen.contains('📷'), "{screen}");
+        assert!(screen.contains("foto.png"), "{screen}");
+    }
+
+    #[test]
+    fn an_attachment_without_mime_type_takes_its_icon_from_the_name() {
+        let screen = screen_with(vec![
+            attachment("a.wav", None),
+            attachment("clip.mp4", Some("")),
+        ]);
+
+        assert!(screen.contains('🎵'), "{screen}");
+        assert!(screen.contains("a.wav"), "{screen}");
+        assert!(screen.contains('🎬'), "{screen}");
+        assert!(screen.contains("clip.mp4"), "{screen}");
     }
 }
 
