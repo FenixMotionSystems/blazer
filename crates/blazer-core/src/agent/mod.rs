@@ -15254,6 +15254,10 @@ mod session_write_failure_tests {
     }
 }
 
+/// Closes the runtime notes that follow a message with a recording: they are
+/// the last thing the model reads, and the person's message is not.
+pub(crate) const RECORDING_BEFORE_NOTES: &str = "<system_reminder>\nThe notes above are only context. Answer the person's message before them: its recording is attached there.\n</system_reminder>";
+
 /// The line per attachment that tells the model where its original file is.
 ///
 /// The pixels it receives are reduced (`blazer_common::image_limits`): on a
@@ -15278,30 +15282,27 @@ pub fn attachment_paths_note(images: &[blazer_common::llm::ImageAttachment]) -> 
             let marker = blazer_common::llm::attachment_marker(index + 1, &image.mime_type);
             let measurable = !image.mime_type.starts_with("audio/")
                 && !image.mime_type.starts_with("video/");
-            let mut line = match measurable
-                .then(|| {
-                    blazer_common::image_limits::image_dimensions(std::path::Path::new(
-                        &image.path,
-                    ))
-                })
-                .flatten()
-            {
-                Some((width, height)) => {
-                    format!("{marker} → {} ({width}×{height})", image.path)
-                }
-                None => format!("{marker} → {}", image.path),
-            };
-            if image.mime_type.starts_with("audio/") || image.mime_type.starts_with("video/") {
+            if !measurable {
+                // The path alone made models open the file instead of listening
+                // to what they already had. «If you take … in» keeps it true
+                // for one that cannot: it also gets `media_unsupported_note`.
                 let word = if image.mime_type.starts_with("audio/") {
                     "audio"
                 } else {
                     "video"
                 };
-                line.push_str(&format!(
-                    " — the {word} is already in this message; the path is only for tools that need the file"
-                ));
+                return format!(
+                    "{marker} is attached to this message: if you take {word} in, answer from it directly, without read_file. Its file, only to edit or convert it: {}",
+                    image.path
+                );
             }
-            line
+            match blazer_common::image_limits::image_dimensions(std::path::Path::new(&image.path))
+            {
+                Some((width, height)) => {
+                    format!("{marker} → {} ({width}×{height})", image.path)
+                }
+                None => format!("{marker} → {}", image.path),
+            }
         })
         .collect();
     format!("\n\n{}", lines.join("\n"))
@@ -15636,8 +15637,9 @@ mod attachment_path_tests {
             ImageAttachment::from_path("/capturas/clip.mp4"),
         ]);
         assert!(note.contains("[Image 1] → /capturas/foto.png"), "{note}");
-        assert!(note.contains("[Audio 2] → /capturas/nota.mp3"), "{note}");
-        assert!(note.contains("[Video 3] → /capturas/clip.mp4"), "{note}");
+        assert!(note.contains("\n[Audio 2] is attached"), "{note}");
+        assert!(note.contains("/capturas/nota.mp3\n[Video 3] is attached"), "{note}");
+        assert!(note.ends_with("/capturas/clip.mp4"), "{note}");
         assert_eq!(
             note.matches("(").count(),
             0,
@@ -15653,16 +15655,51 @@ mod attachment_path_tests {
         ]);
         assert!(
             note.contains(
-                "[Audio 1] → /capturas/nota.mp3 — the audio is already in this message; the path is only for tools that need the file"
+                "[Audio 1] is attached to this message: if you take audio in, answer from it directly, without read_file. Its file, only to edit or convert it: /capturas/nota.mp3"
             ),
             "{note}"
         );
         assert!(
             note.contains(
-                "[Video 2] → /capturas/clip.mp4 — the video is already in this message; the path is only for tools that need the file"
+                "[Video 2] is attached to this message: if you take video in, answer from it directly, without read_file. Its file, only to edit or convert it: /capturas/clip.mp4"
             ),
             "{note}"
         );
+    }
+
+    /// The last thing the model reads on the first call of a turn opened with
+    /// `file`, while the runtime has a note waiting.
+    async fn last_words_after_a_note(file: &str) -> String {
+        let store = tempfile::TempDir::new().unwrap();
+        let path = store.path().join(file);
+        std::fs::write(&path, SHOT_PNG).unwrap();
+        let (mut agent, provider, events) = agent_in(store.path());
+        agent.pending_system_reminders.push("a note of the runtime".into());
+        agent
+            .run_with_images(
+                "mira esto".into(),
+                vec![ImageAttachment::from_path(path.to_string_lossy())],
+            )
+            .await
+            .expect("turn completes");
+        drop(agent);
+        let _ = events.await;
+        sent_to_the_model(&provider)
+    }
+
+    /// 24-12: with the runtime's notes between the recording and the reply,
+    /// the model went for the file instead of listening.
+    #[tokio::test]
+    async fn notes_after_a_recording_point_back_at_it() {
+        for file in ["nota.wav", "clip.mp4"] {
+            assert_eq!(last_words_after_a_note(file).await, RECORDING_BEFORE_NOTES);
+        }
+    }
+
+    #[tokio::test]
+    async fn notes_after_a_picture_stay_as_they_were() {
+        let last = last_words_after_a_note("foto.png").await;
+        assert!(last.contains("a note of the runtime"), "{last}");
     }
 
     #[test]
@@ -15701,7 +15738,7 @@ mod attachment_path_tests {
         let body_text = body.to_string();
         assert!(
             body_text.contains(
-                "the audio is already in this message; the path is only for tools that need the file"
+                "if you take audio in, answer from it directly, without read_file"
             ),
             "{body}"
         );
@@ -15722,7 +15759,7 @@ mod attachment_path_tests {
         assert_eq!(with_attachment_paths("  \n", &voice), "");
         // With words, or with anything else attached, the line stays: that is
         // how the model hands the file to a tool.
-        assert!(with_attachment_paths("pásalo a mp3", &voice).contains("[Audio 1] → "));
+        assert!(with_attachment_paths("pásalo a mp3", &voice).contains("[Audio 1] is attached"));
         let both = [
             ImageAttachment::from_path("/capturas/nota.wav"),
             ImageAttachment::from_path("/capturas/foto.png"),

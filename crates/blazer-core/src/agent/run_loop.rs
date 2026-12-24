@@ -710,6 +710,17 @@ impl Agent {
         dropped
     }
 
+    /// Whether the message that opened this turn carries audio or video and
+    /// something was written after it.
+    fn notes_follow_a_recording(&self) -> bool {
+        self.wire_turn_anchor.as_ref().is_some_and(|(mark, first)| {
+            self.history.len() > mark + 1
+                && first.images.iter().any(|image| {
+                    image.mime_type.starts_with("audio/") || image.mime_type.starts_with("video/")
+                })
+        })
+    }
+
     /// One turn, and the sentence a failed one leaves behind.
     ///
     /// A turn can end in an error in a dozen places — a provider that refuses
@@ -1188,6 +1199,17 @@ impl Agent {
                     }
                     block.push_str("</system_reminder>");
                     let message = ChatMessage::text("user", &block);
+                    self.history.push(message.clone());
+                    if native {
+                        self.native_turn_tail.push(message);
+                    }
+                }
+
+                // The notes above landed between a recording and the reply. Qwen4
+                // then stopped listening and went for the file with a tool: 10
+                // of 10 tries, against 2 of 14 with this line and the new path note (24-12).
+                if call_index == 0 && self.notes_follow_a_recording() {
+                    let message = ChatMessage::text("user", RECORDING_BEFORE_NOTES);
                     self.history.push(message.clone());
                     if native {
                         self.native_turn_tail.push(message);
