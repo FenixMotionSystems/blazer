@@ -11,6 +11,7 @@ use std::net::SocketAddr;
 mod api;
 mod cgroup;
 mod clone;
+mod egress;
 mod exec;
 mod profiles;
 mod recipes;
@@ -77,6 +78,15 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter("blazer_runner=info")
         .init();
+    // The same binary is also the way out of the sandbox's network and the two
+    // tools that go with it (see `egress`).
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("egress") => return egress::serve().await,
+        Some("dial") => return egress::dial(&args[1..]).await,
+        Some("egress-check") => return egress::check_closed(&args[1..]).await,
+        _ => {}
+    }
     let root = std::env::var("BLAZER_WORKSPACES_DIR").unwrap_or_else(|_| "/workspaces".into());
     std::fs::create_dir_all(&root)?;
     let state = workspace::Store::new(root.into());

@@ -1477,6 +1477,10 @@ fn parse_outbound_url(raw: &str) -> anyhow::Result<reqwest::Url> {
 /// Parse the url/urls arguments of a web_fetch call: legacy `url` (single
 /// string) or batched `urls` (≤ MAX_BATCHED_URLS), or both merged.
 pub fn parse_fetch_urls(args: &Value) -> anyhow::Result<Vec<reqwest::Url>> {
+    parse_fetch_urls_with(args, ssrf_protection_enabled())
+}
+
+fn parse_fetch_urls_with(args: &Value, public_only: bool) -> anyhow::Result<Vec<reqwest::Url>> {
     let mut raw: Vec<&str> = Vec::new();
 
     if let Some(url) = args
@@ -1515,7 +1519,7 @@ pub fn parse_fetch_urls(args: &Value) -> anyhow::Result<Vec<reqwest::Url>> {
     raw.into_iter()
         .map(|url| {
             let parsed = parse_outbound_url(url)?;
-            if ssrf_protection_enabled() {
+            if public_only {
                 blazer_common::public_net::check_literal(&parsed)?;
             }
             Ok(parsed)
@@ -2243,7 +2247,8 @@ mod tests {
     #[test]
     fn a_url_written_as_an_internal_address_is_refused_up_front() {
         for url in ["http://127.0.0.1:8080/x", "http://10.1.2.3/", "http://169.254.169.254/"] {
-            let error = parse_fetch_urls(&serde_json::json!({ "url": url })).unwrap_err();
+            let args = serde_json::json!({ "url": url });
+            let error = parse_fetch_urls_with(&args, true).unwrap_err();
             assert!(error.to_string().contains("SSRF blocked"), "{url}: {error}");
         }
     }
