@@ -106,6 +106,9 @@ pub(crate) fn server_context_window(
 /// looks like a lie. Being wrong in the harmless direction is the better trade.
 const MODEL_LABEL_TTL: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// The focused session and its own `(model, provider)` pair.
+pub(super) type ContextWindowKey = (Option<String>, (Option<String>, Option<String>));
+
 impl App {
     // Snapshot-backed — the header must name THIS process's model, not
     // whatever a sibling TUI most recently wrote to `client.toml`.
@@ -333,7 +336,7 @@ impl App {
         };
         timed(SECTION_CTX_SPEND, || self.refresh_session_spend());
         let max_ctx = self.resolved_max_context_tokens();
-        self.cached_max_context_tokens = Some(max_ctx);
+        self.cached_max_context_tokens = Some((self.context_window_key(), max_ctx));
 
         // Cache session entries (avoids disk I/O + message conversion per frame).
         //
@@ -377,15 +380,25 @@ impl App {
         self.cached_context_usage_pct = pct;
     }
 
+    /// What the cached window belongs to. Connection and server changes are not
+    /// here: those paths drop the cache themselves.
+    fn context_window_key(&self) -> ContextWindowKey {
+        (self.active_session_id.clone(), self.session_model_pair())
+    }
+
     /// Invalidate max-context cache (call when model/provider changes).
     pub(super) fn invalidate_max_context_cache(&mut self) {
         self.cached_max_context_tokens = None;
     }
 
     pub(super) fn resolved_max_context_tokens(&self) -> usize {
+        // The key comes from memory only: the full resolution may read files,
+        // and this runs on every frame.
         // Return cached value if available — invalidated when model/provider changes.
-        if let Some(cached) = self.cached_max_context_tokens {
-            return cached;
+        if let Some((key, cached)) = &self.cached_max_context_tokens {
+            if *key == self.context_window_key() {
+                return *cached;
+            }
         }
         self.resolved_max_context_tokens_uncached()
     }
@@ -1563,6 +1576,30 @@ mod model_switch_window_tests {
         assert!(
             app.context_usage_text().contains("1.0M"),
             "the bar paints it: {}",
+            app.context_usage_text()
+        );
+    }
+
+    /// 27-12: a DeepSeek conversation was reopened after a frame had cached the
+    /// window of the server's default model. Nothing dropped that figure, so
+    /// its whole first turn ran with 450k and compacted at 405k out of 1M.
+    #[test]
+    fn a_reopened_session_does_not_keep_the_window_of_the_one_before() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = app_on_local_qwen();
+        app.update_context_caches();
+        assert_eq!(app.resolved_max_context_tokens(), 450_000);
+
+        // What loading a session does: its own pair arrives with it.
+        let session = app.active_session_mut().unwrap();
+        session.provider_id = Some("openrouter".into());
+        session.model = Some("fireworks/ember-1".into());
+
+        assert_eq!(app.resolved_max_context_tokens(), 1_048_576);
+        app.update_context_caches();
+        assert!(
+            app.context_usage_text().contains("1.0M"),
+            "{}",
             app.context_usage_text()
         );
     }

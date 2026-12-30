@@ -1229,7 +1229,9 @@ pub struct App {
 
     // --- Render perf caches ---
     /// Cached result of `resolved_max_context_tokens()`. Invalidated when model/provider changes.
-    cached_max_context_tokens: Option<usize>,
+    /// Kept with the session and pair it was resolved for: opening another
+    /// session changes both without going through any `/model` path.
+    cached_max_context_tokens: Option<(app_context_metrics::ContextWindowKey, usize)>,
     /// Cached result of `context_usage_text()`. Invalidated when token counts change.
     cached_context_usage_text: Option<String>,
     /// Cached percent-of-max context usage, paired with `cached_context_usage_text`.
