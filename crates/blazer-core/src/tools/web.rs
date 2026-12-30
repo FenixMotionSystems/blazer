@@ -1202,8 +1202,8 @@ mod highlight_budget_tests {
     }
 }
 
-/// Render merged hits into the web_search output. `notes[i]` is the filter
-/// pass's relevance line for hit `i`, if any.
+/// The same hits with title and URL in fields of their own, for a caller that
+/// asks with `structured_results: true`: page text cannot forge one.
 fn render_structured_search(
     provider: SearchProvider,
     queries: &[String],
@@ -1219,6 +1219,8 @@ fn render_structured_search(
     })
 }
 
+/// Render merged hits into the web_search output. `notes[i]` is the filter
+/// pass's relevance line for hit `i`, if any.
 fn render_search_output(
     provider: SearchProvider,
     queries: &[String],
