@@ -6240,6 +6240,58 @@ fn host_went_away(error: &anyhow::Error) -> bool {
     })
 }
 
+/// The right to be THE host of a folder. The system lets go of it when the
+/// process ends, however it ends.
+pub struct HostClaim {
+    _file: std::fs::File,
+}
+
+/// Take the host's place in `paths`, or `None` when another one is serving.
+///
+/// It has to come before the records are read and before the socket is bound:
+/// both assume the previous host is dead. Three `blazer run` at once each
+/// started a host, and every one took the socket of the one before and wrote
+/// its working agents down as crashed (30-12): the caller heard «crashed»
+/// while the agent went on working and spending.
+pub async fn claim_host(paths: &RuntimePaths) -> Result<Option<HostClaim>> {
+    std::fs::create_dir_all(&paths.dir)?;
+    let path = paths.dir.join("host.lock");
+    // Long enough for a host that is leaving: it closes its socket first and
+    // lets go of the lock last.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("no pude abrir {}", path.display()))?;
+        let free = match file.try_lock() {
+            Ok(()) => true,
+            Err(std::fs::TryLockError::WouldBlock) => false,
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("no pude cerrar {}", path.display()))
+            }
+        };
+        // Asked with the lock in hand too: a host from before the lock existed
+        // holds none, and it is just as alive.
+        if connect(paths).await.is_ok() {
+            return Ok(None);
+        }
+        if free {
+            return Ok(Some(HostClaim { _file: file }));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(anyhow!(
+                "otro anfitrión de agentes tiene {} y no contesta",
+                paths.dir.display()
+            ));
+        }
+        drop(file);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Connect to the host, starting one if there is none.
 pub async fn ensure_host(paths: &RuntimePaths) -> Result<()> {
     if connect(paths).await.is_ok() {
@@ -14921,5 +14973,58 @@ mod tests {
         let paths = RuntimePaths::in_dir(dir.path().join("agentes"));
         let error = paths.read_token().unwrap_err().to_string();
         assert!(error.contains("credencial"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod host_claim_tests {
+    use super::*;
+
+    /// 30-12: a second host took the socket of a living one and called its
+    /// agents dead.
+    #[tokio::test]
+    async fn a_second_host_steps_back_while_the_first_is_serving() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path().join("runtime"));
+        let claim = claim_host(&paths).await.unwrap().expect("nobody is here");
+        let shutdown = CancellationToken::new();
+        let serving = tokio::spawn({
+            let (paths, shutdown) = (paths.clone(), shutdown.clone());
+            async move { serve(paths, Arc::new(Host::new(1)), shutdown, false).await }
+        });
+        assert!(wait_for_host(&paths, Duration::from_secs(5)).await);
+
+        let (one, two) = tokio::join!(claim_host(&paths), claim_host(&paths));
+        assert!(one.unwrap().is_none() && two.unwrap().is_none());
+        assert!(connect(&paths).await.is_ok(), "and its socket is still there");
+
+        shutdown.cancel();
+        serving.await.unwrap().unwrap();
+        drop(claim);
+        assert!(claim_host(&paths).await.unwrap().is_some(), "free again");
+    }
+
+    #[tokio::test]
+    async fn of_two_that_start_together_only_one_gets_the_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path().join("runtime"));
+        let first = claim_host(&paths).await.unwrap().expect("the first one");
+        // It has not bound its socket yet: the second must wait, not go on.
+        let second = tokio::time::timeout(Duration::from_millis(300), claim_host(&paths)).await;
+        assert!(second.is_err(), "it waits while the place is taken");
+        drop(first);
+    }
+
+    /// A host that was killed leaves its socket file behind and no lock.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dead_host_does_not_keep_the_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path().join("runtime"));
+        let socket = PathBuf::from(paths.address());
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        assert!(socket.exists());
+        assert!(claim_host(&paths).await.unwrap().is_some());
     }
 }

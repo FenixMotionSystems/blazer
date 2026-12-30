@@ -19,6 +19,12 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
     let paths = RuntimePaths::default_runtime();
     match command {
         AgentsCommand::Serve { daemon } => {
+            let Some(_claim) = host::claim_host(&paths).await? else {
+                if !daemon {
+                    eprintln!("ya hay un anfitrión de agentes en {}", paths.dir.display());
+                }
+                return Ok(0);
+            };
             let host = std::sync::Arc::new(
                 host::Host::new(host::DEFAULT_MAX_CONCURRENT)
                     // Per-provider ceilings: what the machine puts by hand,
