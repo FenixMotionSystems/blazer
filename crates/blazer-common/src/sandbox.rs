@@ -917,6 +917,27 @@ fn missing_folder(what: &str, path: &Path, advice: &str) -> anyhow::Error {
     )
 }
 
+/// The way out a workspace command is told about, when the runner has one: in a
+/// network with no route outside, the proxy is not a preference. Each tool
+/// reads its own spelling, so both are set; Node only looks when asked to.
+fn proxy_env(get: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
+        let lower = name.to_ascii_lowercase();
+        let value = get(name)
+            .or_else(|| get(&lower))
+            .filter(|value| !value.trim().is_empty());
+        if let Some(value) = value {
+            env.push((name.to_string(), value.clone()));
+            env.push((lower, value));
+        }
+    }
+    if !env.is_empty() {
+        env.push(("NODE_USE_ENV_PROXY".into(), "1".into()));
+    }
+    env
+}
+
 pub fn build_bwrap_command_with_options(
     command: &str,
     cwd: &Path,
@@ -971,6 +992,11 @@ pub fn build_bwrap_command_with_options(
     ];
     for (name, value) in envs {
         args.extend(["--setenv".to_string(), name.to_string(), value]);
+    }
+    if !options.no_net {
+        for (name, value) in proxy_env(|name| std::env::var(name).ok()) {
+            args.extend(["--setenv".to_string(), name, value]);
+        }
     }
 
     // seccomp filter: best-effort; on unless BLAZER_RUNNER_SECCOMP says no,
@@ -2321,5 +2347,26 @@ mod tests {
             unsafe { libc::kill(outside_pid as i32, 0) } == 0,
             "the sleep outside the jail must still be alive: {stdout}{stderr}"
         );
+    }
+}
+
+#[cfg(test)]
+mod proxy_env_tests {
+    use super::proxy_env;
+
+    #[test]
+    fn a_command_hears_about_the_proxy_in_both_spellings() {
+        let env = proxy_env(|name| match name {
+            "HTTPS_PROXY" => Some("http://egress:3128".into()),
+            "no_proxy" => Some("blazer".into()),
+            "HTTP_PROXY" => Some("  ".into()),
+            _ => None,
+        });
+        let names: Vec<&str> = env.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY"]
+        );
+        assert!(proxy_env(|_| None).is_empty(), "without a proxy nothing changes");
     }
 }

@@ -32,14 +32,14 @@ RUN --mount=type=cache,id=blazer-runner-target,target=/build/target,sharing=lock
 FROM debian:bookworm-slim
 # Core investigation + coding toolbox.
 #   repo_analysis: git, ripgrep, fd, bat, tree, cloc, jq, less
-#   node:          nodejs, npm (+ bun below)
+#   node:          node 24 + npm, bun (below)
 #   compile:       build-essential (gcc/g++/make), cmake, ninja, pkg-config (+ rust below)
 #   docs:          pandoc + typst (below) + python reportlab/markdown + poppler (vis_pdf)
 #   python/data:   python3 + venv + uv (below) + pandas/duckdb/matplotlib
 #   go:            official toolchain (below)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bubblewrap git ca-certificates ripgrep python3 python3-venv python3-pip pipx curl unzip xz-utils \
-    tree fd-find jq bat cloc less nodejs npm build-essential cmake ninja-build pkg-config pandoc poppler-utils \
+    tree fd-find jq bat cloc less openssh-client build-essential cmake ninja-build pkg-config pandoc poppler-utils \
     && rm -rf /var/lib/apt/lists/*
 # Debian names these batcat/fdfind — expose the conventional names too.
 RUN ln -s /usr/bin/batcat /usr/local/bin/bat 2>/dev/null || true; \
@@ -391,6 +391,16 @@ def main() -> None:
 if __name__ == "__main__":
     main()
 PY
+# node (node profile): the current LTS. Debian's is 18, out of support, and too old
+# to go through a proxy (NODE_USE_ENV_PROXY), which is this container's only way out.
+RUN NODE=$(curl -fsSL https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt | grep -oE 'node-v[0-9.]+-linux-x64.tar.xz' | head -1) \
+    && cd /tmp && curl -fsSLO "https://nodejs.org/dist/latest-v24.x/$NODE" \
+    && curl -fsSL https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt | grep " $NODE$" | sha256sum -c - \
+    && tar -xJf "$NODE" -C /usr/local --strip-components=1 --exclude='*.md' --exclude='LICENSE' \
+    && rm "$NODE" && node --version && npm --version
+# ssh goes out through the same door as everything else.
+RUN printf 'Host *\n    ProxyCommand /usr/local/bin/blazer-runner dial %%h %%p\n' \
+    > /etc/ssh/ssh_config.d/blazer-egress.conf
 # bun (node profile): install under /opt (bound), not /root.
 RUN BUN_INSTALL=/opt/bun bash -c 'curl -fsSL https://bun.sh/install | bash' \
     && ln -sf /opt/bun/bin/bun /usr/local/bin/bun

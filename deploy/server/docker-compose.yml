@@ -173,13 +173,19 @@ services:
       BLAZER_RUNNER_SECCOMP: "1"
       BLAZER_RUNNER_EPHEMERAL_TTL_SECS: "86400"
       BLAZER_RUNNER_MAX_WORKSPACE_MB: ${BLAZER_RUNNER_MAX_WORKSPACE_MB:-}
+      # The commands an agent writes have one way out, and it only reaches the
+      # public internet. Opening something at home: BLAZER_EGRESS_ALLOW, above.
+      HTTP_PROXY: http://blazer-egress:3128
+      HTTPS_PROXY: http://blazer-egress:3128
+      NO_PROXY: blazer,localhost,127.0.0.1
     volumes:
       - blazer-workspaces:/workspaces
-    # ONLY the project network (server↔runner). Deliberately NOT on blazer-net:
-    # jailed web code must not reach the OCR containers or anything else there
-    # (audit finding #2 — "the web chat shouldn't roam docker freely").
+    # ONLY the closed network: the server, the egress proxy and nothing else. An
+    # agent reads pages and mail written by strangers; what they talk it into
+    # must not reach this machine or its network.
+    depends_on: [blazer-egress]
     networks:
-      - default
+      - closed
 
   # Snippet runner: the SAME binary as blazer-runner, a second instance with a
   # different job. The web "Ejecutar" button talks only to this one; the agent
@@ -217,7 +223,7 @@ services:
       # workspaces.
       - blazer-snippet-workspaces:/workspaces
     networks:
-      - default
+      - closed
 
 volumes:
   blazer-snippet-workspaces:
