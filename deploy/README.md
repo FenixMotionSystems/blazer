@@ -5,7 +5,8 @@
 | Path | Purpose |
 |------|---------|
 | `Dockerfile.blazer-server` | Multi-stage Docker image (Rust binary + SvelteKit SPA) |
-| `Dockerfile.blazer-runner` | Sandbox runner image for the Coder |
+| `Dockerfile.blazer-runner` | Sandbox runner image for the Coder, and the egress proxy |
+| `Dockerfile.blazer-browser` | Headless Chromium service for `web_fetch(render: true)` |
 | `recipes/` | Optional tool images (FreeCAD, KiCad, OpenSCAD, TeX Live) |
 | `server/` | Production deployment example: compose, example config, `.env.example`, auto-deploy notes. `server/blazer-server.toml` is also baked into the image as the last-resort default |
 

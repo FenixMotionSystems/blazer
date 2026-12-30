@@ -1812,21 +1812,7 @@ async fn research_web_fetch(
             )
         }
     };
-    // Research runs have no browser either (the server compiles blazer-core
-    // without the `browser` feature), so asking for one here is answered the way
-    // the plain server path answers it — not by quietly returning the static
-    // page the render was meant to replace.
-    if blazer_core::tools::web::wants_render(&request.args) {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(RemoteToolExecuteResponse {
-                success: false,
-                output: String::new(),
-                error: Some(blazer_core::tools::web::NO_BROWSER_RENDER.to_string()),
-                sign_in_required: None,
-            }),
-        );
-    }
+    let render = blazer_core::tools::web::wants_render(&request.args);
     let goal = request
         .args
         .get("goal")
@@ -1843,7 +1829,12 @@ async fn research_web_fetch(
 
     let mut outputs: Vec<String> = Vec::new();
     for url in &urls {
-        match blazer_core::tools::web::fetch_page(&request.args, url, exa_key.as_deref()).await {
+        let fetched = if render {
+            blazer_core::tools::web::render_as_page(url).await
+        } else {
+            blazer_core::tools::web::fetch_page(&request.args, url, exa_key.as_deref()).await
+        };
+        match fetched {
             Ok(mut page) => {
                 if let Some(max_chars) = explicit_max_chars {
                     page.rendered =

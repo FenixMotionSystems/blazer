@@ -1078,6 +1078,7 @@ pub mod session {
             session_slot: Arc<Mutex<BrowserSlotState>>,
             headless: bool,
             profile_dir: &std::path::Path,
+            extra_args: &[(&'static str, String)],
         ) -> anyhow::Result<BrowserSession> {
             // The row the selector (or the only installed browser) produced:
             // its executable is the one that starts, so choosing Brave no
@@ -1107,6 +1108,9 @@ pub mod session {
             // Headed by default (visible window); headless on request (no window).
             if !headless {
                 builder = builder.with_head().arg("--start-minimized");
+            }
+            for (key, value) in extra_args {
+                builder = builder.arg((*key, value.as_str()));
             }
 
             #[cfg(target_os = "windows")]
@@ -1449,6 +1453,7 @@ pub async fn browser_open(
                 Arc::clone(&session_arc),
                 args.headless.unwrap_or(false),
                 &profile_dir,
+                &[],
             )
             .await?,
         ),
@@ -1525,7 +1530,6 @@ async fn save_capture_for_model(
 
 /// The `path:`-first block that makes the capture an image attachment instead
 /// of a wall of base64 text.
-#[cfg(feature = "browser")]
 fn capture_block(
     path: &std::path::Path,
     size_bytes: usize,
@@ -1949,6 +1953,7 @@ pub async fn browser_network(
 /// carries the `path:`-first block the agent loop lifts into an image
 /// attachment — the same shape `browser_screenshot` returns, so vision models
 /// get the page and text-only models get the path.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RenderedPage {
     pub requested_url: String,
     pub final_url: String,
@@ -2131,7 +2136,7 @@ async fn scroll_through(page: &chromiumoxide::Page) {
 /// return the final DOM text plus a capture per page. One browser for the whole
 /// batch: launching one is the expensive part.
 #[cfg(feature = "browser")]
-pub async fn render_pages(urls: &[String]) -> anyhow::Result<Vec<RenderedPage>> {
+async fn render_here(urls: &[String]) -> anyhow::Result<Vec<RenderedPage>> {
     use chromiumoxide::cdp::browser_protocol::page::CaptureScreenshotFormat;
 
     if urls.is_empty() {
@@ -2150,7 +2155,16 @@ pub async fn render_pages(urls: &[String]) -> anyhow::Result<Vec<RenderedPage>> 
         )
     })?;
     let sess =
-        session::BrowserSession::launch(&row, None, None, Arc::clone(&slot), true, &profile).await?;
+        session::BrowserSession::launch(
+            &row,
+            None,
+            None,
+            Arc::clone(&slot),
+            true,
+            &profile,
+            &proxy_args(std::env::var("BLAZER_RENDER_PROXY").ok().as_deref()),
+        )
+        .await?;
 
     // Desktop viewport, the same shape `browser_resize` sets: a phone-sized
     // layout would give a different page and a cramped capture. Failing here is
@@ -2247,12 +2261,225 @@ pub async fn render_pages(urls: &[String]) -> anyhow::Result<Vec<RenderedPage>> 
     }
 }
 
+/// The switches that make a proxy the only way out of a browser: everything
+/// through it, loopback included, and no WebRTC going around it. The names go
+/// without their dashes: chromiumoxide writes them, and `----proxy-server` is a
+/// switch Chromium ignores without a word.
+#[cfg(feature = "browser")]
+fn proxy_args(proxy: Option<&str>) -> Vec<(&'static str, String)> {
+    match proxy.map(str::trim).filter(|proxy| !proxy.is_empty()) {
+        Some(proxy) => vec![
+            ("proxy-server", proxy.into()),
+            ("proxy-bypass-list", "<-loopback>".into()),
+            ("force-webrtc-ip-handling-policy", "disable_non_proxied_udp".into()),
+        ],
+        None => Vec::new(),
+    }
+}
+
+/// What a server asks `blazer-browser` for, and what it gets back.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct RenderRequest {
+    pub urls: Vec<String>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct RenderReply {
+    pub pages: Vec<RemotePage>,
+}
+
+/// A page rendered on another machine: the capture travels as bytes, because a
+/// path of that machine means nothing here.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct RemotePage {
+    pub page: RenderedPage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub png_base64: Option<String>,
+}
+
+/// The rendering side of [`RenderReply`].
+#[cfg(feature = "browser")]
+pub async fn render_for_remote(urls: &[String]) -> anyhow::Result<Vec<RemotePage>> {
+    use base64::Engine as _;
+    let mut pages = Vec::new();
+    for mut page in render_here(urls).await? {
+        let file = page
+            .screenshot
+            .take()
+            .and_then(|block| block.lines().next()?.strip_prefix("path: ").map(str::to_string));
+        let mut png_base64 = None;
+        if let Some(file) = file {
+            if let Ok(bytes) = tokio::fs::read(&file).await {
+                png_base64 = Some(base64::engine::general_purpose::STANDARD.encode(bytes));
+            }
+            let _ = tokio::fs::remove_file(&file).await;
+        }
+        pages.push(RemotePage { page, png_base64 });
+    }
+    Ok(pages)
+}
+
+/// Open the pages in a browser: the one of `BLAZER_RENDER_URL` when this
+/// process has one assigned, else one of this machine.
+pub async fn render_pages(urls: &[String]) -> anyhow::Result<Vec<RenderedPage>> {
+    match std::env::var("BLAZER_RENDER_URL") {
+        Ok(base) if !base.trim().is_empty() => render_remote(base.trim(), urls).await,
+        _ => render_here(urls).await,
+    }
+}
+
+async fn render_remote(base: &str, urls: &[String]) -> anyhow::Result<Vec<RenderedPage>> {
+    use base64::Engine as _;
+    let answer = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()?
+        .post(format!("{}/render", base.trim_end_matches('/')))
+        .json(&RenderRequest { urls: urls.to_vec() })
+        .send()
+        .await
+        .map_err(|error| anyhow::anyhow!("the browser service does not answer: {error}"))?;
+    if !answer.status().is_success() {
+        let status = answer.status();
+        let reason = answer.text().await.unwrap_or_default();
+        anyhow::bail!("render failed (HTTP {status}): {reason}");
+    }
+    let mut pages = Vec::new();
+    for remote in answer.json::<RenderReply>().await?.pages {
+        let mut page = remote.page;
+        page.screenshot = None;
+        if let Some(png) = remote.png_base64 {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(png)?;
+            let dir = super::bash::blazer_tmp_dir();
+            tokio::fs::create_dir_all(&dir).await?;
+            let path = dir.join(format!("blazer-web-render-{}.png", uuid::Uuid::new_v4()));
+            tokio::fs::write(&path, &bytes).await?;
+            page.screenshot = Some(capture_block(&path, bytes.len(), png_size(&bytes)));
+        }
+        pages.push(page);
+    }
+    Ok(pages)
+}
+
+/// Width and height out of a PNG's first chunk.
+fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let number = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    Some((number(16)?, number(20)?))
+}
+
+#[cfg(test)]
+mod remote_render_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn a_page_rendered_elsewhere_arrives_with_its_capture_as_a_local_file() {
+        use base64::Engine as _;
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(640u32.to_be_bytes());
+        png.extend(480u32.to_be_bytes());
+        let reply = serde_json::to_string(&RenderReply {
+            pages: vec![RemotePage {
+                page: RenderedPage {
+                    requested_url: "https://example.com/".into(),
+                    final_url: "https://example.com/".into(),
+                    title: Some("Hola".into()),
+                    text: "texto pintado".into(),
+                    password_field: false,
+                    screenshot: Some("path: /etc/passwd".into()),
+                },
+                png_base64: Some(base64::engine::general_purpose::STANDARD.encode(&png)),
+            }],
+        })
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 4096]).await;
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", reply.len());
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+
+        let pages = render_remote(&base, &["https://example.com/".into()]).await.unwrap();
+        assert_eq!(pages[0].text, "texto pintado");
+        let block = pages[0].screenshot.clone().expect("the capture");
+        assert!(block.contains("dimensions: 640x480"), "{block}");
+        let path = block.lines().next().unwrap().strip_prefix("path: ").unwrap();
+        assert_ne!(path, "/etc/passwd", "a path from outside is never believed");
+        assert_eq!(std::fs::read(path).unwrap(), png);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(feature = "browser")]
+    #[test]
+    fn with_a_proxy_nothing_goes_around_it() {
+        assert!(proxy_args(None).is_empty() && proxy_args(Some(" ")).is_empty());
+        let args = proxy_args(Some("http://egress:3128"));
+        assert_eq!(args[0], ("proxy-server", "http://egress:3128".to_string()));
+        assert_eq!(args[1], ("proxy-bypass-list", "<-loopback>".to_string()));
+        assert!(args.iter().all(|(key, _)| !key.starts_with('-')), "{args:?}");
+    }
+
+    /// The real thing: a Chromium with a proxy asks the proxy, also for an
+    /// address of its own machine.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_real_browser_goes_through_the_proxy() {
+        let Some(row) = chromiums().next() else {
+            eprintln!("no Chromium here: not tested");
+            return;
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0; 4096];
+                    let read = stream.read(&mut buffer).await.unwrap_or(0);
+                    let _ = tx.send(String::from_utf8_lossy(&buffer[..read]).into_owned());
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                        .await;
+                });
+            }
+        });
+        let profile = tempfile::tempdir().unwrap();
+        let slot = Arc::new(tokio::sync::Mutex::new(session::BrowserSlotState::default()));
+        let sess = session::BrowserSession::launch(
+            &row, None, None, slot, true, profile.path(), &proxy_args(Some(&proxy)),
+        )
+        .await
+        .unwrap();
+        let page = "http://127.0.0.1:18999/lejos";
+        let opened = sess.page.goto(page).await.map(|_| ());
+        let mut asked = Vec::new();
+        while let Ok(Some(request)) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await
+        {
+            let line = request.lines().next().unwrap_or_default().to_string();
+            let done = line.starts_with(&format!("GET {page} "));
+            asked.push(line);
+            if done {
+                return;
+            }
+        }
+        panic!("the page was not asked to the proxy: {opened:?}, it heard {asked:?}");
+    }
+}
+
 // ─── Stubs for when feature is not enabled ────────────────────────────────────
 
 /// Without the `browser` feature there is no Chromium to ask: the surface says
 /// so instead of pretending to have rendered the page.
 #[cfg(not(feature = "browser"))]
-pub async fn render_pages(_urls: &[String]) -> anyhow::Result<Vec<RenderedPage>> {
+async fn render_here(_urls: &[String]) -> anyhow::Result<Vec<RenderedPage>> {
     Err(anyhow::anyhow!(super::web::NO_BROWSER_RENDER))
 }
 

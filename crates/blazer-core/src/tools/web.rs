@@ -1527,6 +1527,38 @@ fn parse_fetch_urls_with(args: &Value, public_only: bool) -> anyhow::Result<Vec<
         .collect()
 }
 
+/// The page as a browser sees it, for whoever keeps pages as files.
+pub async fn render_as_page(url: &reqwest::Url) -> anyhow::Result<FetchedPage> {
+    refuse_private(url).await?;
+    let page = super::browser::render_pages(&[url.to_string()])
+        .await?
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("the browser returned no page"))?;
+    if let Some(path) = page.screenshot.as_deref().and_then(|block| block.lines().next()) {
+        let _ = tokio::fs::remove_file(path.trim_start_matches("path: ")).await;
+    }
+    let text = normalize_dom_text(&page.text);
+    if asks_to_sign_in(&page.final_url, &text, page.password_field) {
+        anyhow::bail!("this page asks to sign in, so its content was not read");
+    }
+    Ok(FetchedPage {
+        url: if page.final_url.is_empty() { page.requested_url } else { page.final_url },
+        title: page.title,
+        content_type: None,
+        rendered: text,
+    })
+}
+
+/// A browser of this machine does its own lookups, so for it the name is
+/// judged here. One behind the egress proxy is judged there, at the connection.
+async fn refuse_private(url: &reqwest::Url) -> anyhow::Result<()> {
+    if ssrf_protection_enabled() {
+        let port = url.port_or_known_default().unwrap_or(443);
+        blazer_common::public_net::resolve_public(url.host_str().unwrap_or_default(), port).await?;
+    }
+    Ok(())
+}
+
 /// Fetch one page: Exa contents when keyed, else direct HTTP + HTML→text.
 pub async fn fetch_page(
     args: &Value,
@@ -1822,13 +1854,14 @@ pub fn render_to_file_summary(
 // `render: true` — the page as a browser sees it
 // =============================================================================
 
-/// What `render: true` answers on a surface with no browser (today's server:
-/// it compiles blazer-core without the `browser` feature). Spanish and English,
-/// because it is the person's answer too, not only the model's.
+/// What `render: true` answers on a surface with no browser: this process was
+/// built without the `browser` feature and nobody gave it a browser service.
+/// Spanish and English, because it is the person's answer too, not only the
+/// model's.
 pub const NO_BROWSER_RENDER: &str = "Render no disponible en esta superficie: todavía no hay \
      navegador aquí (rendering is not available on this surface: there is no browser here yet). \
-     El servidor compila blazer-core sin la feature `browser`; sin render, web_fetch baja el \
-     HTML y lo convierte a texto (a plain web_fetch without render still works).";
+     Se enciende con el servicio blazer-browser y BLAZER_RENDER_URL; sin render, web_fetch baja \
+     el HTML y lo convierte a texto (a plain web_fetch without render still works).";
 
 /// How few words a fetched page may carry and still be worth showing as-is.
 ///
@@ -2018,12 +2051,8 @@ pub async fn web_fetch(
     // where there is no browser the surface says so instead of quietly returning
     // the empty shell the model asked to avoid.
     if wants_render(args) {
-        if ssrf_protection_enabled() {
-            for url in &urls {
-                let port = url.port_or_known_default().unwrap_or(443);
-                blazer_common::public_net::resolve_public(url.host_str().unwrap_or_default(), port)
-                    .await?;
-            }
+        for url in &urls {
+            refuse_private(url).await?;
         }
         let targets: Vec<String> = urls.iter().map(|url| url.to_string()).collect();
         let pages = super::browser::render_pages(&targets).await?;

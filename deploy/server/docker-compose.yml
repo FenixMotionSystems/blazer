@@ -60,6 +60,9 @@ services:
       # is inside the blazer-home volume so it survives redeploys. Set
       # BLAZER_LEDGER=off to turn it off.
       BLAZER_LEDGER_DIR: /root/.blazer/ledger
+      # `web_fetch(render: true)`: pages painted by JavaScript are opened by the
+      # service below. This image has no browser.
+      BLAZER_RENDER_URL: http://blazer-browser:5200
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
@@ -70,6 +73,57 @@ services:
       # redeploy. glm-ocr must also be attached to blazer-net.
       - default
       - blazer-net
+      - closed
+
+  # The only way out of the `closed` network: an HTTP proxy that reaches the
+  # public internet and nothing of this machine or its network. See
+  # crates/blazer-runner/src/egress.rs.
+  blazer-egress:
+    image: blazer/blazer-runner:latest
+    container_name: blazer-egress
+    command: ["blazer-runner", "egress"]
+    restart: unless-stopped
+    init: true
+    user: "65534:65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges"]
+    pids_limit: 64
+    mem_limit: 128m
+    environment:
+      # Destinations at home that are open on purpose: `host:port,host:port`,
+      # each one written as it will be asked for. Empty = none.
+      BLAZER_EGRESS_ALLOW: ${BLAZER_EGRESS_ALLOW:-}
+    networks:
+      - closed
+      - out
+
+  # Opens web pages for web_fetch. What it opens is written by strangers, so it
+  # has no way out but the proxy, no secrets and no disk, and Chromium keeps its
+  # own sandbox on: the seccomp file is Docker's default profile plus the calls
+  # that sandbox is built with. Chromium only runs while a page is open.
+  blazer-browser:
+    image: blazer/blazer-browser:latest
+    container_name: blazer-browser
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs: ["/tmp:size=256m,mode=1777"]
+    # Chromium keeps its bitmaps here and dies when the 64 MB default fills up.
+    shm_size: 256m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges
+      - seccomp:./seccomp-browser.json
+    pids_limit: 256
+    mem_limit: 900m
+    memswap_limit: 900m
+    cpus: 2.0
+    environment:
+      BLAZER_RENDER_PROXY: http://blazer-egress:3128
+    depends_on: [blazer-egress]
+    networks:
+      - closed
 
   blazer-runner:
     image: blazer/blazer-runner:latest
@@ -186,3 +240,11 @@ volumes:
 networks:
   blazer-net:
     external: true
+  # No route outside, and no address of the host on it either: `internal` alone
+  # leaves the host reachable at the bridge's gateway. Needs Docker 28 or later.
+  closed:
+    name: blazer-closed
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  out: {}

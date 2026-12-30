@@ -792,6 +792,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "blazer-browser"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "blazer-common",
+ "blazer-core",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "blazer-client"
 version = "0.1.0"
 dependencies = [

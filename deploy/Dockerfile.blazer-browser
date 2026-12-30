@@ -1,0 +1,35 @@
+# The service that opens web pages for a server without a browser.
+# Same Rust version as the server and the runner.
+FROM rust:1.100-slim-bookworm AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+COPY prompts/ prompts/
+# `mk` is a local sibling that is not in this build context: see
+# Dockerfile.blazer-server.
+RUN sed -i '/"desktop\/src-tauri"/d' Cargo.toml \
+    && sed -i '/^mk = /d' crates/blazer-core/Cargo.toml \
+    && sed -i 's/computer-use = \["mk", "image"\]/computer-use = ["image"]/' crates/blazer-core/Cargo.toml
+ENV CARGO_PROFILE_RELEASE_LTO=false
+ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4
+COPY deploy/build-release.sh deploy/build-release.sh
+RUN --mount=type=cache,id=blazer-browser-target,target=/build/target,sharing=locked \
+    --mount=type=cache,id=blazer-runner-registry,target=/usr/local/cargo/registry \
+    BUILD_JOBS=2 BUILD_JOBS_CACHED=4 TARGET_MAX_MB=5000 \
+    sh deploy/build-release.sh blazer-browser /build/blazer-browser
+
+FROM debian:bookworm-slim
+# Changes every week, so the layer below is not reused for longer than that.
+ARG WEEK=none
+RUN echo "$WEEK" >/dev/null && apt-get update && apt-get install -y --no-install-recommends \
+    chromium ca-certificates fonts-liberation fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 10001 --home-dir /tmp --no-create-home --shell /usr/sbin/nologin browser
+COPY --from=builder /build/blazer-browser /usr/local/bin/blazer-browser
+USER browser
+# Everything it writes is temporary (the container's disk is read-only).
+ENV HOME=/tmp BLAZER_HOME=/tmp/blazer XDG_CONFIG_HOME=/tmp XDG_CACHE_HOME=/tmp
+EXPOSE 5200
+CMD ["blazer-browser"]
