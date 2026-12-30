@@ -311,6 +311,48 @@ mod tests {
         );
     }
 
+    /// A job's ceiling ends the turn before the call that would pass it, and
+    /// says why.
+    #[tokio::test]
+    async fn a_spent_ceiling_ends_the_turn_and_no_call_leaves() {
+        use blazer_common::spend::{SpendLimits, SpendMeter, Spent};
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![StreamEvent::Token {
+            content: "no debería oírse".into(),
+        }]]));
+        let limits = SpendLimits { max_cost_usd: None, max_calls: Some(2) };
+        let meter = SpendMeter::new(limits, Spent { calls: 2, ..Default::default() });
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(meter.wrap(provider.clone(), "local", "m"))
+            .spend_meter(Some(meter))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("ceiling-test".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move {
+            let mut errors = Vec::new();
+            while let Some(message) = event_rx.recv().await {
+                if let AgentMessage::Error { message } = message {
+                    errors.push(message);
+                }
+            }
+            errors
+        });
+        agent
+            .run_with_images("go".into(), vec![])
+            .await
+            .expect("it ends, it does not fail");
+        drop(agent);
+        let errors = collector.await.unwrap();
+        assert!(
+            errors.len() == 1 && errors[0].contains("limit of 2 model calls"),
+            "{errors:?}"
+        );
+        assert!(provider.inputs.lock().unwrap().is_empty(), "nothing was asked");
+    }
+
     /// The provider's own diagnosis reaches the book as fields, not only as a
     /// line in the log.
     ///

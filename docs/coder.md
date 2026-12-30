@@ -11,15 +11,54 @@ shell) and the web chat (a chatbot with a sandboxed runner).
 
 ## Where a job is launched
 
-In the web app, and only there: the **Coder** tab in the sidebar, **New job**,
-and the form **New autonomous job**. **Launch agent** sends it.
+In the web app: the **Coder** tab in the sidebar, **New job**, and the form
+**New autonomous job**. **Launch agent** sends it. Or by another program, with
+the API below. There is no `/coder` order and no coder pane in the TUI.
 
-There is no `/coder` order, no coder pane in the TUI and no REST endpoint that
-launches a job. The launch is a frame on the chat WebSocket,
-`launch_coder_job` (`ClientMessage::LaunchCoderJob` in `protocol.rs`); the REST
-routes are for reading, cancelling and deleting
-(`GET /api/coder/jobs`, `GET /api/coder/jobs/{id}`,
-`POST /api/coder/jobs/{id}/cancel`, `DELETE /api/coder/jobs/{id}`).
+## Launching jobs from another program
+
+`POST /api/coder/jobs`, with a bearer key:
+
+```json
+{
+  "request_id": "invoice-bug-41",
+  "repo": "owner/name",
+  "base_branch": "main",
+  "prompt": "Find why the totals are rounded twice and explain it",
+  "mode": "look",
+  "max_cost": 0.50,
+  "max_steps": 40,
+  "origin": "My service"
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `request_id` | Yours, one per piece of work. Sending the same request again answers with the job it launched (200) instead of launching another (201). The same id with a different request is a 409, `request_id_reused` |
+| `mode` | `look` reads and answers: the jail keeps no GitHub credential after the clone, the agent runs in `plan` and gets no connectors. `change` (the default) works on a branch and opens a pull request |
+| `max_cost` | US dollars, for everything the job asks of a model, its sub-agents included. The price of a call is known when it ends, so the calls already running when the limit is reached can go past it; no other leaves. A model with no known price is refused (`no_price`). Web search providers and the model that judges permissions are not counted |
+| `max_steps` | Calls to a model, sub-agents' included |
+| `provider_id`, `model`, `project`, `origin` | Optional |
+
+`GET /api/coder/jobs/{id}` answers with `state` (`cloning`, `running`,
+`stopping`, `done`, `error`, `stopped`, `budget`), `finished`, `report` (the
+agent's last words), `pr_url`, `cost_usd` (`null` when nobody knows),
+`cost_is_minimum`, `model_calls` and `pending_question`.
+`POST /api/coder/jobs/{id}/cancel` asks it to stop; it is `stopped`, and no
+longer spends, only when `state` says so.
+
+**Give a program a key of its own.** Settings → API keys: with **Repositories**
+filled in (`owner/name` or `owner/*`), the key launches jobs on those
+repositories, reads and cancels its own jobs, and nothing else on the server.
+With such a key, `max_cost` and `max_steps` are required. The list says which
+repositories it may ask for; a `change` job still works with the GitHub account
+connected in the server.
+
+A person's key or token sees every job, in the web's own format.
+`DELETE /api/coder/jobs/{id}` and `POST /api/coder/jobs/{id}/resume` are for a
+person only.
+
+## What a job needs
 
 Three things have to be in place before the form can do anything:
 

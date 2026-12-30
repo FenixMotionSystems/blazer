@@ -1,6 +1,7 @@
 import { parseRunEvent } from '$lib/runnerProtocol';
 import { pushToast, toasts } from './toasts.svelte';
 import { mcpStatusToast } from './toastMessages';
+import { coderJobFromApi } from '$lib/coderJobs';
 import { codeRunner } from '$lib/codeRunner.svelte';
 import type { Attachment, ChatMessage, CanvasState, ToolCall } from '$lib/types';
 import { CanvasParser, patchesFromEdits, type ParsedCanvasEditState, type ParsedCanvasState } from '$lib/canvas-parser';
@@ -2969,7 +2970,11 @@ function handleMessage(msg: Record<string, unknown>): void {
     case 'coder_job_done': {
       const job = app.coderJobs.find(j => j.id === (msg.job_id as string));
       if (job) {
-        job.status = { type: 'done', pr_url: msg.pr_url as string | undefined };
+        // Stopped and out of budget come through here too: the server says
+        // which. One from before it did only meant done.
+        job.status = msg.status
+          ? coderJobFromApi({ status: msg.status }).status
+          : { type: 'done', pr_url: msg.pr_url as string | undefined };
         job.pr_url = msg.pr_url as string | undefined;
         job.pendingQuestion = null;
       }

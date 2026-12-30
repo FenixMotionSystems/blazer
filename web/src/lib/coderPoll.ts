@@ -1,3 +1,4 @@
+import { isLiveCoderStatus } from '$lib/coderJobs';
 import type { CoderJob } from '$lib/types';
 
 /** How often a tab asks the server about the jobs that are still working.
@@ -12,7 +13,7 @@ export const CODER_POLL_MS = 3000;
 
 /** A job that still has something to say. */
 export function hasLiveCoderJob(jobs: CoderJob[]): boolean {
-  return jobs.some(job => job.status === 'cloning' || job.status === 'running');
+  return jobs.some(job => isLiveCoderStatus(job.status));
 }
 
 /** The server's list, keeping what this tab knows better.

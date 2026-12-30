@@ -77,6 +77,7 @@ pub mod session_sync;
 /// slot, and which work is loose enough for the small one. Shared by the
 /// server's relay and by the TUI's direct mode — see the module doc.
 pub mod slots;
+pub mod spend;
 pub mod stream_guard;
 pub mod text;
 pub mod tools;

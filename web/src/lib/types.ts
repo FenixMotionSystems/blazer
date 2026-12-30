@@ -243,7 +243,11 @@ export interface BackendState {
 export type CoderJobStatus =
   | 'cloning'
   | 'running'
+  // Asked to stop and not out yet: it may still be spending.
+  | 'stopping'
   | { type: 'done'; pr_url?: string }
+  // It reached the ceiling it was launched with.
+  | { type: 'budget'; reason: string }
   // `code`: the key of a sentence the server worded (see `serverText.ts`).
   | { type: 'error'; message: string; code?: string }
   | 'cancelled';
@@ -414,6 +418,13 @@ export interface CoderJob {
    *  it. Shown on the job while it is still stopped; a job that moved on drops
    *  it. */
   resumeError?: { code?: string; message: string } | null;
+  /** `look`: it reads the repository and answers, without a branch or a PR. */
+  mode?: 'change' | 'look';
+  /** The service that asked for it. Absent when it was somebody at the web. */
+  origin?: string;
+  spent?: { cost_usd: number; calls: number; unpriced_calls: number };
+  max_cost?: number;
+  report?: string;
 }
 
 export type AgentStatus = 'idle' | 'running' | 'paused' | 'error' | 'done';

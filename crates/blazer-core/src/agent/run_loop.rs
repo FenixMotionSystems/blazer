@@ -956,33 +956,40 @@ impl Agent {
                     return Ok(());
                 }
                 // The agent's own «Máx. pasos»: the turn closes here, saying so,
-                // instead of the batch cap quietly starting another batch.
-                if let Some(limit) = turn_ceiling {
-                    if call_index >= limit {
-                        let msg = format!(
+                // instead of the batch cap quietly starting another batch. The
+                // ceiling a whole job shares ends it by the same door.
+                let ceiling = turn_ceiling
+                    .filter(|limit| call_index >= *limit)
+                    .map(|limit| {
+                        format!(
                             "_[Turno detenido: el agente tiene un tope de {limit} pasos. \
                              Súbelo en «Máx. pasos» o escríbele para que siga.]_"
-                        );
-                        let ts = now_ts();
-                        let _ = self.append_session_entry(&SessionEntry::Assistant {
-                            content: msg.clone(),
-                            thinking: None,
-                            ts,
-                            input_tokens: (last_call_input_tokens > 0)
-                                .then_some(last_call_input_tokens),
-                            output_tokens: (last_call_output_tokens > 0)
-                                .then_some(last_call_output_tokens),
-                            model: self.model_name.clone(),
-                            provider: self.provider_id.clone(),
-                            kind: None,
-                        });
-                        let _ = self
-                            .event_tx
-                            .send(AgentMessage::Error { message: msg })
-                            .await;
-                        let _ = self.set_state(AgentState::Idle).await;
-                        return Ok(());
-                    }
+                        )
+                    })
+                    .or_else(|| {
+                        let stop = self.spend_meter.as_ref()?.reached()?;
+                        Some(format!("_[Turno detenido: {stop}]_"))
+                    });
+                if let Some(msg) = ceiling {
+                    let ts = now_ts();
+                    let _ = self.append_session_entry(&SessionEntry::Assistant {
+                        content: msg.clone(),
+                        thinking: None,
+                        ts,
+                        input_tokens: (last_call_input_tokens > 0)
+                            .then_some(last_call_input_tokens),
+                        output_tokens: (last_call_output_tokens > 0)
+                            .then_some(last_call_output_tokens),
+                        model: self.model_name.clone(),
+                        provider: self.provider_id.clone(),
+                        kind: None,
+                    });
+                    let _ = self
+                        .event_tx
+                        .send(AgentMessage::Error { message: msg })
+                        .await;
+                    let _ = self.set_state(AgentState::Idle).await;
+                    return Ok(());
                 }
                 // Drain non-interrupting host messages (Reminder → pending_user_reminders,
                 // RuntimeContext → pending_system_reminders, Steer → steer_pending).

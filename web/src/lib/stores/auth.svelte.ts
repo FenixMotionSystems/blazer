@@ -271,6 +271,8 @@ export interface ApiKeyInfo {
   id: string;
   label: string;
   createdAt: string;
+  /** Present on a service key: the only repositories it launches jobs on. */
+  repos?: string[];
 }
 
 /**
@@ -309,13 +311,19 @@ export async function listApiKeys(): Promise<ApiKeyInfo[]> {
 }
 
 /** Create a key; the raw secret is returned ONCE and must be copied now. */
-export async function createApiKey(label?: string): Promise<{ key: string; label: string }> {
+export async function createApiKey(
+  label?: string,
+  repos: string[] = [],
+): Promise<{ key: string; label: string }> {
   const base = serverBase();
   if (!base) throw new Error('Configure a server URL first');
   const res = await serverFetch(`${base}/api/auth/api-keys`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ label: label?.trim() || undefined }),
+    body: JSON.stringify({
+      label: label?.trim() || undefined,
+      repos: repos.length ? repos : undefined,
+    }),
     signal: AbortSignal.timeout(8000),
   });
   if (!res.ok) throw new Error(await errorText(res));

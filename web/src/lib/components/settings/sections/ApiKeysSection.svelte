@@ -15,6 +15,7 @@
   const copy = $derived(copyFor(app.locale));
 
   let keys = $state<ApiKeyInfo[]>([]);
+  let newRepos = $state('');
   let loading = $state(false);
   let error = $state('');
   let newLabel = $state('');
@@ -91,8 +92,9 @@
     error = '';
     copied = false;
     try {
-      freshKey = await createApiKey(newLabel);
+      freshKey = await createApiKey(newLabel, newRepos.split(/[\s,]+/).filter(Boolean));
       newLabel = '';
+      newRepos = '';
       await refresh();
     } catch (e) {
       error = (e as Error).message;
@@ -203,6 +205,23 @@
       </div>
     </div>
 
+    <div class="field">
+      <label class="flabel" for="key-repos">{copy.apiKeyRepos}</label>
+      <input
+        id="key-repos"
+        name="api-key-repos"
+        class="finput"
+        autocomplete="off"
+        data-1p-ignore="true"
+        data-lpignore="true"
+        data-bwignore="true"
+        data-protonpass-ignore="true"
+        bind:value={newRepos}
+        placeholder={copy.apiKeyReposExample}
+      />
+      <div class="hint-box">{copy.apiKeyReposHint}</div>
+    </div>
+
     {#if error}
       <div class="conn-status s-err">{error}</div>
     {/if}
@@ -218,6 +237,9 @@
             <div>
               <div class="prov-name">{k.label}</div>
               <div class="prov-endpoint">{copy.created}: {new Date(k.createdAt).toLocaleString()}</div>
+              {#if k.repos}
+                <div class="prov-endpoint">{copy.apiKeyServiceOnly} {k.repos.join(', ')}</div>
+              {/if}
             </div>
             <button class="btn-danger" type="button" onclick={() => revoke(k.id)}>
               {copy.revoke}

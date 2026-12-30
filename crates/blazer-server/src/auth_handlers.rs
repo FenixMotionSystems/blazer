@@ -17,6 +17,10 @@ pub(crate) struct CredentialsBody {
 #[derive(serde::Deserialize)]
 pub(crate) struct CreateApiKeyBody {
     label: Option<String>,
+    /// With repositories it is a service key: it launches Coder jobs on them
+    /// and does nothing else. Without them, a key of the person's.
+    #[serde(default)]
+    repos: Option<Vec<String>>,
 }
 
 /// The two passwords a change asks for: the one the account has and the one it
@@ -298,7 +302,20 @@ pub(crate) async fn create_api_key_handler(
     let label = body.label.unwrap_or_else(|| "api key".to_string());
     let mut store = state.accounts.write().await;
     let mut candidate = store.clone();
-    match candidate.add_api_key(&username, &label) {
+    let created = match body.repos {
+        None => candidate.add_api_key(&username, &label),
+        Some(repos) => {
+            let repos: Vec<String> = repos.iter().map(|repo| repo.trim().to_string()).collect();
+            if repos.is_empty() || !repos.iter().all(|repo| crate::coder_api::is_repo_pattern(repo)) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({ "error": "repos: owner/name or owner/*" })),
+                );
+            }
+            candidate.add_service_key(&username, &label, repos)
+        }
+    };
+    match created {
         Ok(raw) => {
             if let Err(error) = persist_accounts(&state, &candidate) {
                 tracing::error!(%error, "failed to persist new API key");
@@ -331,7 +348,7 @@ pub(crate) async fn list_api_keys_handler(
         );
     };
     let store = state.accounts.read().await;
-    let keys: Vec<serde_json::Value> = store
+    let mut keys: Vec<serde_json::Value> = store
         .find(&username)
         .map(|a| {
             a.api_keys
@@ -340,6 +357,14 @@ pub(crate) async fn list_api_keys_handler(
                 .collect()
         })
         .unwrap_or_default();
+    keys.extend(store.service_keys.iter().filter(|record| record.username == username).map(|record| {
+        serde_json::json!({
+            "id": record.key.id,
+            "label": record.key.label,
+            "createdAt": record.key.created_at,
+            "repos": record.repos,
+        })
+    }));
     (
         StatusCode::OK,
         axum::Json(serde_json::json!({ "keys": keys })),
@@ -359,7 +384,10 @@ pub(crate) async fn delete_api_key_handler(
     };
     let mut store = state.accounts.write().await;
     let mut candidate = store.clone();
-    match candidate.remove_api_key(&username, &id) {
+    let removed = candidate
+        .remove_api_key(&username, &id)
+        .map(|removed| removed || candidate.remove_service_key(&username, &id));
+    match removed {
         Ok(true) => {
             if let Err(error) = persist_accounts(&state, &candidate) {
                 tracing::error!(%error, "failed to persist API key removal");

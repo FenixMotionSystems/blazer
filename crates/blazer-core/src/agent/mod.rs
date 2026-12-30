@@ -427,6 +427,8 @@ pub struct Agent {
     /// book (a test, so another agent's line cannot land in what it reads)
     /// hands one in and this agent bills there instead.
     ledger: Option<blazer_common::ledger::Ledger>,
+    /// See [`AgentBuilder::spend_meter`].
+    spend_meter: Option<Arc<blazer_common::spend::SpendMeter>>,
     /// What the loop remembers between calls to explain a lost cache.
     cache_trace: ledger_hook::CacheTrace,
     native_vision_supported: Option<bool>,
@@ -6098,6 +6100,10 @@ impl Agent {
             })?;
         config.model_name = Some(runtime.model.clone());
         let provider = blazer_common::llm::create_provider(config.clone());
+        let provider = match &self.spend_meter {
+            Some(meter) => meter.wrap(provider, &runtime.provider_id, &runtime.model),
+            None => provider,
+        };
         Ok((provider, Some(config)))
     }
 
@@ -6581,6 +6587,7 @@ impl Agent {
             .account(self.tool_executor.ledger_user())
             // ...and into the same book, when the parent was given one.
             .ledger(self.ledger.clone())
+            .spend_meter(self.spend_meter.clone())
             // Lote 110 — the browser and computer-use doors travel with the
             // child: what this session has is what it hands over, and nothing
             // else opens them.
@@ -7243,6 +7250,7 @@ impl Agent {
             .account(self.tool_executor.ledger_user())
             // ...and into the same book, when the parent was given one.
             .ledger(self.ledger.clone())
+            .spend_meter(self.spend_meter.clone())
             // Lote 110 — a resumed member is rebuilt, and the session it is
             // rebuilt into is the one that has the parent's doors now.
             .session_tools(self.inherited_session_tools())
@@ -8442,6 +8450,7 @@ impl Agent {
             .account(self.tool_executor.ledger_user())
             // ...and into the same book, when the parent was given one.
             .ledger(self.ledger.clone())
+            .spend_meter(self.spend_meter.clone())
             // Lote 110 — the browser and computer-use doors travel with the
             // child: what this session has is what it hands over, and nothing
             // else opens them.

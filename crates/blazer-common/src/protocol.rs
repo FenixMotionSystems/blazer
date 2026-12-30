@@ -708,6 +708,10 @@ pub enum ServerMessage {
         job_id: String,
         pr_url: Option<String>,
         branch: String,
+        /// How it ended, as the jobs API writes it: a job somebody stopped, or
+        /// one that reached its ceiling, ends here too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<serde_json::Value>,
     },
     /// Job failed or was cancelled. `code` is the same key `Error` carries: the
     /// server's own wording (a job cut short by a restart), translated by the

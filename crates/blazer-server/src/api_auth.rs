@@ -87,6 +87,21 @@ fn internal_token_allowed(req: &Request) -> bool {
     req.method() == axum::http::Method::POST && req.uri().path() == "/api/tools/execute"
 }
 
+/// The whole reach of a service key, as a list of what it may ask for: a route
+/// added tomorrow is closed to it until somebody writes it here.
+fn service_key_allowed(method: &axum::http::Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/coder/jobs") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').skip(1).collect();
+    match (method.as_str(), rest, parts.as_slice()) {
+        ("GET" | "POST", "", _) => true,
+        ("GET", _, [id]) => !id.is_empty(),
+        ("POST", _, [id, "cancel"]) => !id.is_empty(),
+        _ => false,
+    }
+}
+
 /// The credential Anthropic's clients send instead of a bearer: `x-api-key`.
 ///
 /// Accepted ONLY on the Anthropic-format routes (`/v1/messages*`): everywhere
@@ -148,7 +163,7 @@ fn refusal(req: &Request, status: StatusCode, message: &str) -> Result<Response,
 /// against the accounts store.
 pub async fn require_token(
     State(accounts): State<Accounts>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
     let token = bearer_token(&req)
@@ -183,6 +198,14 @@ pub async fn require_token(
     };
     if store.authenticate(&token).is_some() {
         drop(store);
+        Ok(next.run(req).await)
+    } else if let Some(key) = store.authenticate_service(&token) {
+        drop(store);
+        if !service_key_allowed(req.method(), req.uri().path()) {
+            return refusal(&req, StatusCode::FORBIDDEN, "this key only launches and follows Coder jobs");
+        }
+        // The handlers read who it is, and keep it to its own jobs.
+        req.extensions_mut().insert(key);
         Ok(next.run(req).await)
     } else {
         refusal(
@@ -262,6 +285,33 @@ mod tests {
         let mut s = AccountStore::default();
         s.create_admin("admin", "longenoughpw").unwrap();
         s
+    }
+
+    #[test]
+    fn a_service_key_reaches_its_four_routes_and_no_other() {
+        use axum::http::Method;
+        for (method, path) in [
+            (Method::POST, "/api/coder/jobs"),
+            (Method::GET, "/api/coder/jobs"),
+            (Method::GET, "/api/coder/jobs/abc"),
+            (Method::POST, "/api/coder/jobs/abc/cancel"),
+        ] {
+            assert!(service_key_allowed(&method, path), "{method} {path}");
+        }
+        for (method, path) in [
+            (Method::DELETE, "/api/coder/jobs/abc"),
+            (Method::POST, "/api/coder/jobs/abc/resume"),
+            (Method::POST, "/api/coder/jobs/abc"),
+            (Method::GET, "/api/coder/jobsx"),
+            (Method::GET, "/api/coder/jobs/"),
+            (Method::GET, "/api/coder/jobs/a/b"),
+            (Method::GET, "/api/sessions"),
+            (Method::POST, "/api/tools/execute"),
+            (Method::POST, "/v1/messages"),
+            (Method::GET, "/api/auth/api-keys"),
+        ] {
+            assert!(!service_key_allowed(&method, path), "{method} {path}");
+        }
     }
 
     #[test]

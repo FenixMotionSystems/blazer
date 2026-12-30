@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { coderSpendText, isLiveCoderStatus } from '$lib/coderJobs';
+  import { formatUsd } from '$lib/spend';
   import Icon from '$lib/components/ui/Icon.svelte';
   import { app, openNewCoderJob, startCoderJobLike } from '$lib/stores/app.svelte';
   import { resumeCoderJob } from '$lib/stores/ws.svelte';
@@ -27,7 +29,9 @@
 
   // The detailed step-by-step progress now lives in the chat (ChatPane); this
   // sidebar carries the repo/job identity, a coarse status, and the PR result.
-  const running = $derived(job.status === 'cloning' || job.status === 'running');
+  const running = $derived(isLiveCoderStatus(job.status));
+  const budget  = $derived(typeof job.status === 'object' && job.status.type === 'budget');
+  const spend   = $derived(coderSpendText(job, formatUsd));
   const done    = $derived(typeof job.status === 'object' && job.status.type === 'done');
   const errored = $derived(typeof job.status === 'object' && job.status.type === 'error');
   const stopped = $derived(job.status === 'cancelled');
@@ -45,8 +49,12 @@
   function statusLabel(s: CoderJobStatus): string {
     if (s === 'cloning') return copy.cloning;
     if (s === 'running') return copy.running;
+    if (s === 'stopping') return copy.coderStopping;
     if (s === 'cancelled') return copy.stopped;
-    if (typeof s === 'object') return s.type === 'done' ? copy.pipelineDone : copy.pipelineError;
+    if (typeof s === 'object') {
+      if (s.type === 'budget') return copy.coderBudget;
+      return s.type === 'done' ? copy.pipelineDone : copy.pipelineError;
+    }
     return String(s);
   }
 
@@ -76,7 +84,7 @@
       class:badge-run={running}
       class:badge-done={done}
       class:badge-err={errored}
-      class:badge-stop={stopped}
+      class:badge-stop={stopped || budget}
     >
       {#if running}● {statusLabel(job.status)}
       {:else if done}✓ {copy.pipelineDone}
@@ -106,6 +114,9 @@
   <div class="pipe-meta">
     <span>{copy.repo} <b>{job.repo}</b></span>
     <span>{copy.branch} <code class="br-tag">⎇ {job.agent_branch}</code></span>
+    {#if job.origin}<span>{copy.coderOrigin} <b>{job.origin}</b></span>{/if}
+    {#if job.mode === 'look'}<span>{copy.coderLookOnly}</span>{/if}
+    {#if spend}<span>{copy.coderSpent} <b>{spend}</b></span>{/if}
     <span class="task-line">{copy.task} <b>{job.task}</b></span>
   </div>
 
@@ -118,6 +129,8 @@
       <span class="phase-sub">{copy.jobComplete}</span>
     {:else if errored}
       <span class="phase-err">{errorMsg}</span>
+    {:else if budget}
+      <span class="phase-sub">{copy.coderBudgetNote}</span>
     {:else if stopped}
       <div class="stopped-block">
         <span class="phase-sub">{copy.stoppedPreserve}</span>

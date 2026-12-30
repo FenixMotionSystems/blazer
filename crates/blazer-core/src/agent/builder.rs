@@ -144,6 +144,7 @@ pub struct AgentBuilder {
     /// Where this agent's calls are billed. `None` is the process-wide book;
     /// a test brings its own so what it reads back is only its own calls.
     ledger: Option<blazer_common::ledger::Ledger>,
+    spend_meter: Option<Arc<blazer_common::spend::SpendMeter>>,
     native_vision_supported: Option<bool>,
     user_generation: Option<UserAgentGenerationConfig>,
     search_keys: crate::tools::web::SearchKeys,
@@ -234,6 +235,7 @@ impl AgentBuilder {
             account: None,
             ledger_surface: None,
             ledger: None,
+            spend_meter: None,
             native_vision_supported: None,
             user_generation: None,
             search_keys: crate::tools::web::SearchKeys::new(),
@@ -270,6 +272,14 @@ impl AgentBuilder {
     /// the same call is not counted twice.
     pub fn billed_by_relay(mut self, yes: bool) -> Self {
         self.billed_by_relay = yes;
+        self
+    }
+
+    /// The ceiling this agent and everyone it launches spend under. The
+    /// providers handed to this builder are expected to be wrapped by the same
+    /// meter already; the ones the agent makes for its children, it wraps.
+    pub fn spend_meter(mut self, meter: Option<Arc<blazer_common::spend::SpendMeter>>) -> Self {
+        self.spend_meter = meter;
         self
     }
 
@@ -942,6 +952,7 @@ impl AgentBuilder {
             account,
             ledger_surface,
             ledger,
+            spend_meter,
             native_vision_supported,
             user_generation,
             search_keys,
@@ -1974,6 +1985,7 @@ impl AgentBuilder {
             provider_id,
             billed_by_relay,
             ledger,
+            spend_meter,
             native_vision_supported,
             history_len_at_turn_start: 0,
             native_turn_tail: Vec::new(),

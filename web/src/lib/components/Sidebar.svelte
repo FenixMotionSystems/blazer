@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isLiveCoderStatus } from '$lib/coderJobs';
   import { copyFor } from '$lib/i18n';
   import { APP_HOST } from '$lib/runtime';
   import { tick } from 'svelte';
@@ -22,7 +23,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
   let searchInput = $state<HTMLInputElement | null>(null);
 
   function jobStatusDotClass(status: import('$lib/types').CoderJobStatus): string {
-    if (status === 'cloning' || status === 'running') return 'dot-accent';
+    if (isLiveCoderStatus(status)) return 'dot-accent';
     if (typeof status === 'object' && status.type === 'done') return 'dot-green';
     if (typeof status === 'object' && status.type === 'error') return 'dot-red';
     return 'dot-dim';
@@ -865,7 +866,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
                 <span class="cj-status {jobStatusDotClass(job.status)}"></span>
                 <span class="cj-repo">{job.repo.split('/')[1] ?? job.repo}</span>
                 <span class="cj-time">{job.created_at ? new Date(job.created_at).toLocaleTimeString(app.locale === 'en' ? 'en-US' : 'es-ES', { hour: '2-digit', minute: '2-digit' }) : ''}</span>
-                {#if job.status !== 'running' && job.status !== 'cloning'}
+                {#if !isLiveCoderStatus(job.status)}
                   <button
                     class="cj-delete"
                     title={copy.deleteJob}

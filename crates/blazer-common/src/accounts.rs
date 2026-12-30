@@ -68,6 +68,43 @@ pub struct AccountStore {
     /// that token would have expired anyway.
     #[serde(default)]
     pub revoked: Vec<RevokedToken>,
+    /// Keys for programs, each good for one thing only. In a list of their own
+    /// and not among an account's `api_keys`: a server from before they
+    /// existed ignores this list, where it would have taken them there for
+    /// keys to everything.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_keys: Vec<ServiceKeyRecord>,
+}
+
+/// A key that launches Coder jobs on some repositories, and does nothing else.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceKeyRecord {
+    #[serde(flatten)]
+    pub key: ApiKeyRecord,
+    /// Whose account its jobs run on.
+    pub username: String,
+    /// `owner/name`, or `owner/*`.
+    pub repos: Vec<String>,
+}
+
+/// Who is behind a service key that was accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceKey {
+    pub id: String,
+    pub username: String,
+    pub label: String,
+    pub repos: Vec<String>,
+}
+
+impl ServiceKey {
+    pub fn allows(&self, repo: &str) -> bool {
+        self.repos.iter().any(|allowed| match allowed.strip_suffix("/*") {
+            Some(owner) => {
+                repo.split_once('/').is_some_and(|(asked, _)| asked.eq_ignore_ascii_case(owner))
+            }
+            None => allowed.eq_ignore_ascii_case(repo),
+        })
+    }
 }
 
 /// JWT claims for an authenticated session.
@@ -422,6 +459,40 @@ impl AccountStore {
         None
     }
 
+    /// Resolve a service key. Apart from [`Self::authenticate`] on purpose:
+    /// every door that asks for a person keeps refusing these.
+    pub fn authenticate_service(&self, token: &str) -> Option<ServiceKey> {
+        let hash = sha256_hex(token);
+        let found = self.service_keys.iter().find(|record| record.key.hash == hash)?;
+        // The key lives as long as the account it spends from.
+        self.accounts.iter().find(|account| account.username == found.username)?;
+        Some(ServiceKey {
+            id: found.key.id.clone(),
+            username: found.username.clone(),
+            label: found.key.label.clone(),
+            repos: found.repos.clone(),
+        })
+    }
+
+    /// Create a service key. Returns the raw key (shown once).
+    pub fn add_service_key(&mut self, username: &str, label: &str, repos: Vec<String>) -> Result<String> {
+        if self.find_mut(username).is_none() {
+            anyhow::bail!("account not found: {username}");
+        }
+        if repos.is_empty() {
+            anyhow::bail!("a service key needs at least one repository");
+        }
+        let (raw, key) = generate_api_key(label);
+        self.service_keys.push(ServiceKeyRecord { key, username: username.to_string(), repos });
+        Ok(raw)
+    }
+
+    pub fn remove_service_key(&mut self, username: &str, key_id: &str) -> bool {
+        let before = self.service_keys.len();
+        self.service_keys.retain(|record| record.key.id != key_id || record.username != username);
+        self.service_keys.len() != before
+    }
+
     /// Change an account's password, with the current one in hand.
     ///
     /// The store is the only way in and a store Blazer cannot read stops the
@@ -549,6 +620,29 @@ mod tests {
         );
         assert!(store.login("admin", "anotherpass").is_some());
         assert!(store.login("admin", "longenoughpw").is_none());
+    }
+
+    #[test]
+    fn a_service_key_is_not_a_persons_key() {
+        let mut store = AccountStore::default();
+        store.create_admin("ana", "password-1").unwrap();
+        let raw = store.add_service_key("ana", "correo", vec!["o/r".into(), "org/*".into()]).unwrap();
+        assert!(store.authenticate(&raw).is_none(), "it opens no door of a person");
+        let key = store.authenticate_service(&raw).expect("and it opens its own");
+        assert_eq!((key.username.as_str(), key.label.as_str()), ("ana", "correo"));
+        assert!(key.allows("o/r") && key.allows("Org/x"));
+        assert!(!key.allows("o/r2") && !key.allows("organization/x"));
+
+        let text = serde_json::to_string(&store).unwrap();
+        assert!(!text.contains(&raw), "only its hash is kept");
+        let mut again: AccountStore = serde_json::from_str(&text).unwrap();
+        assert!(again.authenticate_service(&raw).is_some());
+
+        assert!(store.add_service_key("nadie", "x", vec!["o/r".into()]).is_err());
+        assert!(store.add_service_key("ana", "x", vec![]).is_err());
+        assert!(!again.remove_service_key("otra", &key.id), "nobody removes another's");
+        assert!(again.remove_service_key("ana", &key.id));
+        assert!(again.authenticate_service(&raw).is_none());
     }
 
     #[test]

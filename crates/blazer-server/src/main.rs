@@ -62,6 +62,7 @@ mod auth_handlers;
 mod backend_handlers;
 mod chatgpt_auth;
 mod coder;
+mod coder_api;
 mod connectors_handlers;
 mod coauthor_settings;
 mod notify_settings;
@@ -2981,12 +2982,12 @@ async fn main() -> Result<()> {
             get(list_github_branches_handler),
         )
         // Coder
-        .route("/api/coder/jobs", get(list_coder_jobs_handler))
-        .route("/api/coder/jobs/{id}", get(get_coder_job_handler))
+        .route("/api/coder/jobs", get(coder_api::list).post(coder_api::launch))
+        .route("/api/coder/jobs/{id}", get(coder_api::get))
         .route("/api/coder/jobs/{id}", delete(delete_coder_job_handler))
         .route(
             "/api/coder/jobs/{id}/cancel",
-            post(cancel_coder_job_handler),
+            post(coder_api::cancel),
         )
         // Continue a stopped job (lote 193): the same resume the tab asks for
         // over the socket, for an API client.
@@ -5013,19 +5014,27 @@ async fn handle_client_message(
 
             match coder::launch_coder_job(
                 Arc::clone(state),
-                session_id.clone(),
-                repo,
-                base_branch,
-                task_prompt,
-                enriched_prompt,
-                token,
-                project,
-                provider_override,
-                account.map(|a| a.username.clone()),
+                coder::LaunchRequest {
+                    session_id: session_id.clone(),
+                    repo,
+                    base_branch,
+                    task: task_prompt,
+                    prompt: enriched_prompt,
+                    token,
+                    project,
+                    provider_override,
+                    account: account.map(|a| a.username.clone()),
+                    mode: coder::CoderMode::Change,
+                    origin: None,
+                    request: None,
+                    limits: Default::default(),
+                },
             )
             .await
             {
-                Ok((job_id, progress_rx)) => {
+                // Only a request with an id can find a job already there.
+                Ok(coder::Launched::Already(_) | coder::Launched::Conflict) => {}
+                Ok(coder::Launched::Started(job_id, progress_rx)) => {
                     // Get agent_branch from the freshly created job
                     let agent_branch = state
                         .coder_manager
@@ -5114,30 +5123,9 @@ async fn handle_client_message(
         }
 
         ClientMessage::CancelCoderJob { job_id } => {
-            // Hard stop: actually signal the running agent loop (the old code only
-            // painted the status, leaving the loop running). The pipeline confirms
-            // CoderJobStatus::Cancelled when it observes the cancel and leaves the
-            // worktree on disk (no commit/push). By job id: two jobs can share a
-            // session, and the order must land on the one that was stopped.
-            let mut jobs = state.coder_manager.jobs.write().await;
-            if let Some(j) = jobs.get_mut(&job_id) {
-                if let Some(c) = &j.cancel {
-                    c.cancel();
-                }
-                if let Some(tx) = &j.host_tx {
-                    let _ = tx.send(blazer_core::protocol::HostMessage::Cancel);
-                }
-                if matches!(
-                    j.status,
-                    coder::CoderJobStatus::Running | coder::CoderJobStatus::Cloning
-                ) {
-                    j.status = coder::CoderJobStatus::Cancelled;
-                }
-            }
-            drop(jobs);
-            if let Err(e) = state.coder_manager.persist_snapshot().await {
-                warn!("failed to persist coder jobs after websocket cancel: {e}");
-            }
+            // By job id: two jobs can share a session, and the order must land
+            // on the one that was stopped.
+            state.coder_manager.stop_job(&job_id).await;
         }
         ClientMessage::SteerCoderJob { job_id, text } => {
             // Clarification while running — injected as a user turn at the agent's
@@ -7041,6 +7029,7 @@ fn spawn_coder_progress_forwarder(
                             );
                         }
                     }
+                    let ended = status.as_ref().and_then(|s| serde_json::to_value(s).ok());
                     match status {
                         Some(coder::CoderJobStatus::Done { pr_url }) => {
                             let _ = tx.send(WsMessage::Text(
@@ -7049,6 +7038,7 @@ fn spawn_coder_progress_forwarder(
                                     job_id,
                                     pr_url,
                                     branch: agent_branch,
+                                    status: ended,
                                 })
                                 .unwrap_or_default()
                                 .into(),
@@ -7066,8 +7056,10 @@ fn spawn_coder_progress_forwarder(
                                 .into(),
                             ));
                         }
-                        Some(coder::CoderJobStatus::Cancelled) => {
-                            // User stopped it. Terminal but not an error and not
+                        Some(
+                            coder::CoderJobStatus::Cancelled | coder::CoderJobStatus::Budget { .. },
+                        ) => {
+                            // User stopped it, or it reached its ceiling. Terminal but not an error and not
                             // a PR — flip the UI out of "running" (the
                             // "[stopped]" progress line already explained what
                             // happened).
@@ -7077,6 +7069,7 @@ fn spawn_coder_progress_forwarder(
                                     job_id,
                                     pr_url: None,
                                     branch: agent_branch,
+                                    status: ended,
                                 })
                                 .unwrap_or_default()
                                 .into(),
@@ -7093,18 +7086,6 @@ fn spawn_coder_progress_forwarder(
             }
         }
     });
-}
-
-async fn list_coder_jobs_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let jobs = state.coder_manager.jobs.read().await;
-    let session_dir = sessions_dir_for_surface(&state.config, Some(ClientSurface::Web));
-    let mut jobs_list: Vec<_> = jobs.values().cloned().collect();
-    jobs_list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    let list: Vec<_> = jobs_list
-        .into_iter()
-        .map(|job| coder_job_api_value(job, &session_dir))
-        .collect();
-    axum::Json(serde_json::json!({ "jobs": list }))
 }
 
 /// `GET /api/research/{session_id}/cards` — the finished research cards of
@@ -7126,49 +7107,6 @@ async fn research_cards_handler(
             axum::Json(serde_json::json!({ "error": "invalid session id" })),
         )
             .into_response(),
-    }
-}
-
-async fn get_coder_job_handler(
-    axum::extract::Path(id): axum::extract::Path<String>,
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    let jobs = state.coder_manager.jobs.read().await;
-    match jobs.get(&id) {
-        Some(job) => {
-            let session_dir = sessions_dir_for_surface(&state.config, Some(ClientSurface::Web));
-            axum::Json(coder_job_api_value(job.clone(), &session_dir)).into_response()
-        }
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
-}
-
-async fn cancel_coder_job_handler(
-    axum::extract::Path(id): axum::extract::Path<String>,
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    let mut jobs = state.coder_manager.jobs.write().await;
-    if let Some(job) = jobs.get_mut(&id) {
-        // Actually stop the running loop, not just paint the status.
-        if let Some(c) = &job.cancel {
-            c.cancel();
-        }
-        if let Some(tx) = &job.host_tx {
-            let _ = tx.send(blazer_core::protocol::HostMessage::Cancel);
-        }
-        if matches!(
-            job.status,
-            coder::CoderJobStatus::Running | coder::CoderJobStatus::Cloning
-        ) {
-            job.status = coder::CoderJobStatus::Cancelled;
-        }
-        drop(jobs);
-        if let Err(e) = state.coder_manager.persist_snapshot().await {
-            warn!("failed to persist coder jobs after cancel: {e}");
-        }
-        StatusCode::OK.into_response()
-    } else {
-        StatusCode::NOT_FOUND.into_response()
     }
 }
 
@@ -7233,6 +7171,9 @@ fn coder_job_api_value(job: coder::CoderJob, session_dir: &std::path::Path) -> s
                 &job.session_id
             )),
         );
+        // The request's whole body is there to compare with, not to show.
+        object.remove("request");
+        object.insert("spent".to_string(), serde_json::json!(job.spent_now()));
         object.insert(
             "pendingQuestion".to_string(),
             serde_json::json!(pending_question),
@@ -7594,6 +7535,14 @@ mod project_root_tests {
             provider_id: None,
             model: None,
             account: None,
+            mode: Default::default(),
+            origin: None,
+            request: None,
+            max_cost: None,
+            max_steps: None,
+            spent: Default::default(),
+            report: None,
+            meter: None,
             progress_tx: None,
             cancel: None,
             injection_tx: None,
@@ -8953,6 +8902,14 @@ mod coder_control_tests {
             provider_id: None,
             model: None,
             account: None,
+            mode: Default::default(),
+            origin: None,
+            request: None,
+            max_cost: None,
+            max_steps: None,
+            spent: Default::default(),
+            report: None,
+            meter: None,
             progress_tx: Some(progress_tx),
             cancel: Some(cancel.clone()),
             injection_tx: Some(injection_tx),
@@ -9018,7 +8975,11 @@ mod coder_control_tests {
 
         assert!(second.cancel.is_cancelled(), "the job that was named stops");
         assert!(!first.cancel.is_cancelled(), "and its neighbour keeps going");
-        assert_eq!(status(&state, "job-b").await, crate::coder::CoderJobStatus::Cancelled);
+        assert_eq!(
+            status(&state, "job-b").await,
+            crate::coder::CoderJobStatus::Stopping,
+            "asked to stop is not stopped: the pipeline says when it is"
+        );
         assert_eq!(status(&state, "job-a").await, crate::coder::CoderJobStatus::Running);
     }
 
@@ -9162,6 +9123,14 @@ mod coder_resume_route_tests {
             provider_id: None,
             model: None,
             account: None,
+            mode: Default::default(),
+            origin: None,
+            request: None,
+            max_cost: None,
+            max_steps: None,
+            spent: Default::default(),
+            report: None,
+            meter: None,
             progress_tx: None,
             cancel: None,
             injection_tx: None,

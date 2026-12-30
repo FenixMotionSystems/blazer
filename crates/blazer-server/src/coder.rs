@@ -22,6 +22,7 @@ use crate::host_capabilities::{
     build_host_capabilities_manifest, build_host_capabilities_prompt_hint,
 };
 use crate::AppState;
+use blazer_common::spend::{SpendLimits, SpendMeter, Spent};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CoderJob {
@@ -68,6 +69,30 @@ pub struct CoderJob {
     /// whenever the job stops running.
     #[serde(default)]
     pub pending_question: Option<String>,
+    /// What the job may do with the repository.
+    #[serde(default)]
+    pub mode: CoderMode,
+    /// Who asked for it, when it was not the person at the web: shown as it
+    /// came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// The request a service launched it with. Asking again with the same id
+    /// finds this job instead of starting another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<ServiceRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u64>,
+    /// What it has spent, as of the last time it was written down.
+    #[serde(default)]
+    pub spent: Spent,
+    /// The agent's last words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+    /// The live count behind `spent`, while the job runs.
+    #[serde(skip)]
+    pub meter: Option<Arc<SpendMeter>>,
     #[serde(skip)]
     pub progress_tx: Option<broadcast::Sender<String>>,
     /// Cancels the running agent loop (hard stop — leaves the worktree on disk).
@@ -83,12 +108,49 @@ pub struct CoderJob {
     pub host_tx: Option<mpsc::UnboundedSender<HostMessage>>,
 }
 
+impl CoderJob {
+    /// Spent so far: the live count while there is one.
+    pub fn spent_now(&self) -> Spent {
+        self.meter.as_ref().map_or(self.spent, |meter| meter.spent())
+    }
+
+    fn limits(&self) -> SpendLimits {
+        SpendLimits { max_cost_usd: self.max_cost, max_calls: self.max_steps }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CoderMode {
+    /// Works on a branch of its own, pushes it and opens the PR.
+    #[default]
+    Change,
+    /// Reads and answers. The jail gets no GitHub credential after the clone,
+    /// so what cannot be done does not depend on what the model decides.
+    Look,
+}
+
+/// The request behind a job a service launched, kept whole to tell a repeated
+/// one from a different one that reuses its id.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ServiceRequest {
+    /// Whose id it is: the service's key, or the account.
+    pub caller: String,
+    pub request_id: String,
+    pub body: serde_json::Value,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CoderJobStatus {
     Cloning,
     Running,
+    /// Somebody pressed Stop and the agent has not finished stopping: it may
+    /// still be spending. `Cancelled` comes when it has.
+    Stopping,
     Done { pr_url: Option<String> },
+    /// It reached the ceiling it was launched with.
+    Budget { reason: String },
     Error {
         message: String,
         /// Key of a message the server worded (the transcript on disk, the
@@ -129,6 +191,13 @@ pub struct CoderManager {
     store_path: PathBuf,
 }
 
+impl CoderJobStatus {
+    /// The job still has a pipeline behind it.
+    pub fn is_live(&self) -> bool {
+        matches!(self, Self::Cloning | Self::Running | Self::Stopping)
+    }
+}
+
 impl CoderManager {
     pub fn new(store_path: PathBuf) -> Self {
         let mut jobs = HashMap::new();
@@ -147,10 +216,13 @@ impl CoderManager {
             match serde_json::from_str::<Vec<CoderJob>>(&text) {
                 Ok(loaded) => {
                     for mut job in loaded {
-                        if matches!(
-                            job.status,
-                            CoderJobStatus::Cloning | CoderJobStatus::Running
-                        ) {
+                        // A stop the restart overtook did what it asked for.
+                        if job.status == CoderJobStatus::Stopping {
+                            job.status = CoderJobStatus::Cancelled;
+                            job.pending_question = None;
+                            reconciled_stale_jobs = true;
+                        }
+                        if job.status.is_live() {
                             job.status = CoderJobStatus::Error {
                                 message: "Server restarted while this coder job was running; the transcript was preserved, but the process is no longer attached.".to_string(),
                                 code: Some(CODER_SERVER_RESTARTED.to_string()),
@@ -209,6 +281,58 @@ impl CoderManager {
         }
     }
 
+    /// Ask a job to stop. `false` when there is no such job.
+    ///
+    /// The one door for the socket and the API. It does not say the job has
+    /// stopped: the pipeline does, once the agent is out and nothing can spend
+    /// any more. Asking a finished job is not an error and changes nothing.
+    pub async fn stop_job(&self, id: &str) -> bool {
+        {
+            let mut jobs = self.jobs.write().await;
+            let Some(job) = jobs.get_mut(id) else {
+                return false;
+            };
+            if !job.status.is_live() {
+                return true;
+            }
+            if let Some(cancel) = &job.cancel {
+                cancel.cancel();
+            }
+            if let Some(tx) = &job.host_tx {
+                let _ = tx.send(HostMessage::Cancel);
+            }
+            job.status = CoderJobStatus::Stopping;
+        }
+        if let Err(e) = self.persist_snapshot().await {
+            warn!("failed to persist coder job {id} while it stops: {e}");
+        }
+        true
+    }
+
+    /// Write down how a job ended, with what it spent and said. Every ending
+    /// goes through here.
+    async fn finish(&self, id: &str, status: CoderJobStatus, report: Option<String>) {
+        {
+            let mut jobs = self.jobs.write().await;
+            if let Some(job) = jobs.get_mut(id) {
+                job.spent = job.spent_now();
+                job.meter = None;
+                job.status = status;
+                // A job that is over waits for no answer.
+                job.pending_question = None;
+                // Let the broadcast channel close: that is what tells a tab
+                // the job is no longer running.
+                job.progress_tx = None;
+                if report.is_some() {
+                    job.report = report;
+                }
+            }
+        }
+        if let Err(e) = self.persist_snapshot().await {
+            warn!("failed to persist the end of coder job {id}: {e}");
+        }
+    }
+
     /// Delete a job by id. Returns Ok(true) if deleted, Ok(false) if not found.
     /// Refuses to delete jobs that are currently Running or Cloning (must be cancelled first).
     pub async fn delete_job(&self, id: &str) -> Result<bool> {
@@ -217,10 +341,7 @@ impl CoderManager {
             Some(j) => j,
             None => return Ok(false),
         };
-        if matches!(
-            job.status,
-            CoderJobStatus::Running | CoderJobStatus::Cloning
-        ) {
+        if job.status.is_live() {
             anyhow::bail!(
                 "Cannot delete a job that is currently running or cloning. Cancel it first."
             );
@@ -367,24 +488,54 @@ fn in_jail_resume_command(
     )
 }
 
-pub async fn launch_coder_job(
-    state: Arc<AppState>,
-    session_id: String,
-    repo: String,
-    base_branch: String,
-    task: String,
-    prompt: String,
-    token: String,
-    // The project the form chose, if any (DA5). A blank or malformed slug is
-    // ignored: the session's own scope is what the job had before.
-    project: Option<String>,
-    // The provider the form chose, with the id it chose it by: the ledger
-    // groups by that id, and `ProviderConfig` alone does not carry it.
-    provider_override: Option<(String, ProviderConfig)>,
-    // The account that asked for the job: its spend lands on its own page of
-    // the ledger, exactly like a chat turn's.
-    account: Option<String>,
-) -> Result<(String, broadcast::Receiver<String>)> {
+/// What to launch, whoever asks: the web's form or a service.
+pub struct LaunchRequest {
+    pub session_id: String,
+    pub repo: String,
+    pub base_branch: String,
+    pub task: String,
+    /// The task with whatever was attached to it.
+    pub prompt: String,
+    pub token: String,
+    /// The project the form chose, if any (DA5). A blank or malformed slug is
+    /// ignored: the session's own scope is what the job had before.
+    pub project: Option<String>,
+    /// The provider the form chose, with the id it chose it by: the ledger
+    /// groups by that id, and `ProviderConfig` alone does not carry it.
+    pub provider_override: Option<(String, ProviderConfig)>,
+    /// The account that asked for the job: its spend lands on its own page of
+    /// the ledger, exactly like a chat turn's.
+    pub account: Option<String>,
+    pub mode: CoderMode,
+    pub origin: Option<String>,
+    pub request: Option<ServiceRequest>,
+    pub limits: SpendLimits,
+}
+
+pub enum Launched {
+    Started(String, broadcast::Receiver<String>),
+    /// The same request had launched this job already.
+    Already(String),
+    /// Its id had been used for another request.
+    Conflict,
+}
+
+pub async fn launch_coder_job(state: Arc<AppState>, launch: LaunchRequest) -> Result<Launched> {
+    let LaunchRequest {
+        session_id,
+        repo,
+        base_branch,
+        task,
+        prompt,
+        token,
+        project,
+        provider_override,
+        account,
+        mode,
+        origin,
+        request,
+        limits,
+    } = launch;
     let job_id = uuid::Uuid::new_v4().to_string();
     let session_project = crate::runner::project_scope_for_session(&state.config, &session_id);
     let project_slug = coder_job_project(project.as_deref(), session_project);
@@ -411,6 +562,7 @@ pub async fn launch_coder_job(
     let (injection_tx, injection_rx) = mpsc::unbounded_channel::<String>();
     let (host_tx, host_rx) = mpsc::unbounded_channel::<HostMessage>();
 
+    let meter = SpendMeter::new(limits, Spent::default());
     let job = CoderJob {
         id: job_id.clone(),
         session_id: session_id.clone(),
@@ -432,19 +584,46 @@ pub async fn launch_coder_job(
             .as_ref()
             .and_then(|(_, config)| config.model_name.clone()),
         account: account.clone(),
+        mode,
+        origin,
+        request: request.clone(),
+        max_cost: limits.max_cost_usd,
+        max_steps: limits.max_calls,
+        spent: Spent::default(),
+        report: None,
+        meter: Some(Arc::clone(&meter)),
         progress_tx: Some(progress_tx.clone()),
         cancel: Some(cancel.clone()),
         injection_tx: Some(injection_tx),
         host_tx: Some(host_tx),
     };
 
-    state
-        .coder_manager
-        .jobs
-        .write()
-        .await
-        .insert(job_id.clone(), job);
+    {
+        // Looked up and inserted under one lock: two copies of a request that
+        // arrive together must not both find nothing.
+        let mut jobs = state.coder_manager.jobs.write().await;
+        if let Some(request) = &request {
+            let same_id = jobs.values().find(|job| {
+                job.request.as_ref().is_some_and(|other| {
+                    other.caller == request.caller && other.request_id == request.request_id
+                })
+            });
+            if let Some(job) = same_id {
+                return Ok(if job.request.as_ref() == Some(request) {
+                    Launched::Already(job.id.clone())
+                } else {
+                    Launched::Conflict
+                });
+            }
+        }
+        jobs.insert(job_id.clone(), job);
+    }
     if let Err(e) = state.coder_manager.persist_snapshot().await {
+        if request.is_some() {
+            // The promise not to launch it twice lives in that file.
+            state.coder_manager.jobs.write().await.remove(&job_id);
+            return Err(e.context("the job could not be written down, so it was not started"));
+        }
         warn!("failed to persist coder job {} at launch: {e}", job_id);
     }
 
@@ -467,10 +646,12 @@ pub async fn launch_coder_job(
             host_rx,
             coauthor,
             account,
+            mode,
+            meter,
         },
     );
 
-    Ok((job_id, progress_rx))
+    Ok(Launched::Started(job_id, progress_rx))
 }
 
 /// Continue a job the person stopped (lote 193): the same branch, the same
@@ -599,6 +780,8 @@ pub async fn resume_coder_job(
             host_rx: resumed.host_rx,
             coauthor,
             account: job.account.clone(),
+            mode: job.mode,
+            meter: resumed.meter,
         },
     );
 
@@ -666,6 +849,8 @@ struct PipelineArgs {
     coauthor: Signature,
     // The account that asked for the job, for the ledger lines it will write.
     account: Option<String>,
+    mode: CoderMode,
+    meter: Arc<SpendMeter>,
 }
 
 /// Run a job's pipeline in the background, ending the job in `Error` if it could
@@ -674,26 +859,18 @@ struct PipelineArgs {
 fn spawn_coder_pipeline(state: Arc<AppState>, args: PipelineArgs) {
     let job_id = args.job_id.clone();
     let tx = args.progress_tx.clone();
+    let (meter, cancel) = (Arc::clone(&args.meter), args.cancel.clone());
     tokio::spawn(async move {
         if let Err(e) = run_coder_job_pipeline(Arc::clone(&state), args).await {
+            meter.close().await;
+            // A step that broke because the person stopped it is a stop.
+            if cancel.is_cancelled() {
+                end_job_as_stopped(&state, &job_id, &tx, None).await;
+                return;
+            }
             warn!("Coder job {} failed: {}", job_id, e);
-            let mut w = state.coder_manager.jobs.write().await;
-            if let Some(j) = w.get_mut(&job_id) {
-                j.status = CoderJobStatus::Error {
-                    message: e.to_string(),
-                    code: None,
-                };
-                j.pending_question = None;
-                // Drop the job's own sender so the broadcast channel actually
-                // closes once this scope ends — the WS forwarder only flips the
-                // UI out of "running" (CoderJobDone) on RecvError::Closed, and a
-                // sender kept alive in the job forever prevented that.
-                j.progress_tx = None;
-            }
-            drop(w);
-            if let Err(err) = state.coder_manager.persist_snapshot().await {
-                warn!("failed to persist coder job {} error state: {err}", job_id);
-            }
+            let status = CoderJobStatus::Error { message: e.to_string(), code: None };
+            state.coder_manager.finish(&job_id, status, None).await;
             // Signal completion to any subscriber
             let _ = tx.send(format!("[ERROR] {}", e));
         }
@@ -768,12 +945,12 @@ impl CoderManager {
     ///
     /// Returns whether the job is running, i.e. whether the pipeline may go on.
     /// A job the person stopped while it was cloning stays stopped: it used to
-    /// be painted `Running` over `Cancelled` here, and the tab "resumed" a job
+    /// be painted `Running` over its stop here, and the tab "resumed" a job
     /// nobody wanted (2026-11-30, §4.1 step 6).
     pub async fn mark_running(&self, job_id: &str) -> bool {
         let mut jobs = self.jobs.write().await;
         match jobs.get_mut(job_id) {
-            Some(job) if !matches!(job.status, CoderJobStatus::Cancelled) => {
+            Some(job) if job.status == CoderJobStatus::Cloning => {
                 job.status = CoderJobStatus::Running;
                 true
             }
@@ -811,6 +988,8 @@ impl CoderManager {
         let (injection_tx, injection_rx) = mpsc::unbounded_channel::<String>();
         let (host_tx, host_rx) = mpsc::unbounded_channel::<HostMessage>();
 
+        let meter = SpendMeter::new(job.limits(), job.spent);
+        job.meter = Some(Arc::clone(&meter));
         job.status = CoderJobStatus::Running;
         // A resumed job waits for nothing: the question it may have held died
         // with the agent that asked it.
@@ -827,6 +1006,7 @@ impl CoderManager {
             cancel,
             injection_rx,
             host_rx,
+            meter,
         })
     }
 }
@@ -840,6 +1020,8 @@ pub struct ResumedJob {
     pub cancel: CancellationToken,
     pub injection_rx: mpsc::UnboundedReceiver<String>,
     pub host_rx: mpsc::UnboundedReceiver<HostMessage>,
+    /// Goes on from what the job had spent, under the ceiling it had.
+    pub meter: Arc<SpendMeter>,
 }
 
 /// The project scope of a job: the one the form chose when it is a real slug,
@@ -884,6 +1066,8 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
         host_rx,
         coauthor,
         account,
+        mode,
+        meter,
     } = args;
     info!("Starting Coder Job: {} -> {}", repo, agent_branch);
 
@@ -961,16 +1145,20 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
                 &token,
                 &coauthor,
             );
-            // No cwd: the command cds to an absolute repo path of its own.
-            crate::runner::exec_in_workspace(&base_url, &ws_id, "git_lab", &setup_cmd, None)
-                .await
-                .context("failed to set up auth/branch in the runner workspace")?;
+            // No cwd: the command cds to an absolute repo path of its own. A job
+            // that only looks gets none of this: the clone's credential was
+            // transient, and without another one there is nothing to push with.
+            if mode == CoderMode::Change {
+                crate::runner::exec_in_workspace(&base_url, &ws_id, "git_lab", &setup_cmd, None)
+                    .await
+                    .context("failed to set up auth/branch in the runner workspace")?;
+            }
 
             // Mark as running — unless the person stopped it while it was
             // cloning, in which case the job is over and no model turn is
             // started for it.
             if !state.coder_manager.mark_running(&job_id).await {
-                end_job_as_stopped(&state, &job_id, &progress_tx).await;
+                end_job_as_stopped(&state, &job_id, &progress_tx, None).await;
                 return Ok(());
             }
             // From here the job has a jail to go back to, which is what makes it
@@ -998,15 +1186,17 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
                 &token,
                 &coauthor,
             );
-            crate::runner::exec_in_workspace(&base_url, &ws_id, "git_lab", &resume_cmd, None)
-                .await
-                .context("failed to reattach to the runner workspace")?;
+            if mode == CoderMode::Change {
+                crate::runner::exec_in_workspace(&base_url, &ws_id, "git_lab", &resume_cmd, None)
+                    .await
+                    .context("failed to reattach to the runner workspace")?;
+            }
 
             // Stopped again between the click and the agent starting: the job
             // stays stopped and no model turn is started for it, exactly as a
             // stop during the clone does on a launch.
             if cancel.is_cancelled() {
-                end_job_as_stopped(&state, &job_id, &progress_tx).await;
+                end_job_as_stopped(&state, &job_id, &progress_tx, None).await;
                 return Ok(());
             }
             ws_id
@@ -1061,6 +1251,8 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
             .config
             .context_window_tokens_for_active_model(&backend_routes.agent.id),
     );
+    let model_name = job_provider.model.clone().unwrap_or_default();
+    let provider = meter.wrap(provider, &job_provider.id, &model_name);
     // Which protocol the job's calls speak: the chosen (provider, model) pair's
     // own answer, not the server's active model's. The pair the form picked can
     // be one this server is not running, and a native model sent a text turn —
@@ -1114,6 +1306,9 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
 
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
 
+    // The person's Stop stops the agent; the agent stopping for a reason of its
+    // own is not the person's Stop.
+    let agent_stop = cancel.child_token();
     let mut builder = AgentBuilder::new()
         // A coder job is an agent like any other, so the user's skills switch
         // governs it too. Left unset it defaulted to `true`, which made the
@@ -1125,10 +1320,12 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
         // 11-12-2026): `auto`. Left unset it was `PermissionMode::Default`
         // (`chat`), which raises approval cards for its own edits — and a job
         // that runs unattended has nobody in front to answer them.
-        .permission_mode(crate::permission_mode_for_client_mode(
-            blazer_core::DEFAULT_SESSION_MODE,
-        ))
+        .permission_mode(crate::permission_mode_for_client_mode(match mode {
+            CoderMode::Change => blazer_core::DEFAULT_SESSION_MODE,
+            CoderMode::Look => "plan",
+        }))
         .main_provider(provider)
+        .spend_meter(Some(Arc::clone(&meter)))
         .context_window_tokens(job_provider.context_window_tokens)
         .session_store_dir(session_store_dir.clone())
         .workspace_dir(repo_dir.clone())
@@ -1141,7 +1338,7 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
         // Interactive controls: Stop (cancel token + host Cancel), clarifications
         // (injection channel, non-interrupting), and the agent asking the user
         // (ask tool + host UserInputResponse).
-        .cancel_token(cancel.clone())
+        .cancel_token(agent_stop.clone())
         .injection_receiver(injection_rx)
         .host_message_receiver(host_rx)
         .with_ask_user_tool_enabled(true)
@@ -1212,7 +1409,11 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
         .vision_supported_for_active_model()
     {
         builder = builder.image_analysis_runtime(blazer_core::tools::image::ImageAnalysisRuntime {
-            provider: Arc::clone(&backend_routes.vision.client),
+            provider: meter.wrap(
+                Arc::clone(&backend_routes.vision.client),
+                &backend_routes.vision.id,
+                backend_routes.vision.config.model_name.as_deref().unwrap_or_default(),
+            ),
             provider_label: backend_routes
                 .vision
                 .config
@@ -1221,7 +1422,13 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
         });
     }
 
-    if let Some(mgr) = state.mcp_manager.read().await.clone() {
+    // The connectors act with the person's accounts, GitHub among them: a job
+    // that only looks at a repository does not get them.
+    let connectors = match mode {
+        CoderMode::Change => state.mcp_manager.read().await.clone(),
+        CoderMode::Look => None,
+    };
+    if let Some(mgr) = connectors {
         builder = builder.mcp_executor(mgr.clone());
         builder =
             builder.with_hook(Arc::new(blazer_mcp::McpDetectionHook::already_told(mgr)));
@@ -1237,6 +1444,7 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
     // how this text kept promising a `workspace_exec` the coder had been given
     // `bash` instead of, and burning a turn on the difference (lote 166).
     let opening_turn = match &origin {
+        _ if mode == CoderMode::Look => look_context(&repo, &base_branch, &prompt, &repo_dir),
         JobOrigin::Fresh => autonomous_context(&repo, &agent_branch, &prompt, &repo_dir),
         JobOrigin::Resume { .. } => resume_context(&repo, &agent_branch, &prompt, &repo_dir),
     };
@@ -1297,6 +1505,10 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
     };
     let mut agent_done = false;
     let mut agent_report: Option<AgentReport> = None;
+    // What the agent said last, which is what it ends the job with.
+    let mut last_words: Option<String> = None;
+    let mut failure: Option<String> = None;
+    let mut saved_at = std::time::Instant::now();
     loop {
         let msg = if agent_done {
             // Everything the agent sent before finishing is already queued.
@@ -1357,10 +1569,31 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
             // the loop ends when the agent task reports it is done.
             blazer_core::AgentMessage::ResponseComplete { .. } => {
                 flush_think(&mut think_buf, &progress_tx);
+                if !text_buf.trim().is_empty() {
+                    last_words = Some(text_buf.trim().to_string());
+                }
                 flush_text(&mut text_buf, &progress_tx);
             }
+            // The job ends here, but not yet: walking away from the agent left
+            // it working, and spending, with nobody listening. It is told to
+            // stop, and the loop goes on until it has.
             blazer_core::AgentMessage::Error { message } => {
-                anyhow::bail!("{}", agent_error_text(&provider_label, &message));
+                if failure.is_none() && !cancel.is_cancelled() {
+                    failure = Some(agent_error_text(&provider_label, message));
+                }
+                agent_stop.cancel();
+            }
+            blazer_core::AgentMessage::LlmCallUsage { .. } => {
+                // So a restart loses half a minute of the count, not all of it.
+                if saved_at.elapsed() > std::time::Duration::from_secs(30) {
+                    saved_at = std::time::Instant::now();
+                    if let Some(job) = state.coder_manager.jobs.write().await.get_mut(&job_id) {
+                        job.spent = meter.spent();
+                    }
+                    if let Err(e) = state.coder_manager.persist_snapshot().await {
+                        warn!("failed to persist what coder job {job_id} has spent: {e}");
+                    }
+                }
             }
             // Design point 7 (2026-09-28): the coder used to drop these into
             // `_ => {}` entirely — a job that hit the compaction ladder just
@@ -1437,12 +1670,19 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
     flush_think(&mut think_buf, &progress_tx);
     flush_text(&mut text_buf, &progress_tx);
 
+    if !text_buf.trim().is_empty() {
+        last_words = Some(text_buf.trim().to_string());
+    }
+    // The agent is out. A sub-agent it left behind is not, until this: from
+    // here on nothing of this job spends, and what it spent is final.
+    meter.close().await;
+
     // Hard stop: the user pressed Stop. Leave the worktree on disk exactly as the
     // agent left it (changes preserved for a later resume/redirect) — do NOT
     // commit, push, or open a PR. Mirrors the TUI: stop in place, work is on "its
     // disk".
     if cancel.is_cancelled() {
-        end_job_as_stopped(&state, &job_id, &progress_tx).await;
+        end_job_as_stopped(&state, &job_id, &progress_tx, last_words).await;
         info!(
             "Coder job {} stopped by user; runner workspace {} left intact",
             job_id, ws_id
@@ -1454,13 +1694,26 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
     // because nothing ran: the job ends in `Error` with the reason instead of
     // going on to look for a PR the agent could not have opened
     // (2026-11-30, §4.1 step 7).
-    if let Some(AgentReport::Failed(message)) = agent_report {
+    let failure = failure.or(match agent_report {
+        Some(AgentReport::Failed(message)) => Some(message),
+        _ => None,
+    });
+    if let Some(stop) = meter.reached().filter(|_| failure.is_some()) {
+        let status = CoderJobStatus::Budget { reason: stop.to_string() };
+        state.coder_manager.finish(&job_id, status, last_words).await;
+        let _ = progress_tx.send(format!("[notice] {stop}"));
+        return Ok(());
+    }
+    if let Some(message) = failure {
         warn!("Coder job {} failed: {message}", job_id);
-        record_agent_failure(&state.coder_manager, &job_id, &message).await;
-        if let Err(e) = state.coder_manager.persist_snapshot().await {
-            warn!("failed to persist coder job {} error state: {e}", job_id);
-        }
+        let status = CoderJobStatus::Error { message: message.clone(), code: None };
+        state.coder_manager.finish(&job_id, status, last_words).await;
         let _ = progress_tx.send(format!("[ERROR] {message}"));
+        return Ok(());
+    }
+    if mode == CoderMode::Look {
+        let status = CoderJobStatus::Done { pr_url: None };
+        state.coder_manager.finish(&job_id, status, last_words).await;
         return Ok(());
     }
 
@@ -1510,19 +1763,8 @@ async fn run_coder_job_pipeline(state: Arc<AppState>, args: PipelineArgs) -> Res
         None
     };
 
-    {
-        let mut w = state.coder_manager.jobs.write().await;
-        if let Some(j) = w.get_mut(&job_id) {
-            j.status = CoderJobStatus::Done {
-                pr_url: pr_url.clone(),
-            };
-            j.progress_tx = None;
-            j.pending_question = None;
-        }
-    }
-    if let Err(e) = state.coder_manager.persist_snapshot().await {
-        warn!("failed to persist coder job {} done state: {e}", job_id);
-    }
+    let status = CoderJobStatus::Done { pr_url: pr_url.clone() };
+    state.coder_manager.finish(&job_id, status, last_words).await;
     if let Some(url) = &pr_url {
         let _ = progress_tx.send(format!("[pr] {url}"));
     } else {
@@ -1545,31 +1787,6 @@ enum AgentReport {
     Failed(String),
 }
 
-/// The job's terminal state when the agent task reports a failure: `Error`
-/// with the reason, the feed released, and nothing left to wait on.
-///
-/// Returns whether there was a job to record it on.
-async fn record_agent_failure(manager: &CoderManager, job_id: &str, message: &str) -> bool {
-    let mut jobs = manager.jobs.write().await;
-    match jobs.get_mut(job_id) {
-        Some(job) => {
-            job.status = CoderJobStatus::Error {
-                message: message.to_string(),
-                // The agent's own failure: a diagnostic, not copy the server
-                // worded, so it is shown as it came.
-                code: None,
-            };
-            // A job that failed is not waiting for an answer any more.
-            job.pending_question = None;
-            // Let the broadcast channel close: the WS forwarder only flips the
-            // tab out of "running" on RecvError::Closed.
-            job.progress_tx = None;
-            true
-        }
-        None => false,
-    }
-}
-
 /// The person pressed Stop: the job is over, and its worktree stays on disk
 /// exactly as the agent left it (no commit, no push, no PR) — ready for a later
 /// resume or redirect, like the TUI's stop in place.
@@ -1580,19 +1797,9 @@ async fn end_job_as_stopped(
     state: &AppState,
     job_id: &str,
     progress_tx: &broadcast::Sender<String>,
+    report: Option<String>,
 ) {
-    {
-        let mut w = state.coder_manager.jobs.write().await;
-        if let Some(j) = w.get_mut(job_id) {
-            j.status = CoderJobStatus::Cancelled;
-            j.progress_tx = None;
-            // A job that is no longer running waits for nothing.
-            j.pending_question = None;
-        }
-    }
-    if let Err(e) = state.coder_manager.persist_snapshot().await {
-        warn!("failed to persist coder job {job_id} cancelled state: {e}");
-    }
+    state.coder_manager.finish(job_id, CoderJobStatus::Cancelled, report).await;
     let _ = progress_tx.send(stopped_progress_line());
 }
 
@@ -1684,6 +1891,18 @@ fn autonomous_context(repo: &str, branch: &str, prompt: &str, repo_dir: &std::pa
     )
 }
 
+/// The opening turn of a job that only looks. That it cannot write is settled
+/// elsewhere (no credential, `plan` mode); this only saves it from trying.
+fn look_context(repo: &str, branch: &str, prompt: &str, repo_dir: &std::path::Path) -> String {
+    format!(
+        "You are looking at the GitHub repository {repo}, branch {branch}, cloned at {}. \
+         Read what you need and answer the task below. This job is read-only: do not change files, \
+         commit, push or open a PR. Your last message is the whole answer the requester gets, so \
+         make it complete on its own.\n\nTask:\n{prompt}",
+        repo_dir.display()
+    )
+}
+
 /// The turn a STOPPED job starts from when it is resumed (lote 193).
 ///
 /// It says the one thing the conversation cannot: this is the same job going on,
@@ -1767,6 +1986,14 @@ mod tests {
             provider_id: None,
             model: None,
             account: None,
+            mode: Default::default(),
+            origin: None,
+            request: None,
+            max_cost: None,
+            max_steps: None,
+            spent: Default::default(),
+            report: None,
+            meter: None,
             progress_tx: Some(tx),
             cancel: None,
             injection_tx: None,
@@ -2176,6 +2403,95 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("Cancel"));
     }
 
+    /// Asked to stop, a job says `Stopping`; only its pipeline says it stopped.
+    /// Deleting or resuming it in between would find an agent still at work.
+    #[tokio::test]
+    async fn a_job_is_stopped_when_its_agent_is_and_not_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("coder_jobs").join("index.json");
+        let manager = CoderManager::new(store.clone());
+        let mut job = sample_job(broadcast::channel(8).0);
+        job.workspace_id = Some("ws-1".into());
+        job.meter = Some(SpendMeter::new(
+            SpendLimits::default(),
+            Spent { cost_usd: 0.25, calls: 3, unpriced_calls: 0 },
+        ));
+        manager.jobs.write().await.insert("job-1".into(), job);
+
+        assert!(!manager.stop_job("otro").await);
+        assert!(manager.stop_job("job-1").await);
+        assert_eq!(manager.jobs.read().await["job-1"].status, CoderJobStatus::Stopping);
+        assert!(!manager.mark_running("job-1").await, "a clone that ends late does not revive it");
+        assert!(manager.delete_job("job-1").await.is_err());
+        assert!(manager.start_resume("job-1").await.is_none());
+
+        // A server that goes down here comes back with the job stopped.
+        let after = CoderManager::new(store);
+        assert_eq!(after.jobs.read().await["job-1"].status, CoderJobStatus::Cancelled);
+
+        manager.finish("job-1", CoderJobStatus::Cancelled, Some("a medias".into())).await;
+        assert!(manager.stop_job("job-1").await, "twice is not an error");
+        {
+            let jobs = manager.jobs.read().await;
+            let job = &jobs["job-1"];
+            assert_eq!(job.status, CoderJobStatus::Cancelled, "and it does not go back");
+            assert_eq!((job.spent.cost_usd, job.spent.calls), (0.25, 3));
+            assert_eq!(job.report.as_deref(), Some("a medias"));
+        }
+        let resumed = manager.start_resume("job-1").await.expect("now it can go on");
+        assert_eq!(resumed.meter.spent().calls, 3, "from what it had spent");
+    }
+
+    fn launch_request(id: &str, body: &str) -> LaunchRequest {
+        LaunchRequest {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            repo: "o/r".into(),
+            base_branch: "main".into(),
+            task: body.into(),
+            prompt: body.into(),
+            token: "t".into(),
+            project: None,
+            provider_override: None,
+            account: None,
+            mode: CoderMode::Look,
+            origin: None,
+            request: Some(ServiceRequest {
+                caller: "key:k1".into(),
+                request_id: id.into(),
+                body: serde_json::json!(body),
+            }),
+            limits: SpendLimits::default(),
+        }
+    }
+
+    /// A service that did not hear the answer asks again, and sometimes twice at
+    /// once: one job.
+    #[tokio::test]
+    async fn a_repeated_request_finds_its_job_and_a_different_one_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(crate::project_root_tests::test_state_with_worktrees_dir(dir.path()));
+        let all = futures::future::join_all((0..5).map(|_| {
+            launch_coder_job(Arc::clone(&state), launch_request("caso-1", "mira"))
+        }))
+        .await;
+        let (mut started, mut found) = (Vec::new(), Vec::new());
+        for launched in all {
+            match launched.expect("none fails") {
+                Launched::Started(id, _) => started.push(id),
+                Launched::Already(id) => found.push(id),
+                Launched::Conflict => panic!("it is the same request"),
+            }
+        }
+        assert_eq!((started.len(), found.len()), (1, 4));
+        assert!(found.iter().all(|id| *id == started[0]));
+
+        let other = launch_coder_job(Arc::clone(&state), launch_request("caso-1", "otra")).await;
+        assert!(matches!(other, Ok(Launched::Conflict)));
+        let next = launch_coder_job(Arc::clone(&state), launch_request("caso-2", "mira")).await;
+        assert!(matches!(next, Ok(Launched::Started(..))));
+        assert_eq!(state.coder_manager.jobs.read().await.len(), 2);
+    }
+
     /// 2026-11-30, §4.1 step 7: an agent that never got built — or whose loop
     /// fell over — only reached the server log, and the pipeline went on to
     /// look for a PR an agent that never ran could not have opened. The job
@@ -2193,11 +2509,8 @@ mod tests {
             .insert("job-1".into(), sample_job(tx.clone()));
         drop(tx); // the job's own sender is the last one
 
-        let recorded =
-            record_agent_failure(&manager, "job-1", "Failed to build agent: no main provider")
-                .await;
-
-        assert!(recorded, "there was a job to record it on");
+        let message = "Failed to build agent: no main provider".to_string();
+        manager.finish("job-1", CoderJobStatus::Error { message, code: None }, None).await;
         let jobs = manager.jobs.read().await;
         let job = jobs.get("job-1").expect("the job is kept");
         match &job.status {

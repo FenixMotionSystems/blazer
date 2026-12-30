@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { coderJobFromApi, coderJobsFromApi } from './coderJobs';
+import { coderJobFromApi, coderJobsFromApi, coderSpendText, isLiveCoderStatus } from './coderJobs';
 
 const running = { id: 'job-1', session_id: 's1', status: { type: 'running' }, agentMessages: ['hola'] };
 
@@ -43,6 +43,24 @@ describe('coder jobs as the API sends them', () => {
     expect(errored.agentMessages).toEqual(['a']);
     expect(coderJobFromApi({ id: 'j', status: 'cancelled' }).status).toBe('cancelled');
     expect(coderJobFromApi({ id: 'j', status: { type: 'cloning' } }).status).toBe('cloning');
+  });
+
+  test('a job that is stopping is still alive, and one at its limit is not', () => {
+    const stopping = coderJobFromApi({ id: 'j', status: { type: 'stopping' } }).status;
+    expect(stopping).toBe('stopping');
+    expect(isLiveCoderStatus(stopping)).toBe(true);
+    const budget = coderJobFromApi({ id: 'j', status: { type: 'budget', reason: 'limit' } }).status;
+    expect(budget).toEqual({ type: 'budget', reason: 'limit' });
+    expect(isLiveCoderStatus(budget)).toBe(false);
+  });
+
+  test('the spend says when it is a minimum and when nobody knows', () => {
+    const usd = (n: number) => `$${n}`;
+    const spent = (calls: number, unpriced_calls: number) => ({ cost_usd: 0.2, calls, unpriced_calls });
+    expect(coderSpendText({ spent: spent(3, 0), max_cost: 1 }, usd)).toBe('$0.2 / $1');
+    expect(coderSpendText({ spent: spent(3, 1) }, usd)).toBe('≥ $0.2');
+    expect(coderSpendText({ spent: spent(2, 2) }, usd)).toBeNull();
+    expect(coderSpendText({}, usd)).toBeNull();
   });
 
   test('a body that is not a job list is no jobs, not a crash', () => {
