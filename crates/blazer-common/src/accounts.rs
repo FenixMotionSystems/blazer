@@ -16,6 +16,8 @@ use rand_core::OsRng as ArgonRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::key_uses::KeyUses;
+
 /// How long a login JWT stays valid (Jellyfin-style persistent-ish login).
 pub const JWT_TTL_SECONDS: i64 = 7 * 24 * 60 * 60;
 
@@ -74,6 +76,9 @@ pub struct AccountStore {
     /// keys to everything.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub service_keys: Vec<ServiceKeyRecord>,
+    /// When each key was last used. Kept in its own file.
+    #[serde(skip)]
+    pub uses: KeyUses,
 }
 
 /// A key that launches Coder jobs on some repositories, and does nothing else.
@@ -186,7 +191,7 @@ pub fn default_accounts_path() -> Option<PathBuf> {
 
 impl AccountStore {
     pub fn load_from_path(path: &Path) -> Result<Self> {
-        let mut store = match std::fs::read_to_string(path) {
+        let mut store: Self = match std::fs::read_to_string(path) {
             Ok(content) => serde_json::from_str(&content)
                 .with_context(|| format!("parsing accounts store {}", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
@@ -195,6 +200,7 @@ impl AccountStore {
         // The revoked list lives on disk so a restart does not resurrect a
         // session; the records that no longer matter go on the way in.
         store.prune_revoked();
+        store.uses = KeyUses::beside(path);
         Ok(store)
     }
 
@@ -449,7 +455,8 @@ impl AccountStore {
         // 2. API key (constant-ish: hash then compare)
         let hash = sha256_hex(token);
         for account in &self.accounts {
-            if account.api_keys.iter().any(|k| k.hash == hash) {
+            if let Some(key) = account.api_keys.iter().find(|k| k.hash == hash) {
+                self.uses.mark(&key.id);
                 return Some(Authenticated {
                     username: account.username.clone(),
                     role: account.role.clone(),
@@ -466,6 +473,7 @@ impl AccountStore {
         let found = self.service_keys.iter().find(|record| record.key.hash == hash)?;
         // The key lives as long as the account it spends from.
         self.accounts.iter().find(|account| account.username == found.username)?;
+        self.uses.mark(&found.key.id);
         Some(ServiceKey {
             id: found.key.id.clone(),
             username: found.username.clone(),
@@ -628,7 +636,9 @@ mod tests {
         store.create_admin("ana", "password-1").unwrap();
         let raw = store.add_service_key("ana", "correo", vec!["o/r".into(), "org/*".into()]).unwrap();
         assert!(store.authenticate(&raw).is_none(), "it opens no door of a person");
+        assert_eq!(store.uses.last(&store.service_keys[0].key.id), None, "a refusal is not a use");
         let key = store.authenticate_service(&raw).expect("and it opens its own");
+        assert!(store.uses.last(&key.id).is_some());
         assert_eq!((key.username.as_str(), key.label.as_str()), ("ana", "correo"));
         assert!(key.allows("o/r") && key.allows("Org/x"));
         assert!(!key.allows("o/r2") && !key.allows("organization/x"));
@@ -654,6 +664,7 @@ mod tests {
         // The raw key authenticates.
         let auth = store.authenticate(&raw).expect("api key authenticates");
         assert_eq!(auth.username, "admin");
+        assert!(store.uses.last(&store.accounts[0].api_keys[0].id).is_some(), "and its use is noted");
         // A different string does not.
         assert!(store.authenticate("blazer_bogus").is_none());
         // Revoke → no longer authenticates.

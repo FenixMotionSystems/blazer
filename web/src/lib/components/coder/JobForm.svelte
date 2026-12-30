@@ -307,10 +307,7 @@
       {/if}
     </div>
     <div class="field">
-      <label class="flabel">
-        {copy.baseBranch}
-        <span class="flabel-hint">{copy.baseBranchHint}</span>
-      </label>
+      <label class="flabel">{copy.baseBranch}</label>
       {#if app.githubBranches.length > 0}
         <Dropdown
           options={app.githubBranches.map(b => ({ value: b, label: b }))}
@@ -320,6 +317,9 @@
       {:else}
         <input class="finput" bind:value={branch} placeholder="main" />
       {/if}
+      <!-- Under the field: beside the label it wraps, and pushes this field
+           below the one next to it. -->
+      <span class="flabel-hint">{copy.baseBranchHint}</span>
     </div>
   </div>
 
@@ -461,7 +461,7 @@
 .flabel { font-size: 11.5px; color: var(--text-2); font-weight: 500; }
 .flabel-hint { color: var(--text-3); font-weight: 400; font-family: var(--font-mono); font-size: 11px; }
 .finput {
-  background: var(--surface); border: 1px solid var(--border-2);
+  min-height: var(--ctl-h); background: var(--bg); border: 1px solid var(--border-2);
   color: var(--text); padding: 8px 11px; border-radius: var(--r-sm);
   font-size: 13px; font-family: inherit; outline: none; transition: border-color 0.15s;
   appearance: none;

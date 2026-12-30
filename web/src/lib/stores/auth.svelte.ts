@@ -271,6 +271,8 @@ export interface ApiKeyInfo {
   id: string;
   label: string;
   createdAt: string;
+  /** `null` when no use of it is known; absent from a server that keeps no note. */
+  lastUsedAt?: string | null;
   /** Present on a service key: the only repositories it launches jobs on. */
   repos?: string[];
 }
@@ -301,13 +303,14 @@ export async function changePassword(
   });
 }
 
-export async function listApiKeys(): Promise<ApiKeyInfo[]> {
+/** The keys, and since when the server writes down their uses. */
+export async function listApiKeys(): Promise<{ keys: ApiKeyInfo[]; usesSince?: string }> {
   const base = serverBase();
-  if (!base) return [];
+  if (!base) return { keys: [] };
   const res = await serverFetch(`${base}/api/auth/api-keys`, { signal: AbortSignal.timeout(8000) });
   if (!res.ok) throw new Error(await errorText(res));
-  const body = (await res.json()) as { keys?: ApiKeyInfo[] };
-  return body.keys ?? [];
+  const body = (await res.json()) as { keys?: ApiKeyInfo[]; usesSince?: string };
+  return { keys: body.keys ?? [], usesSince: body.usesSince };
 }
 
 /** Create a key; the raw secret is returned ONCE and must be copied now. */

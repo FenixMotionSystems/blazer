@@ -1,7 +1,9 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
   import { copyText } from '$lib/clipboard';
-  import { app } from '$lib/stores/app.svelte';
+  import { app, fetchGithubAccounts, fetchGithubRepos } from '$lib/stores/app.svelte';
+  import Dropdown from '$lib/components/ui/Dropdown.svelte';
+  import { keyRepoOptions, lastUseOf } from '$lib/apiKeys';
   import {
     auth,
     createApiKey,
@@ -15,7 +17,15 @@
   const copy = $derived(copyFor(app.locale));
 
   let keys = $state<ApiKeyInfo[]>([]);
-  let newRepos = $state('');
+  let usesSince = $state<string | undefined>(undefined);
+  // What the new key opens. Said by the person, not guessed from an empty box.
+  let scope = $state<'account' | 'coder'>('account');
+  let newRepos = $state<string[]>([]);
+  // Only for a server with no GitHub account to list repositories from.
+  let typedRepos = $state('');
+  const reposToSend = $derived(
+    scope === 'account' ? [] : [...newRepos, ...typedRepos.split(/[\s,]+/).filter(Boolean)],
+  );
   let loading = $state(false);
   let error = $state('');
   let newLabel = $state('');
@@ -68,11 +78,34 @@
     void loadMe();
   });
 
+  // The list is asked for once, when it is first needed.
+  let askedAccounts = false;
+  let askedRepos = false;
+  $effect(() => {
+    if (scope !== 'coder' || app.githubRepos.length > 0) return;
+    const login = app.githubAccounts[0]?.login;
+    if (login) {
+      if (askedRepos) return;
+      askedRepos = true;
+      fetchGithubRepos(login);
+    } else if (!askedAccounts) {
+      askedAccounts = true;
+      fetchGithubAccounts();
+    }
+  });
+
+  function lastUse(key: ApiKeyInfo): string {
+    const use = lastUseOf(key, usesSince);
+    if (!use) return '';
+    const text = use.used ? copy.apiKeyLastUsed : copy.apiKeyUnused;
+    return text.replace('{date}', new Date(use.at).toLocaleString());
+  }
+
   async function refresh() {
     loading = true;
     error = '';
     try {
-      keys = await listApiKeys();
+      ({ keys, usesSince } = await listApiKeys());
     } catch (e) {
       error = (e as Error).message;
     } finally {
@@ -87,14 +120,16 @@
   });
 
   async function create() {
-    if (creating) return;
+    if (creating || (scope === 'coder' && reposToSend.length === 0)) return;
     creating = true;
     error = '';
     copied = false;
     try {
-      freshKey = await createApiKey(newLabel, newRepos.split(/[\s,]+/).filter(Boolean));
+      freshKey = await createApiKey(newLabel, reposToSend);
       newLabel = '';
-      newRepos = '';
+      newRepos = [];
+      typedRepos = '';
+      scope = 'account';
       await refresh();
     } catch (e) {
       error = (e as Error).message;
@@ -199,28 +234,65 @@
           bind:value={newLabel}
           placeholder={copy.apiKeyLabelExample}
         />
-        <button class="test-btn" type="button" onclick={create} disabled={creating}>
+        <button class="test-btn" type="button" onclick={create} disabled={creating || (scope === 'coder' && reposToSend.length === 0)}>
           {creating ? "…" : copy.createKey}
         </button>
       </div>
     </div>
 
     <div class="field">
-      <label class="flabel" for="key-repos">{copy.apiKeyRepos}</label>
-      <input
-        id="key-repos"
-        name="api-key-repos"
-        class="finput"
-        autocomplete="off"
-        data-1p-ignore="true"
-        data-lpignore="true"
-        data-bwignore="true"
-        data-protonpass-ignore="true"
-        bind:value={newRepos}
-        placeholder={copy.apiKeyReposExample}
+      <span class="flabel">{copy.apiKeyScope}</span>
+      <Dropdown
+        options={[
+          { value: 'account', label: copy.apiKeyScopeAccount },
+          { value: 'coder', label: copy.apiKeyScopeCoder },
+        ]}
+        value={scope}
+        onchange={(v) => (scope = v === 'coder' ? 'coder' : 'account')}
       />
-      <div class="hint-box">{copy.apiKeyReposHint}</div>
+      <div class="hint-box">{scope === 'coder' ? copy.apiKeyScopeCoderHint : copy.apiKeyScopeAccountHint}</div>
     </div>
+
+    {#if scope === 'coder'}
+      <div class="field">
+        {#if newRepos.length > 0}
+          <div class="picked">
+            {#each newRepos as repo (repo)}
+              <span class="repo">
+                {repo.endsWith('/*') ? copy.apiKeyAllOf.replace('{owner}', repo.slice(0, -2)) : repo}
+                <button
+                  type="button"
+                  aria-label={copy.apiKeyRemoveRepo.replace('{repo}', repo)}
+                  onclick={() => (newRepos = newRepos.filter((other) => other !== repo))}
+                >×</button>
+              </span>
+            {/each}
+          </div>
+        {/if}
+        {#if app.githubRepos.length > 0}
+          <Dropdown
+            options={keyRepoOptions(app.githubRepos, newRepos, copy.apiKeyAllOf)}
+            value=""
+            placeholder={copy.apiKeyAddRepo}
+            onchange={(repo) => (newRepos = [...newRepos, repo])}
+          />
+        {:else}
+          <label class="flabel" for="key-repos">{copy.apiKeyRepos}</label>
+          <input
+            id="key-repos"
+            name="api-key-repos"
+            class="finput"
+            autocomplete="off"
+            data-1p-ignore="true"
+            data-lpignore="true"
+            data-bwignore="true"
+            data-protonpass-ignore="true"
+            bind:value={typedRepos}
+            placeholder={copy.apiKeyReposExample}
+          />
+        {/if}
+      </div>
+    {/if}
 
     {#if error}
       <div class="conn-status s-err">{error}</div>
@@ -237,6 +309,9 @@
             <div>
               <div class="prov-name">{k.label}</div>
               <div class="prov-endpoint">{copy.created}: {new Date(k.createdAt).toLocaleString()}</div>
+              {#if lastUse(k)}
+                <div class="prov-endpoint">{lastUse(k)}</div>
+              {/if}
               {#if k.repos}
                 <div class="prov-endpoint">{copy.apiKeyServiceOnly} {k.repos.join(', ')}</div>
               {/if}
@@ -279,6 +354,19 @@
     color: var(--text-2);
     border: 1px solid var(--border-2);
   }
+
+  .picked { display: flex; flex-wrap: wrap; gap: 6px; }
+  .repo {
+    display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+    padding: 4px 6px 4px 10px; font-size: 12px; color: var(--text);
+    background: var(--surface-2); border: 1px solid var(--border-2); border-radius: var(--r-sm);
+    overflow-wrap: anywhere;
+  }
+  .repo button {
+    background: none; border: none; color: var(--text-3); cursor: pointer;
+    font: inherit; line-height: 1; padding: 2px 4px;
+  }
+  .repo button:hover { color: var(--text); }
 
   .fresh {
     display: flex; flex-direction: column; gap: 8px;

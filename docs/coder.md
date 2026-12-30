@@ -47,8 +47,8 @@ agent's last words), `pr_url`, `cost_usd` (`null` when nobody knows),
 `POST /api/coder/jobs/{id}/cancel` asks it to stop; it is `stopped`, and no
 longer spends, only when `state` says so.
 
-**Give a program a key of its own.** Settings → API keys: with **Repositories**
-filled in (`owner/name` or `owner/*`), the key launches jobs on those
+**Give a program a key of its own.** Settings → API keys, **Only launch Coder
+jobs**, and pick the repositories: the key launches jobs on those
 repositories, reads and cancels its own jobs, and nothing else on the server.
 With such a key, `max_cost` and `max_steps` are required. The list says which
 repositories it may ask for; a `change` job still works with the GitHub account

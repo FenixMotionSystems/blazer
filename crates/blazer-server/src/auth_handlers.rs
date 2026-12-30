@@ -353,7 +353,14 @@ pub(crate) async fn list_api_keys_handler(
         .map(|a| {
             a.api_keys
                 .iter()
-                .map(|k| serde_json::json!({ "id": k.id, "label": k.label, "createdAt": k.created_at }))
+                .map(|k| {
+                    serde_json::json!({
+                        "id": k.id,
+                        "label": k.label,
+                        "createdAt": k.created_at,
+                        "lastUsedAt": store.uses.last(&k.id),
+                    })
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -362,12 +369,13 @@ pub(crate) async fn list_api_keys_handler(
             "id": record.key.id,
             "label": record.key.label,
             "createdAt": record.key.created_at,
+            "lastUsedAt": store.uses.last(&record.key.id),
             "repos": record.repos,
         })
     }));
     (
         StatusCode::OK,
-        axum::Json(serde_json::json!({ "keys": keys })),
+        axum::Json(serde_json::json!({ "keys": keys, "usesSince": store.uses.since() })),
     )
 }
 
@@ -397,6 +405,7 @@ pub(crate) async fn delete_api_key_handler(
                 );
             }
             *store = candidate;
+            store.uses.forget(&id);
             (
                 StatusCode::OK,
                 axum::Json(serde_json::json!({ "deleted": id })),

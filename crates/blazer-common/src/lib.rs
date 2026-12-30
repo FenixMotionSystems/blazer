@@ -41,6 +41,7 @@ pub mod file_stamp;
 pub mod fake_llama;
 pub mod generation;
 pub mod image_limits;
+pub mod key_uses;
 pub mod ledger;
 pub mod ledger_upload;
 pub mod llm;
