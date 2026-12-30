@@ -59,6 +59,7 @@ pub mod protocol;
 pub mod provider_error;
 pub mod provider_options;
 pub mod providers_store;
+pub mod public_net;
 pub mod reasoning;
 pub mod redact;
 pub mod remote_session;

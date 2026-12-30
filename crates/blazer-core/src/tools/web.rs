@@ -1,5 +1,4 @@
 use serde_json::Value;
-use std::net::IpAddr;
 
 use futures::future::BoxFuture;
 
@@ -27,26 +26,6 @@ const BROWSER_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 const HONEST_UA: &str = "Blazer/0.1";
 
-/// Returns `true` for IPs that must be blocked in SSRF-protected mode:
-/// loopback, private (RFC 1918 + ULA), link-local, and unspecified.
-fn is_blocked_host_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()           // 127.0.0.0/8
-                || v4.is_private()     // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
-                || v4.is_link_local()  // 169.254.0.0/16
-                || v4.is_unspecified() // 0.0.0.0
-        }
-        IpAddr::V6(v6) => {
-            v6.to_ipv4_mapped().is_some_and(|v4| is_blocked_host_ip(IpAddr::V4(v4)))
-                || v6.is_loopback()           // ::1
-                || v6.is_unicast_link_local()  // fe80::/10
-                || v6.is_unspecified() // ::
-                || v6.is_unique_local() // fc00::/7 (ULA)
-        }
-    }
-}
-
 /// The guard's switch. On unless an operator says `BLAZER_BLOCK_PRIVATE_FETCH=0`
 /// (or `false`) on purpose: a fetch that can reach loopback, the LAN or the
 /// cloud metadata service is an SSRF hole, and a missing variable must not be
@@ -60,41 +39,6 @@ fn ssrf_blocking_from(raw: Option<&str>) -> bool {
 
 fn ssrf_protection_enabled() -> bool {
     ssrf_blocking_from(std::env::var("BLAZER_BLOCK_PRIVATE_FETCH").ok().as_deref())
-}
-
-/// Check whether a URL targets a blocked host (SSRF guard).
-/// Active by default; `BLAZER_BLOCK_PRIVATE_FETCH=0` turns it off.
-fn check_ssrf(url: &reqwest::Url) -> anyhow::Result<()> {
-    check_ssrf_with(url, ssrf_protection_enabled())
-}
-
-fn check_ssrf_with(url: &reqwest::Url, blocking: bool) -> anyhow::Result<()> {
-    if blocking {
-        let host = url
-            .host_str()
-            .ok_or_else(|| anyhow::anyhow!("URL has no host"))?;
-        // Fast-path: reject obvious loopback hostnames
-        if host == "localhost" || host == "0.0.0.0" || host == "[::1]" || host == "::1" {
-            return Err(anyhow::anyhow!(
-                "SSRF blocked: '{}' resolves to a private/loopback address",
-                host
-            ));
-        }
-        use std::net::ToSocketAddrs;
-        let addrs = format!("{}:0", host)
-            .to_socket_addrs()
-            .map_err(|e| anyhow::anyhow!("DNS resolution failed for '{}': {}", host, e))?;
-        for addr in addrs {
-            if is_blocked_host_ip(addr.ip()) {
-                return Err(anyhow::anyhow!(
-                    "SSRF blocked: '{}' resolves to {} which is a private/loopback/link-local address",
-                    host,
-                    addr.ip()
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 // Removed from this history: it came from another project and was rewritten later.
@@ -1571,7 +1515,9 @@ pub fn parse_fetch_urls(args: &Value) -> anyhow::Result<Vec<reqwest::Url>> {
     raw.into_iter()
         .map(|url| {
             let parsed = parse_outbound_url(url)?;
-            check_ssrf(&parsed)?;
+            if ssrf_protection_enabled() {
+                blazer_common::public_net::check_literal(&parsed)?;
+            }
             Ok(parsed)
         })
         .collect()
@@ -1618,20 +1564,14 @@ pub async fn fetch_page(
         .unwrap_or(DEFAULT_TIMEOUT_MS)
         .clamp(1_000, MAX_TIMEOUT_MS);
 
-    let mut builder =
-        reqwest::Client::builder().timeout(std::time::Duration::from_millis(timeout_ms));
-    if ssrf_protection_enabled() {
-        // reqwest follows redirects by default. Check every destination before
-        // following it; otherwise a public URL can redirect into the Docker
-        // network despite the initial URL passing check_ssrf.
-        builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5 || check_ssrf(attempt.url()).is_err() {
-                attempt.stop()
-            } else {
-                attempt.follow()
-            }
-        }));
+    // Whatever the name led to when it was written down, the connection goes
+    // to a public address or to none (see `public_net`).
+    let builder = if ssrf_protection_enabled() {
+        blazer_common::public_net::client_builder()
+    } else {
+        reqwest::Client::builder()
     }
+    .timeout(std::time::Duration::from_millis(timeout_ms));
     let client = builder.build()?;
 
     let initial = send_fetch_request(&client, url, format, BROWSER_UA).await?;
@@ -2074,6 +2014,13 @@ pub async fn web_fetch(
     // where there is no browser the surface says so instead of quietly returning
     // the empty shell the model asked to avoid.
     if wants_render(args) {
+        if ssrf_protection_enabled() {
+            for url in &urls {
+                let port = url.port_or_known_default().unwrap_or(443);
+                blazer_common::public_net::resolve_public(url.host_str().unwrap_or_default(), port)
+                    .await?;
+            }
+        }
         let targets: Vec<String> = urls.iter().map(|url| url.to_string()).collect();
         let pages = super::browser::render_pages(&targets).await?;
         return Ok(pages
@@ -2275,62 +2222,6 @@ mod tests {
         assert_eq!(extract_title(html).as_deref(), Some("Hola Mundo"));
     }
 
-    #[test]
-    fn blocked_ip_loopback_v4() {
-        assert!(is_blocked_host_ip("127.0.0.1".parse().unwrap()));
-        assert!(is_blocked_host_ip("127.0.0.2".parse().unwrap()));
-    }
-
-    #[test]
-    fn blocked_ip_private_v4() {
-        assert!(is_blocked_host_ip("10.0.0.1".parse().unwrap()));
-        assert!(is_blocked_host_ip("172.16.0.1".parse().unwrap()));
-        assert!(is_blocked_host_ip("192.168.1.1".parse().unwrap()));
-    }
-
-    #[test]
-    fn blocked_ip_link_local_v4() {
-        assert!(is_blocked_host_ip("169.254.169.254".parse().unwrap()));
-        assert!(is_blocked_host_ip("169.254.0.1".parse().unwrap()));
-    }
-
-    #[test]
-    fn blocked_ip_unspecified_v4() {
-        assert!(is_blocked_host_ip("0.0.0.0".parse().unwrap()));
-    }
-
-    #[test]
-    fn blocked_ip_loopback_v6() {
-        assert!(is_blocked_host_ip("::1".parse().unwrap()));
-    }
-
-    #[test]
-    fn blocked_ip_ula_v6() {
-        assert!(is_blocked_host_ip("fd00::1".parse().unwrap()));
-    }
-
-    #[test]
-    fn blocked_ipv4_mapped_ipv6_cannot_hide_a_private_address() {
-        assert!(is_blocked_host_ip("::ffff:127.0.0.1".parse().unwrap()));
-        assert!(is_blocked_host_ip(
-            "::ffff:169.254.169.254".parse().unwrap()
-        ));
-        assert!(is_blocked_host_ip("::ffff:10.0.0.1".parse().unwrap()));
-        assert!(!is_blocked_host_ip("::ffff:8.8.8.8".parse().unwrap()));
-    }
-
-    #[test]
-    fn allowed_ip_public() {
-        assert!(!is_blocked_host_ip("8.8.8.8".parse().unwrap()));
-        assert!(!is_blocked_host_ip("1.1.1.1".parse().unwrap()));
-        assert!(!is_blocked_host_ip("93.184.216.34".parse().unwrap()));
-    }
-
-    #[test]
-    fn allowed_ip_public_v6() {
-        assert!(!is_blocked_host_ip("2606:4700:4700::1111".parse().unwrap()));
-    }
-
     /// El bloqueo de direcciones internas viene ENCENDIDO: sin variable, o con
     /// cualquier valor que no sea un «no» explícito, `web_fetch` se niega a
     /// tocar loopback, rangos privados ni el servicio de metadatos. Apagarlo
@@ -2350,21 +2241,11 @@ mod tests {
     }
 
     #[test]
-    fn the_guard_refuses_internal_hosts_by_default() {
-        let blocking = ssrf_blocking_from(None);
-        let loopback = reqwest::Url::parse("http://127.0.0.1:8080/x").unwrap();
-        let private = reqwest::Url::parse("http://10.1.2.3/").unwrap();
-        let metadata = reqwest::Url::parse("http://169.254.169.254/latest/meta-data").unwrap();
-        for url in [&loopback, &private, &metadata] {
-            let error = check_ssrf_with(url, blocking)
-                .expect_err("an internal address must be refused by default");
+    fn a_url_written_as_an_internal_address_is_refused_up_front() {
+        for url in ["http://127.0.0.1:8080/x", "http://10.1.2.3/", "http://169.254.169.254/"] {
+            let error = parse_fetch_urls(&serde_json::json!({ "url": url })).unwrap_err();
             assert!(error.to_string().contains("SSRF blocked"), "{url}: {error}");
         }
-        // Por nombre también, antes de resolver.
-        let named = reqwest::Url::parse("http://localhost/admin").unwrap();
-        assert!(check_ssrf_with(&named, blocking).is_err());
-        // Apagado a propósito: pasa.
-        assert!(check_ssrf_with(&loopback, false).is_ok());
     }
 
     #[test]
