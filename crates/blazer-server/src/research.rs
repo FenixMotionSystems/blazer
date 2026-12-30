@@ -1561,7 +1561,7 @@ mod tests {
         // Verbatim shape of `render_search_output`.
         let output = "# WebSearch\n- Provider: exa\n- Query: mega-fit alternatives\n\n\
                       1. Mega-Fit Power Connectors\n   URL: https://molex.com/mega-fit\n   \
-                      Published: 2024-01-01\n   Rated to 23 A per circuit.\n\n\
+                      Published: 2024-01-01\n   > Rated to 23 A per circuit.\n\n\
                       2. XHP-5 - JST Connector\n   URL: https://jst-connector.com/xhp5\n\n";
         let found = citations_in_output(output);
         assert_eq!(found.len(), 2);

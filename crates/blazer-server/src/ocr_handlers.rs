@@ -1982,11 +1982,19 @@ fn build_search_filter_prompt(
     results: &[blazer_core::tools::web::WebSearchHit],
     keep: usize,
 ) -> String {
+    use blazer_core::tools::web::one_line;
     let mut listing = String::new();
     for (index, hit) in results.iter().enumerate() {
-        listing.push_str(&format!("{}. {}\n   URL: {}\n", index, hit.title, hit.url));
+        // One line per field, as in the output the agent reads: this listing is
+        // what decides which results survive.
+        listing.push_str(&format!(
+            "{}. {}\n   URL: {}\n",
+            index,
+            one_line(&hit.title),
+            one_line(&hit.url)
+        ));
         if let Some(highlight) = hit.highlights.first() {
-            listing.push_str(&format!("   {}\n", highlight));
+            listing.push_str(&format!("   > {}\n", one_line(highlight)));
         }
     }
     blazer_core::tools::web::SEARCH_FILTER_PROMPT
