@@ -166,7 +166,17 @@ mod tests {
     /// harder place to notice, because nobody reads a fixture. The first name
     /// joined the list on lot 197: it is the other half of the account name, and
     /// a placeholder in a field is a name the reader sees.
-    const FORBIDDEN_WORDS: &[&str] = &["aura"]; // blazer-lint: private-name: the list itself
+    ///
+    /// The list is not written here, because it would publish what it guards:
+    /// `BLAZER_PRIVATE_WORDS` brings it, separated by commas, on the machine that
+    /// has something to hide. Without it the old provider id is still watched.
+    fn forbidden_words() -> Vec<String> {
+        let mut words = vec!["aura".to_string()]; // blazer-lint: private-name: an old provider id
+        if let Ok(more) = std::env::var("BLAZER_PRIVATE_WORDS") {
+            words.extend(more.split(',').map(str::trim).filter(|w| !w.is_empty()).map(String::from));
+        }
+        words
+    }
 
     /// How a line that has to keep one of those names says so.
     ///
@@ -185,12 +195,7 @@ mod tests {
     /// Files that may carry one with no marker, and why. The list is meant to
     /// stay empty or nearly so, and an entry that stops naming anything fails
     /// the sweep: when the reason goes, the exception goes with it.
-    const ALLOWED_PATHS: &[(&str, &str)] = &[(
-        ".github/workflows/deploy.yml",
-        "the self-hosted runner's old label is registered on the machine itself, so the comment that \
-         explains it is true; renaming it is done with the maintainer, not from this repository \
-         (lote 87)",
-    )];
+    const ALLOWED_PATHS: &[(&str, &str)] = &[];
 
     /// The pages that ship: the root README and every Markdown file under
     /// `docs/`, in a stable order so a failure reads the same twice.
@@ -331,6 +336,7 @@ mod tests {
     #[test]
     fn the_published_docs_carry_no_private_machine() {
         let root = repo_root();
+        let words = forbidden_words();
         let mut hits = Vec::new();
         for page in published_docs(&root) {
             let Ok(text) = std::fs::read_to_string(&page) else {
@@ -338,7 +344,7 @@ mod tests {
             };
             let shown = page.strip_prefix(&root).unwrap_or(&page).display().to_string();
             for (number, line) in text.lines().enumerate() {
-                let mut reasons: Vec<String> = FORBIDDEN_WORDS
+                let mut reasons: Vec<String> = words
                     .iter()
                     .filter(|word| contains_word(line, word))
                     .map(|word| format!("the private name `{word}`"))
@@ -409,6 +415,7 @@ mod tests {
         let mut files = Vec::new();
         walk(&root, &mut files);
         files.sort();
+        let words = forbidden_words();
         let mut hits = Vec::new();
         for path in files {
             // `/` on both platforms: the allowance list is written the way the
@@ -437,7 +444,7 @@ mod tests {
                     excused_here = marked;
                     continue;
                 }
-                for word in FORBIDDEN_WORDS {
+                for word in &words {
                     if contains_word(line, word) {
                         hits.push(format!(
                             "{shown}:{}: {} — names `{word}`",
@@ -468,7 +475,7 @@ mod tests {
             };
             let names = text
                 .lines()
-                .any(|line| FORBIDDEN_WORDS.iter().any(|word| contains_word(line, word)));
+                .any(|line| forbidden_words().iter().any(|word| contains_word(line, word)));
             if !names {
                 stale.push(format!("{relative}: names nothing any more, so its exception goes"));
             }

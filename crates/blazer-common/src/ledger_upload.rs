@@ -19,9 +19,6 @@
 //! confirmed the batch, and always to the newest entry in it — so a crash
 //! between "the server has it" and "the cursor says so" means one batch is sent
 //! again, and the union absorbs it.
-//!
-//! Spec: `design-notes/diseno/2026-09-27-control-de-gasto.md`, «Ampliación:
-//! libro de gastos sincronizado».
 
 use crate::ledger::{self, LedgerEntry};
 use std::path::{Path, PathBuf};

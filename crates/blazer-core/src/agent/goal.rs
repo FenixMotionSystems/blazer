@@ -1,7 +1,6 @@
 //! Goal Mode: the agent keeps working until an objective is verifiably met.
 //!
-//! Compared with Codex and Claude Code on 2026-10-31 (design-notes
-//! `diseno/2026-10-31-goal-blazer-vs-codex-claude-code.md`). Kept from Blazer:
+//! Compared with Codex and Claude Code on 2026-10-31. Kept from Blazer:
 //! hard conditions, real commands whose exit code proves the work. Taken from
 //! them: a judge that can answer "impossible", a continuation note that asks
 //! for evidence instead of a bare "keep working" (Codex), and a goal that

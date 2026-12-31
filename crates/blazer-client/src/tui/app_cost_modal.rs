@@ -10,8 +10,6 @@
 //! providers that publish a balance, when that view is opened — never in the
 //! background. In server mode the accounts are the server's: its providers, its
 //! keys, and `GET /api/accounts` is what this screen reads.
-//!
-//! Spec: `design-notes/diseno/2026-10-03-libro-de-gastos-v1.md`.
 
 use super::modals::hints;
 use super::modals::{centered_rect, AppModal};

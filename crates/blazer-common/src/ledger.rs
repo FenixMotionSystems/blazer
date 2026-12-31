@@ -1,6 +1,4 @@
-//! The spending ledger: one entry per model call (spec:
-//! `design-notes/diseno/2026-10-03-libro-de-gastos-v1.md`, which develops
-//! `2026-09-27-control-de-gasto.md`).
+//! The spending ledger: one entry per model call.
 //!
 //! Three rules shape it:
 //!

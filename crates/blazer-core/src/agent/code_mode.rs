@@ -1,7 +1,7 @@
 //! `run_script`: the code-mode tool, wired to the agent.
 //!
 //! The engine is `crate::tools::script`. What lives here is the other half of
-//! the contract the design fixes (`intern/diseno/2026-12-08-code-mode.md`):
+//! the contract:
 //! every call a script makes goes through the same gate as a call the model
 //! makes (`super::gate`), so the jail, the person's rules, the `auto`
 //! classifier and the permission question are the ones in force at that

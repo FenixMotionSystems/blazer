@@ -1,8 +1,7 @@
 //! The permission matrix, as a test: one row per kind of call, one column per
 //! permission mode, and the answer the design gives for that cell.
 //!
-//! Source: `intern/diseno/2026-11-13-tabla-de-permisos-y-modos.md`, read by its
-//! three tables —
+//! Read as three tables —
 //!
 //! - «Qué hace cada modo con cada nivel»: the six risk levels against `ask`,
 //!   `edit`, `auto`, `yolo` and `plan`;
@@ -1195,10 +1194,6 @@ fn the_media_tools_carry_the_level_of_a_file_write() {
 /// approved and no cage, as in Codex, Claude Code, Vibe, Qwen and Gemini. A
 /// change that hands it back the jail has to change this line, the mode's
 /// meaning and the brief.
-///
-/// The design's row for it: `intern/diseno/2026-09-28-permisos-auto-yolo.md`,
-/// step 4, and P5 of `2026-11-13-tabla-de-permisos-y-modos.md` with the change
-/// of 06-12.
 const JAILED: [bool; 5] = [false, false, true, false, false];
 
 #[test]

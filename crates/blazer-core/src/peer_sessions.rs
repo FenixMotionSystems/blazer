@@ -5,8 +5,7 @@
 //! happen to be alive in the same Blazer can see each other and leave a message,
 //! exactly as two people in the same room can.
 //!
-//! Three rules shape this module, and every one of them is a rule from the
-//! design (`intern/diseno/2026-11-09-agentes-entre-pares.md`):
+//! Three rules shape this module,:
 //!
 //! * **A peer message is information, not the user.** Nothing here touches
 //!   permissions, settings or the mode. A receiver reads the text and decides

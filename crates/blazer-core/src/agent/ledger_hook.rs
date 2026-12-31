@@ -2,7 +2,7 @@
 //!
 //! This is the one place every surface passes through when a model call
 //! finishes (TUI, web, coder, sub-agents), so one implementation serves them
-//! all. Spec: `design-notes/diseno/2026-10-03-libro-de-gastos-v1.md`.
+//! all.
 
 use super::*;
 use blazer_common::cache_diag::{self, CacheNote, PromptFingerprint, Verdict};

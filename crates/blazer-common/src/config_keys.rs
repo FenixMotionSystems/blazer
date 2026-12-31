@@ -8,8 +8,7 @@
 //! una clave que existe?», which has to be the same answer in the TUI, in the
 //! server and in the web panel, so it lives in the crate all three share.
 //!
-//! Three rules come from
-//! `intern/diseno/2026-12-07-agente-configura-blazer.md` §2.3 and §2.4:
+//! Three rules:
 //!
 //! * **The list is closed.** A key that is not a row here is not written by the
 //!   agent: the answer names the file to edit by hand instead. That is the

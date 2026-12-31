@@ -112,7 +112,7 @@ as a `path:` line for vision.
 
 ## Mail
 
-Two drivers. A **hub** — `mail-hub` — is reached over HTTP and its
+Two drivers. A **hub** — any mail bridge that answers its API — is reached over HTTP and its
 account carries `endpoint` and `token_env`; anything else is the **local JSON
 store** at `~/.blazer/mail_store.json` (`BLAZER_MAIL_STORE_PATH`).
 `BLAZER_MAIL_HUB_URL` alone registers an account called `hub`.

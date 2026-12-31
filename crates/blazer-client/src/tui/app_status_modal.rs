@@ -1,8 +1,7 @@
 //! `/status` — the session's portrait: who am I, how much context is left,
 //! until when it compacts, what the windows and the cache say.
 //!
-//! Spec: design-notes/diseno/2026-09-28-rediseno-compactacion.md,
-//! §"El modal de /status". The modal presents what the header and
+//! The modal presents what the header and
 //! `context_metrics` already measure; it measures nothing of its own.
 
 use super::app_context_measure::PromptCountSource;

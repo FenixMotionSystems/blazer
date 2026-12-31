@@ -4,8 +4,7 @@
 //! from the text a person sees — never tool output, never host notices — and a
 //! side call answers it. The pieces below are the same in the TUI and in the
 //! web chat: the prompt, the budget, and the lenient reading of the reply, so
-//! the two surfaces cannot disagree about what a recap is built from (spec:
-//! `intern/diseno/2026-10-02-recap-al-volver.md`).
+//! the two surfaces cannot disagree about what a recap is built from.
 //!
 //! Nothing here calls a model or touches a store: the surface that owns the
 //! session decides which model answers and where the card goes.

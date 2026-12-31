@@ -1,5 +1,4 @@
-//! `/cost`: what the spending ledger says, in the chat (spec:
-//! `design-notes/diseno/2026-10-03-libro-de-gastos-v1.md`).
+//! `/cost`: what the spending ledger says, in the chat.
 //!
 //! Plain text on purpose — a table in a code block — so it works over any
 //! terminal and costs nothing to keep right. The modal version, the budgets and

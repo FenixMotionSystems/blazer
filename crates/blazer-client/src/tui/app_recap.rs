@@ -1,6 +1,5 @@
 //! `/recap`: a one-card summary of "where we left off", from a side call to the
-//! cheapest model of the active provider (spec:
-//! `design-notes/diseno/2026-10-02-recap-al-volver.md`).
+//! cheapest model of the active provider.
 //!
 //! The card is a `System` message with `kind = "recap"`. `System` never reaches
 //! the model — the JSONL entries do not carry it and the live mapping sends it

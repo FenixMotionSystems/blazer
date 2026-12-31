@@ -365,7 +365,7 @@ mod tests {
         Some(Extension(ServiceKey {
             id: "k1".into(),
             username: "ana".into(),
-            label: "Aura".into(), // blazer-lint: private-name
+            label: "My assistant".into(),
             repos: repos.iter().map(|repo| repo.to_string()).collect(),
         }))
     }

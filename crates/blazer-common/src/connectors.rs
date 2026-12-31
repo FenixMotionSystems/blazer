@@ -12,8 +12,7 @@
 //! TUI's on the person's machine, the server's for the web. They are never
 //! synced, same as the generation tiers.
 //!
-//! Design: `design-notes/diseno/2026-10-02-conectores-y-prompt.md`. A
-//! conversation starts with the connectors on at that moment; a change later
+//! A conversation starts with the connectors on at that moment; a change later
 //! reaches the agent as a note, never as a new system prompt.
 
 use std::collections::BTreeMap;

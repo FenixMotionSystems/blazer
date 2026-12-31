@@ -7,7 +7,6 @@
 //! accepts — with a button or in words — it is saved as written. If not, it
 //! stays listed in this session only, to be revisited ("¿recuerdas aquella
 //! skill? reformúlala") but never offered again. Another session never sees it.
-//! Design: design-notes `diseno/2026-10-31-skills-solo-si-acepto.md`.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
