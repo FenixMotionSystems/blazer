@@ -57,6 +57,10 @@ Accepted `provider` values are `llamacpp`, `openai_compat`, `lmstudio`, `ollama`
 a stream waits for its first byte and between chunks. Left out, it is inferred
 from the address.
 
+For an endpoint of your own (`local` or `lan`) the window is what the server says
+it runs with (llama.cpp's `n_ctx`), or your `context_size` when it does not say.
+What the model could hold on other hardware is never used there.
+
 **What a model server serves is not what this file lists.** `models` survives the
 server it describes: restart `llama-server` with another `-m` and the old name
 stays in `providers.json` until somebody removes it. So for a `llamacpp`

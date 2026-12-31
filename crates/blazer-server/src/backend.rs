@@ -6440,6 +6440,7 @@ pub(crate) mod tests {
         LlmConfig {
             label: Some("PrimaLabs".into()),
             base_url: "https://api.primalabs.ai/v1".into(),
+            source: ProviderSource::Cloud,
             model_name: Some(model.to_string()),
             models: vec![model.to_string()],
             ..LlmConfig::default()
@@ -6807,6 +6808,7 @@ pub(crate) mod tests {
         }];
         let mut config = LlmConfig {
             base_url: "https://api.acme.test/v1".into(),
+            source: ProviderSource::Cloud,
             model_name: Some("m".into()),
             models: vec!["m".into()],
             model_overrides: BTreeMap::from([(

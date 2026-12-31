@@ -1773,36 +1773,39 @@ impl ProviderSource {
         }
     }
 
+    /// Where an endpoint lives, read from its address. A name only a home or an
+    /// office network can resolve (`model-box`, `nas.local`) is as private as
+    /// `192.168.…`; so is what Tailscale hands out.
     pub(crate) fn infer_from_base_url(base_url: &str) -> Self {
-        let normalized = base_url.trim().to_lowercase();
-        if normalized.contains("://localhost")
-            || normalized.contains("://127.")
-            || normalized.contains("://[::1]")
-        {
+        let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+            return Self::Cloud;
+        };
+        let host = url.host_str().unwrap_or_default().trim_end_matches('.').to_lowercase();
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+            if ip.is_loopback() {
+                return Self::Local;
+            }
+            let private = match ip {
+                std::net::IpAddr::V4(ip) => {
+                    let [a, b, ..] = ip.octets();
+                    ip.is_private() || ip.is_link_local() || (a == 100 && (64..128).contains(&b))
+                }
+                std::net::IpAddr::V6(ip) => {
+                    let first = ip.segments()[0];
+                    (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+                }
+            };
+            return if private { Self::Lan } else { Self::Cloud };
+        }
+        if host == "localhost" || host.ends_with(".localhost") {
             return Self::Local;
         }
-
-        let private_lan = [
-            "://10.",
-            "://192.168.",
-            "://172.16.",
-            "://172.17.",
-            "://172.18.",
-            "://172.19.",
-            "://172.20.",
-            "://172.21.",
-            "://172.22.",
-            "://172.23.",
-            "://172.24.",
-            "://172.25.",
-            "://172.26.",
-            "://172.27.",
-            "://172.28.",
-            "://172.29.",
-            "://172.30.",
-            "://172.31.",
-        ];
-        if private_lan.iter().any(|prefix| normalized.contains(prefix)) {
+        let private_name = !host.is_empty()
+            && (!host.contains('.')
+                || [".local", ".lan", ".home", ".internal", ".home.arpa", ".ts.net"]
+                    .iter()
+                    .any(|end| host.ends_with(end)));
+        if private_name {
             return Self::Lan;
         }
 
@@ -2072,6 +2075,7 @@ impl Config {
         config.config_dir = path.as_ref().parent().map(Path::to_path_buf);
         config.merge_cascade_provider_options(path.as_ref());
         config.resolve_env_placeholders();
+        config.infer_missing_sources(&text);
         // A `modelVariants` block nobody can honour is a file to fix, and this
         // is the moment the person is looking at it: the message names the
         // provider, the variant and the key.
@@ -2079,6 +2083,26 @@ impl Config {
             .validate_model_variants()
             .with_context(|| format!("checking model variants in {:?}", path.as_ref()))?;
         Ok(config)
+    }
+
+    /// A provider that does not say where it lives is where its address says.
+    /// serde can only fill in a constant, so a cloud provider with no `source`
+    /// was taken for one on this machine.
+    fn infer_missing_sources(&mut self, text: &str) {
+        let Ok(raw) = text.parse::<toml::Table>() else {
+            return;
+        };
+        let unsaid = |table: Option<&toml::Value>| {
+            table.and_then(toml::Value::as_table).is_some_and(|t| !t.contains_key("source"))
+        };
+        if unsaid(raw.get("llm")) {
+            self.llm.source = ProviderSource::infer_from_base_url(&self.llm.base_url);
+        }
+        for (id, config) in &mut self.providers {
+            if unsaid(raw.get("providers").and_then(|all| all.get(id))) {
+                config.source = ProviderSource::infer_from_base_url(&config.base_url);
+            }
+        }
     }
 
     /// Every `[llm]`/`[providers.*]` variant block against the rules of
@@ -3330,6 +3354,54 @@ temperature = 0.65
         // No active model at all → no override either.
         config.model_name = None;
         assert_eq!(config.reasoning_effort_for_active_model(), None);
+    }
+
+    #[test]
+    fn an_address_says_where_an_endpoint_lives() {
+        use ProviderSource::*;
+        for (url, where_) in [
+            ("http://localhost:8081", Local),
+            ("http://127.0.0.1:1234/v1", Local),
+            ("http://[::1]:8080", Local),
+            ("http://192.168.0.7:8080", Lan),
+            ("http://172.20.0.3:8080", Lan),
+            ("http://100.100.1.2:11434", Lan),
+            ("http://model-box:8081", Lan),
+            ("http://nas.local:8081", Lan),
+            ("http://host.docker.internal:11434/v1", Lan),
+            ("https://box.tail1234.ts.net/v1", Lan),
+            ("https://api.example.com/v1", Cloud),
+            ("https://10.example.com/v1", Cloud),
+            ("http://100.20.1.2/v1", Cloud),
+        ] {
+            assert_eq!(ProviderSource::infer_from_base_url(url), where_, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_provider_with_no_source_is_where_its_address_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blazer-server.toml");
+        std::fs::write(
+            &path,
+            r#"
+[providers.far]
+base_url = "https://api.example.com/v1"
+context_size = 32768
+[providers.near]
+base_url = "http://model-box:8081"
+context_size = 32768
+[providers.said]
+base_url = "https://models.example.com/v1"
+source = "lan"
+context_size = 32768
+"#,
+        )
+        .unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.providers["far"].source, ProviderSource::Cloud);
+        assert_eq!(config.providers["near"].source, ProviderSource::Lan);
+        assert_eq!(config.providers["said"].source, ProviderSource::Lan, "what is said stays");
     }
 
     #[test]
