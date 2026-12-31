@@ -55,7 +55,7 @@ pub struct EventEntity {
 
 /// The stored event: the Nexus envelope plus the server-assigned id and `ts`.
 ///
-/// The client envelope (`PublishEventRequest` in client-app) carries
+/// The client envelope carries
 /// neither `id` nor `ts`: both come from the server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
@@ -505,7 +505,7 @@ mod tests {
 
     fn envelope() -> serde_json::Value {
         serde_json::json!({
-            // The client envelope (`PublishEventRequest` in client-app):
+            // The client envelope:
             // no `id`, no `ts` — the server stamps both.
             "source": "example-bot",
             "module": "bot",
@@ -881,7 +881,7 @@ mod tests {
         assert!(parse_limit(&query(&[("limit", "lots")])).is_err());
     }
 
-    // --- the routes, as example-bot and the Android app see them -----------
+    // --- the routes, as a publisher and a reader see them -----------
 
     use axum::body::Body;
     use axum::http::{Request, StatusCode};

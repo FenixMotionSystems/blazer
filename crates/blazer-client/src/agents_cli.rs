@@ -888,7 +888,7 @@ mod tests {
             status: "running".into(),
             model: Some("mistral-large".into()),
             provider: Some("mistral".into()),
-            cwd: "/home/persona/proyectos/mail-project/worktrees/e-confirmacion".into(),
+            cwd: "/home/persona/proyectos/correo/worktrees/e-confirmacion".into(),
             mode: "auto".into(),
             origin: "cli".into(),
             started_at: "t".into(),

@@ -1,8 +1,7 @@
 //! A connector's card: the optional block a server sends in its handshake
 //! under `_meta["dev.blazer/connector"]`.
 //!
-//! Design: `design-notes/diseno/2026-12-01-conectores-api-estable.md`, §3.3
-//! and §3.8. The card is the only thing Blazer adds to plain MCP: a pretty
+//! The card is the only thing Blazer adds to plain MCP: a pretty
 //! name in both languages, the tools that must ask a person every time, the
 //! tools whose answer is data from outside, and where the connector makes
 //! sense. A client that does not know it — Claude Code, Codex — ignores it.
@@ -549,7 +548,7 @@ mod tests {
 
     #[test]
     fn a_bad_id_is_dropped_and_the_rest_of_the_card_survives() {
-        for bad in ["", "mail", "Dev.Fenix.Mail", "dev..mail", "dev fenix.mail"] {
+        for bad in ["", "mail", "Dev.Example.Mail", "dev..mail", "dev example.mail"] {
             let mut broken = mail();
             broken["id"] = json!(bad);
             let card = read(broken).expect("{bad}: the rest of the card is read");

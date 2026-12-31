@@ -103,8 +103,8 @@ pub enum ToolType {
     Git,
 
     /// Run a piece of JavaScript that calls the other tools, one permitted call
-    /// at a time, and returns only what matters. `RunScript` is code mode
-    /// (`intern/diseno/2026-12-08-code-mode.md`): the safe way to chain steps
+    /// at a time, and returns only what matters. `RunScript` is code mode:
+    /// the safe way to chain steps
     /// that today is written as one line of bash with `&&`, `;` and pipes,
     /// where every step keeps its own permission and is visible on screen.
     /// Turned on per session and off by default.
@@ -196,7 +196,7 @@ pub enum ToolType {
     FigmaInspect,
     /// Export rendered PNG/SVG frames for 1..6 Figma nodes into the vision pipeline.
     FigmaExport,
-    /// List, search, or read emails and threads from `mail-hub` or configured mail stores.
+    /// List, search, or read emails and threads from a mail hub or configured mail stores.
     MailRead,
     /// Create drafts, send, reply, archive, or update read status of emails (requires approval).
     MailWrite,
@@ -946,7 +946,7 @@ impl ToolType {
             Self::GithubWrite => "Mutating GitHub operations (`create_issue`, `comment`, `create_pr`, `close_issue`). Requires user approval and a GitHub token.",
             Self::FigmaInspect => "Inspect a Figma file or specific node(s) (`file`, `nodes`, `comments`) from a Figma URL or `file_key`: extracts node hierarchy, bounding boxes, auto-layout (`gap`, `padding`), hex color tokens, and typography.",
             Self::FigmaExport => "Render and download 1 to 6 Figma frames/components (`node_id` / `node_ids`) as PNG or SVG via the Figma Images API, attaching PNGs directly into Blazer's vision pipeline.",
-            Self::MailRead => "Read-only email inspection across `mail-hub` or configured mail stores (`accounts`, `list`, `search`, `read`, `thread`). External email bodies are wrapped in `<untrusted_email_content>`.",
+            Self::MailRead => "Read-only email inspection across a mail hub or configured mail stores (`accounts`, `list`, `search`, `read`, `thread`). External email bodies are wrapped in `<untrusted_email_content>`.",
             Self::MailWrite => "Create email drafts, send, reply, archive, or mark read/unread (`draft`, `send`, `reply`, `archive`, `mark_read`). Requires user approval.",
             Self::ImageAnalysis => {
                 "Analyze an image with a vision model and a descriptive prompt: an attachment the \
@@ -2502,7 +2502,7 @@ impl ToolType {
                     "action": {
                         "type": "string",
                         "enum": ["accounts", "list", "search", "priority", "read", "thread", "digests", "attachments"],
-                        "description": "Read-only mail operation: 'accounts', 'list', 'search', 'priority' (mail-hub priority inbox), 'read' (single message by id), 'thread', 'digests', or 'attachments'."
+                        "description": "Read-only mail operation: 'accounts', 'list', 'search', 'priority' (mail hub priority inbox), 'read' (single message by id), 'thread', 'digests', or 'attachments'."
                     },
                     "account": {
                         "type": "string",
@@ -8022,7 +8022,7 @@ mod argument_coercion_tests {
         assert!(tool_families_behind_search(&offered).is_empty());
     }
 
-    /// Code mode, phase 1 (08-12, `intern/diseno/2026-12-08-code-mode.md`):
+    /// Code mode, phase 1:
     /// one string of JavaScript, and the tools of Blazer inside it as async
     /// functions with their own names. The schema takes the code and nothing
     /// else, because everything the script needs travels in the code.

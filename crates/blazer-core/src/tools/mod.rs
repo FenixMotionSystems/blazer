@@ -344,8 +344,7 @@ pub struct SessionTools {
     pub computer_use: bool,
     /// Code mode: a script that calls the tools. Off by default because a
     /// model writes a script well or badly, and the design asks for it to be
-    /// switched on per model once somebody has measured that (`intern/diseno/
-    /// 2026-12-08-code-mode.md`).
+    /// switched on per model once somebody has measured that.
     pub run_script: bool,
 }
 
@@ -5984,7 +5983,7 @@ mod agent_folder_tests {
     }
 
     /// A repo with one commit, and a worktree of it beside: what the owner was
-    /// working in on 13-12 (`mail-project/worktrees/e-confirmacion`). A
+    /// working in on 13-12. A
     /// worktree's `.git` is a file, not a folder, and its files are not in the
     /// main checkout.
     fn a_repo_and_its_worktree(root: &std::path::Path) -> std::path::PathBuf {

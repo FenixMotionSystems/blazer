@@ -2,11 +2,19 @@
 
 ## Quick start
 
+Needs Docker 28 or later.
+
 ```bash
+# 0. The images are not published anywhere: build them, from the repository root
+docker build -f deploy/Dockerfile.blazer-server  -t blazer/blazer-server:latest  .
+docker build -f deploy/Dockerfile.blazer-runner  -t blazer/blazer-runner:latest  .
+docker build -f deploy/Dockerfile.blazer-browser -t blazer/blazer-browser:latest .
+cd deploy/server
+
 # 1. The real config lives on the host, outside the repo, and compose mounts it
 #    read-only. The blazer-server.toml in this folder is only an example.
-mkdir -p /opt/blazer/config
-cp blazer-server.toml /opt/blazer/config/blazer-server.toml
+sudo mkdir -p /opt/blazer/config
+sudo cp blazer-server.toml /opt/blazer/config/blazer-server.toml
 # Edit /opt/blazer/config/blazer-server.toml: provider, model name, API keys
 
 # 2. Create the volumes and the network compose expects, once
@@ -38,12 +46,15 @@ All data lives in named Docker volumes — updating the image or restarting the 
 ## Updating
 
 ```bash
-# Pull latest image and restart (data is unaffected)
-docker compose --env-file .env.local pull
-docker compose --env-file .env.local up -d
+# From the repository root: new code, new images, restart (data is unaffected)
+git pull
+docker build -f deploy/Dockerfile.blazer-server  -t blazer/blazer-server:latest  .
+docker build -f deploy/Dockerfile.blazer-runner  -t blazer/blazer-runner:latest  .
+docker build -f deploy/Dockerfile.blazer-browser -t blazer/blazer-browser:latest .
+cd deploy/server && docker compose --env-file .env.local up -d
 ```
 
-Or if you are building the image locally and pushing it to the server:
+Or build on another machine and send the images to the server:
 
 ```bash
 # Build locally

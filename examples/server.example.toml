@@ -5,7 +5,9 @@
 # - expose several presets under `[providers.*]` and choose the active one
 
 [server]
-host = "0.0.0.0"
+# Only this machine. The first visitor creates the admin account, so create yours
+# before opening it to the network with host = "0.0.0.0".
+host = "127.0.0.1"
 port = 8080
 web_dir = "web/build"
 # Origins allowed to call the API from a browser other than this one. Empty by

@@ -2,12 +2,10 @@
 //!
 //! Generic email connector with two drivers, chosen by each account's
 //! `driver`:
-//! 1. **`hub`** (`mail-hub` or any HTTP JSON mail bridge via `BLAZER_MAIL_HUB_URL` or `~/.blazer/mail.json`).
+//! 1. **`hub`** (any HTTP JSON mail bridge via `BLAZER_MAIL_HUB_URL` or `~/.blazer/mail.json`).
 //! 2. **`local`** (`~/.blazer/mail_store.json` or `.eml` directory for local/offline queues, drafts, and testing).
 //!
-//! There is no JMAP driver: reading and sending for real live in
-//! `feat/blazer-mail`, unmerged, and the decision of 10-12 is that they come
-//! after the bot. A header here used to list JMAP as a third one.
+//! There is no JMAP driver.
 //!
 //! Security boundary:
 //! - External email bodies are untrusted input and are always wrapped in
@@ -374,7 +372,7 @@ async fn mail_read_hub(
             let body: Value = resp.json().await.unwrap_or(Value::Null);
             if !status.is_success() {
                 return Err(anyhow!(
-                    "mail-hub GET /api/accounts returned HTTP {}: {}",
+                    "mail hub GET /api/accounts returned HTTP {}: {}",
                     status.as_u16(),
                     body
                 ));
@@ -386,10 +384,10 @@ async fn mail_read_hub(
                 .unwrap_or_default();
             if items.is_empty() {
                 return Ok(ToolResult::ok(
-                    "mail-hub has no configured accounts.".to_string(),
+                    "mail hub has no configured accounts.".to_string(),
                 ));
             }
-            let mut out = format!("mail-hub Accounts ({}):\n", items.len());
+            let mut out = format!("mail hub Accounts ({}):\n", items.len());
             for acc in items {
                 let id = acc.get("id").and_then(|v| v.as_str()).unwrap_or("?");
                 let label = acc.get("label").and_then(|v| v.as_str()).unwrap_or(id);
@@ -422,7 +420,7 @@ async fn mail_read_hub(
             let body: Value = resp.json().await.unwrap_or(Value::Null);
             if !status.is_success() {
                 return Err(anyhow!(
-                    "mail-hub GET /api/priority-inbox returned HTTP {}: {}",
+                    "mail hub GET /api/priority-inbox returned HTTP {}: {}",
                     status.as_u16(),
                     body
                 ));
@@ -434,10 +432,10 @@ async fn mail_read_hub(
                 .unwrap_or_default();
             if items.is_empty() {
                 return Ok(ToolResult::ok(
-                    "Priority inbox in mail-hub is empty.".to_string(),
+                    "Priority inbox in mail hub is empty.".to_string(),
                 ));
             }
-            let mut out = format!("mail-hub Priority Inbox ({} shown):\n", items.len());
+            let mut out = format!("mail hub Priority Inbox ({} shown):\n", items.len());
             for item in &items {
                 out.push('\n');
                 out.push_str(&format_hub_record_summary(item));
@@ -489,7 +487,7 @@ async fn mail_read_hub(
             let body: Value = resp.json().await.unwrap_or(Value::Null);
             if !status.is_success() {
                 return Err(anyhow!(
-                    "mail-hub GET /api/messages returned HTTP {}: {}",
+                    "mail hub GET /api/messages returned HTTP {}: {}",
                     status.as_u16(),
                     body
                 ));
@@ -501,10 +499,10 @@ async fn mail_read_hub(
                 .unwrap_or_default();
             if items.is_empty() {
                 return Ok(ToolResult::ok(
-                    "No email messages in mail-hub matched the filter.".to_string(),
+                    "No email messages in mail hub matched the filter.".to_string(),
                 ));
             }
-            let mut out = format!("mail-hub Messages ({} shown):\n", items.len());
+            let mut out = format!("mail hub Messages ({} shown):\n", items.len());
             for item in &items {
                 out.push('\n');
                 out.push_str(&format_hub_record_summary(item));
@@ -526,7 +524,7 @@ async fn mail_read_hub(
             let body: Value = resp.json().await.unwrap_or(Value::Null);
             if !status.is_success() {
                 return Err(anyhow!(
-                    "mail-hub GET /api/messages/{id} returned HTTP {}: {}",
+                    "mail hub GET /api/messages/{id} returned HTTP {}: {}",
                     status.as_u16(),
                     body
                 ));
@@ -579,7 +577,7 @@ async fn mail_read_hub(
             let body: Value = resp.json().await.unwrap_or(Value::Null);
             if !status.is_success() {
                 return Err(anyhow!(
-                    "mail-hub GET /api/digest-history returned HTTP {}: {}",
+                    "mail hub GET /api/digest-history returned HTTP {}: {}",
                     status.as_u16(),
                     body
                 ));
@@ -592,7 +590,7 @@ async fn mail_read_hub(
             if items.is_empty() {
                 return Ok(ToolResult::ok("No digest runs recorded yet.".to_string()));
             }
-            let mut out = format!("mail-hub Digest History ({}):\n", items.len());
+            let mut out = format!("mail hub Digest History ({}):\n", items.len());
             for d in items {
                 let window = d.get("windowLabel").and_then(|v| v.as_str()).unwrap_or("?");
                 let created = d.get("createdAt").and_then(|v| v.as_str()).unwrap_or("?");
@@ -615,7 +613,7 @@ async fn mail_read_hub(
             let body: Value = resp.json().await.unwrap_or(Value::Null);
             if !status.is_success() {
                 return Err(anyhow!(
-                    "mail-hub GET /api/attachments returned HTTP {}: {}",
+                    "mail hub GET /api/attachments returned HTTP {}: {}",
                     status.as_u16(),
                     body
                 ));
@@ -628,7 +626,7 @@ async fn mail_read_hub(
             if items.is_empty() {
                 return Ok(ToolResult::ok("No attachments indexed.".to_string()));
             }
-            let mut out = format!("mail-hub Attachments ({}):\n", items.len());
+            let mut out = format!("mail hub Attachments ({}):\n", items.len());
             for att in items {
                 let id = att.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
                 let msg_id = att
@@ -855,12 +853,12 @@ async fn mail_write_hub(
             let text = resp.text().await.unwrap_or_default();
             if !status.is_success() {
                 return Err(anyhow!(
-                    "mail-hub POST /api/messages/{id}/pin failed (HTTP {}): {text}",
+                    "mail hub POST /api/messages/{id}/pin failed (HTTP {}): {text}",
                     status.as_u16()
                 ));
             }
             Ok(ToolResult::ok(format!(
-                "Pinned message `{id}` in mail-hub."
+                "Pinned message `{id}` in mail hub."
             )))
         }
         "unpin" | "archive" | "mark_read" => {
@@ -876,12 +874,12 @@ async fn mail_write_hub(
             let text = resp.text().await.unwrap_or_default();
             if !status.is_success() {
                 return Err(anyhow!(
-                    "mail-hub DELETE /api/messages/{id}/pin failed (HTTP {}): {text}",
+                    "mail hub DELETE /api/messages/{id}/pin failed (HTTP {}): {text}",
                     status.as_u16()
                 ));
             }
             Ok(ToolResult::ok(format!(
-                "Unpinned / marked reviewed message `{id}` in mail-hub."
+                "Unpinned / marked reviewed message `{id}` in mail hub."
             )))
         }
         "poll" => {
@@ -891,12 +889,12 @@ async fn mail_write_hub(
             let text = resp.text().await.unwrap_or_default();
             if !status.is_success() {
                 return Err(anyhow!(
-                    "mail-hub POST /api/poll failed (HTTP {}): {text}",
+                    "mail hub POST /api/poll failed (HTTP {}): {text}",
                     status.as_u16()
                 ));
             }
             Ok(ToolResult::ok(format!(
-                "Triggered manual mail poll on mail-hub: {text}"
+                "Triggered manual mail poll on mail hub: {text}"
             )))
         }
         "digest" => {
@@ -906,12 +904,12 @@ async fn mail_write_hub(
             let text = resp.text().await.unwrap_or_default();
             if !status.is_success() {
                 return Err(anyhow!(
-                    "mail-hub POST /api/digest failed (HTTP {}): {text}",
+                    "mail hub POST /api/digest failed (HTTP {}): {text}",
                     status.as_u16()
                 ));
             }
             Ok(ToolResult::ok(format!(
-                "Triggered manual digest on mail-hub: {text}"
+                "Triggered manual digest on mail hub: {text}"
             )))
         }
         _ => {
@@ -928,7 +926,7 @@ async fn mail_write_hub(
             let text = resp.text().await.unwrap_or_default();
             if !status.is_success() {
                 return Err(anyhow!(
-                    "mail-hub write failed (HTTP {}): {text}",
+                    "mail hub write failed (HTTP {}): {text}",
                     status.as_u16()
                 ));
             }

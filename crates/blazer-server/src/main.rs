@@ -2575,8 +2575,8 @@ async fn main() -> Result<()> {
             "/api/ledger/session/{id}",
             get(ledger_handler::session_cost_handler),
         )
-        // Event mailbox (Nexus envelope): example-bot posts here and the
-        // Android app reads and streams. Merged beside /api/ledger, so it
+        // Event mailbox: other programs post here and a
+        // client reads and streams. Merged beside /api/ledger, so it
         // inherits the same bearer-token auth.
         .merge(events::router(state.events.clone()))
         .route("/api/backend", get(backend_handler))

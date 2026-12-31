@@ -37,8 +37,8 @@ Surfaces discover server capabilities via `GET /api/capabilities`, which returns
   English, what it turns on, its `state` (`on`, `off`, `broken`, `no_key`), the
   reason for that state, and what was done about a piece that fell (`restart`:
   `not_needed`, `restarted`, `failed`, `unavailable`). A piece is found by its
-  address, `BLAZER_<PIECE>_URL`, never by the name of a container: see
-  `intern/diseno/2026-12-07-servidor-por-piezas.md`. Pieces never go in `/health`.
+  address, `BLAZER_<PIECE>_URL`, never by the name of a
+  container. Pieces never go in `/health`.
 
 ### Piece notices
 

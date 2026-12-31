@@ -128,8 +128,8 @@ in the project's private repository, and nothing below points at them.
   layer
 - [`QUICKSTART.md`](QUICKSTART.md) — from a config file to a running TUI, built
   from source
-- [`contributions-welcome.md`](contributions-welcome.md) — ideas we would welcome
-  as contributions but do not plan to build
+- [`ideas-not-planned.md`](ideas-not-planned.md) — ideas that would fit but are not
+  planned
 
 ## Authority
 

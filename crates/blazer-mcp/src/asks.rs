@@ -1,7 +1,6 @@
 //! What a connector asks of the person, and what it asks *now* that it did not
 //! ask when they said yes.
 //!
-//! Design: `design-notes/diseno/2026-12-01-conectores-api-estable.md`, §3.4.
 //! The enable screen has to say in plain words what a connector wants —
 //! "these five tools ask every time", "these two only read" — and an update
 //! that asks for more has to turn the connector off and ask again, like the

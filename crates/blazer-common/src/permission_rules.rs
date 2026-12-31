@@ -8,7 +8,7 @@
 //! in paths a single `*` stays inside one folder and `**` crosses folders.
 //!
 //! The fixed guardrails and the always-ask list sit above these rules and are
-//! not editable here. See design-notes `diseno/2026-11-02-reglas-de-permisos-editables.md`.
+//! not editable here.
 
 use std::path::{Path, PathBuf};
 

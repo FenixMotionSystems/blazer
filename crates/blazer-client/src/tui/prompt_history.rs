@@ -384,7 +384,7 @@ mod tests {
     fn the_names_and_ids_this_project_writes_are_not_credentials() {
         for line in [
             "mira el informe-vibe-lote-62-relay-chatgpt-respuestas-cortadas.md",
-            "/repos/blazer/intern/relevos/informe-vibe-lote-62-relay-respuestas-cortadas.md",
+            "/repos/notas/relevos/informe-vibe-lote-62-relay-respuestas-cortadas.md",
             "la sesión 8f14e45f-ceea-467a-9f47-3f0a2b1c9d11 no abre",
             "commit 9a2f1c4be7d3f5a6b8c9d0e1f2a3b4c5d6e7f809",
             "revisa prompt-history-and-the-up-arrow.md",

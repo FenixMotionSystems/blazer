@@ -1,6 +1,6 @@
 //! Code mode: a script that calls the tools (`run_script`, 08-12).
 //!
-//! The design is `intern/diseno/2026-12-08-code-mode.md`. The snippet the model
+//! The snippet the model
 //! writes runs in QuickJS, inside this process, with no files, no network and no
 //! processes of its own: every Blazer tool is installed in the script's global
 //! scope as an async function with the tool's own name and the tool's own

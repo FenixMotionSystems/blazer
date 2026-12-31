@@ -1,8 +1,7 @@
 //! `blazer connector check <url|command>`: connect to a connector and say in
 //! plain words what is wrong with it.
 //!
-//! Design: `design-notes/diseno/2026-12-01-conectores-api-estable.md`, §5,
-//! lote 6, task 5. The point is not to score a connector but to answer one
+//! The point is not to score a connector but to answer one
 //! question a person has while writing one: *is this ready?* So it checks the
 //! things the contract asks for — a handshake, a card that can be read, tools
 //! whose schema a model can use, annotations where they matter — and names

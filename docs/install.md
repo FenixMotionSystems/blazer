@@ -203,9 +203,18 @@ edit, do not edit them in place.
 `deploy/server/` is the production example: a `docker-compose.yml` for the
 server, the runner sidecar and a snippet runner, plus `.env.example`.
 
+Needs Docker 28 or later. The images are not published anywhere: build them
+first, from the root of the repository.
+
 ```bash
+docker build -f deploy/Dockerfile.blazer-server  -t blazer/blazer-server:latest  .
+docker build -f deploy/Dockerfile.blazer-runner  -t blazer/blazer-runner:latest  .
+docker build -f deploy/Dockerfile.blazer-browser -t blazer/blazer-browser:latest .
+
 cd deploy/server
 cp .env.example .env.local        # fill BLAZER_RUNNER_TOKEN: openssl rand -hex 32
+sudo mkdir -p /opt/blazer/config
+sudo cp blazer-server.toml /opt/blazer/config/   # edit it: your model
 # create the volumes and the network compose declares external, once:
 docker volume create blazer_blazer-sessions
 docker volume create blazer_blazer-shadow-git
@@ -215,6 +224,9 @@ docker volume create blazer-workspaces
 docker network create blazer-net
 docker compose --env-file .env.local up -d
 ```
+
+Then open `http://localhost:8181` on that machine and create the admin account
+before anything else can reach the port.
 
 - The real `blazer-server.toml` is **not** in this repository: the compose file
   mounts it read-only from `/opt/blazer/config` on the host, and the copy in

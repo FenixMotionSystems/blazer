@@ -7,7 +7,7 @@
 //! Storage lives in `~/.blazer/contacts.json` (overridable via
 //! `BLAZER_CONTACTS_PATH`), with built-in vCard (`.vcf`) import and export so
 //! the person can sync with CardDAV, Nextcloud, Thunderbird, Apple/Android
-//! Contacts, or `mail-hub`.
+//! Contacts, or a mail hub.
 
 use crate::ToolResult;
 use anyhow::{anyhow, Context, Result};

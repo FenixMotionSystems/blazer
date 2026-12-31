@@ -1,6 +1,5 @@
 //! `/probe`: ask the active provider what it says it charges, who serves the
-//! model, and how fast a real call is (spec:
-//! `design-notes/diseno/2026-10-03-libro-de-gastos-v1.md`).
+//! model, and how fast a real call is.
 //!
 //! Nothing here knows a provider by name. A LiteLLM-style price table, an
 //! OpenRouter endpoint list and a measured call work for whatever shows up next

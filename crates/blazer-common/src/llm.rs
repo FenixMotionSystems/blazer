@@ -3438,6 +3438,11 @@ pub struct OpenAiCompatModelEntry {
     /// is dropped by the conversion below instead of failing the whole list.
     #[serde(default)]
     pub context_length: Option<u64>,
+    /// llama.cpp: `meta.n_ctx` is the window a conversation has on THAT server,
+    /// `meta.n_ctx_train` what the weights could hold. Read raw, so a foreign
+    /// `meta` declares nothing instead of failing the whole list.
+    #[serde(default)]
+    pub meta: Option<serde_json::Value>,
     /// OpenRouter: `architecture.input_modalities` (`text`, `image`, `audio`…).
     #[serde(default)]
     pub architecture: Option<OpenAiCompatArchitecture>,
@@ -3658,7 +3663,8 @@ async fn fetch_models_inner(config: &ProviderConfig) -> Result<ModelListing> {
 
 /// The ids a `/models` answer lists, and the window it declares for each one
 /// that says: `data[].context_length` (OpenRouter), `data[].max_context_length`
-/// (Mistral) or `models[].context_window` (the ChatGPT subscription).
+/// (Mistral), `data[].meta.n_ctx` (llama.cpp) or `models[].context_window` (the
+/// ChatGPT subscription).
 fn model_listing(parsed: OpenAiCompatModelsResponse) -> ModelListing {
     let mut models = Vec::new();
     let mut contexts = std::collections::BTreeMap::new();
@@ -3671,6 +3677,7 @@ fn model_listing(parsed: OpenAiCompatModelsResponse) -> ModelListing {
         if let Some(window) = entry
             .context_length
             .or(entry.max_context_length)
+            .or_else(|| entry.meta.as_ref()?.get("n_ctx")?.as_u64())
             .and_then(|size| u32::try_from(size).ok())
             .filter(|size| *size > 0)
         {
@@ -10518,6 +10525,23 @@ mod native_tool_tests {
         assert_eq!(models, vec!["meta/muse-ember-1.1:free", "some/model", "other/model"]);
         assert_eq!(contexts.get("meta/muse-ember-1.1:free"), Some(&1_048_576));
         assert_eq!(contexts.len(), 1, "no number, no window");
+    }
+
+    #[test]
+    fn llama_cpp_window_is_the_one_it_runs_with_not_the_one_it_was_trained_for() {
+        let body = serde_json::json!({"data": [
+            {"id": "local", "meta": {"n_ctx": 32768, "n_ctx_train": 1048576}},
+            {"id": "older", "meta": {"n_ctx_train": 1048576}},
+            {"id": "foreign", "meta": "words"},
+        ]})
+        .to_string();
+
+        let parsed: OpenAiCompatModelsResponse = serde_json::from_str(&body).unwrap();
+        let ModelListing { models, contexts, .. } = model_listing(parsed);
+
+        assert_eq!(models.len(), 3);
+        assert_eq!(contexts.get("local"), Some(&32_768));
+        assert_eq!(contexts.len(), 1, "what the weights could hold is not a window");
     }
 
     #[test]

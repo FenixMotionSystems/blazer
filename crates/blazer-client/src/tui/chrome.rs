@@ -1215,7 +1215,7 @@ mod narrow_header_tests {
     /// fix closed, one switch further out).
     #[test]
     fn the_money_leaves_the_bar_when_the_file_says_so() {
-        let folder = "~/proyectos/blazer/intern/relevos/lote-135e";
+        let folder = "~/proyectos/blazer/notas/relevos/lote-135e";
         let mut app = App::default();
         app.set_session_spend_for_tests(SessionSpend {
             usd: 0.0086,

@@ -872,7 +872,7 @@ mod store_tests {
         (dir, store)
     }
 
-    // Design 2026-09-18 (design-notes, modos-swarm-y-listas): lists have an id
+    // Lists have an id
     // of their own, made by Blazer; the session that made one owns it.
     #[test]
     fn a_new_list_gets_its_own_id_and_is_hooked_to_its_creator() {

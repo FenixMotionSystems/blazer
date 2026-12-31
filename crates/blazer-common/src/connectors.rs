@@ -86,7 +86,7 @@ pub const CONNECTORS: &[Connector] = &[
     Connector {
         id: "mail",
         name: "Mail",
-        description: "List, search and read emails and threads (mail-hub or local/JMAP store) with untrusted-content protection, and draft or send replies.",
+        description: "List, search and read emails and threads (mail hub or local/JMAP store) with untrusted-content protection, and draft or send replies.",
         tools: &[
             ToolType::MailRead,
             ToolType::MailWrite,

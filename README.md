@@ -77,9 +77,13 @@ The quickstart below builds everything from source.
 ```bash
 git clone <this-repo> blazer && cd blazer
 
-# 1. Configure (point at your local model, or set OPENROUTER_API_KEY for free cloud)
+# 1. Configure: ONE of these two
 cp examples/server.example.toml blazer-server.toml
-#   edit [providers.*] base_url + model_name  — or:  export OPENROUTER_API_KEY=sk-or-...
+#   a) your own model: edit [providers.local] base_url, model_name and models
+#   b) OpenRouter, no GPU: keep the file as it is and set these three
+export BLAZER_ACTIVE_PROVIDER=openrouter
+export OPENROUTER_API_KEY=sk-or-...
+export OPENROUTER_MODEL=...               # a model id from openrouter.ai/models
 
 # 2. Build the web SPA (served by the server)
 cd web && bun install && bun run build && cd ..
@@ -89,7 +93,9 @@ cargo build --release -p blazer-server
 ./target/release/blazer-server            # → http://localhost:8080
 ```
 
-Open **http://localhost:8080** and start chatting. The model's answers, your sessions, memory and any skills it learns all live under `./data/`.
+Open **http://localhost:8080**, create the admin account it asks for, and start
+chatting. It only listens on this machine: to reach it from others, create that
+account first and then set `host = "0.0.0.0"` in `blazer-server.toml`. The model's answers, your sessions, memory and any skills it learns all live under `./data/`.
 
 ### Optional: the terminal UI
 
@@ -147,6 +153,12 @@ Blazer is used daily; it's also moving fast. Honest state:
 | Hosted/auto-deploy, OCR endpoint | 🚧 infra, optional |
 
 More on the broader vision (desktop, office suite, and where this is heading): **[fenixmotionsystems.com](https://fenixmotionsystems.com)**.
+
+## Feedback and security
+
+Bug reports and ideas are welcome as [issues](CONTRIBUTING.md); code
+contributions are not accepted for now. For a vulnerability, write in private:
+[SECURITY.md](SECURITY.md).
 
 ## License
 

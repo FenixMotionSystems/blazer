@@ -4,8 +4,7 @@
 //! `client.toml` is the TUI's own file: `/theme` and `/model` write it, and so
 //! does anybody with an editor. Until this module existed the file was read
 //! once, at start-up, so an edit to `[ui] theme` or `[ui] lang` did nothing
-//! until the next run. The design that says what to do about it
-//! (`intern/diseno/2026-12-07-agente-configura-blazer.md`, §3.1) asks for the
+//! until the next run. What it does about it is the
 //! cheapest thing that works: a `stat` once a second, never a file-watching
 //! dependency, and a re-read only when the stamp moved.
 //!

@@ -2857,7 +2857,7 @@ mod tests {
     /// project is `High`, the same answer a write there gets.
     #[test]
     fn a_git_tool_call_is_graded_by_what_it_does_and_where() {
-        let project = std::path::Path::new("/home/ana/proyectos/mail-project");
+        let project = std::path::Path::new("/home/ana/proyectos/correo");
         let worktree = project.join("main/worktrees/a-persistencia");
         let in_the_worktree = |sub: &str, args: &[&str]| {
             let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
@@ -2894,7 +2894,7 @@ mod tests {
     /// stays where it was.
     #[test]
     fn a_git_call_in_another_repo_is_graded_by_the_order_and_not_by_the_folder() {
-        let project = std::path::Path::new("/home/ana/proyectos/mail-project");
+        let project = std::path::Path::new("/home/ana/proyectos/correo");
         let other = std::path::Path::new("/home/ana/otro-repo");
         for read in ["status", "diff", "log", "branch"] {
             assert_eq!(
@@ -3003,7 +3003,7 @@ mod tests {
         );
     }
 
-    /// Lote 227 — the case the owner saw in `mail-project`, whole: a state read,
+    /// A case seen in real use, whole: a state read,
     /// a shared lock touched outside the worktree, and two git reads inside it.
     /// It reached the reviewer as `High` («leaves the project») and came back
     /// as «El revisor lo pararía: toca algo fuera del proyecto (0.98)». In

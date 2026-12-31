@@ -1,6 +1,5 @@
 //! Probing a provider: what it says it charges, who serves a model, and how
-//! fast a call really is (spec: `design-notes/diseno/2026-10-03-libro-de-gastos-v1.md`
-//! and `2026-10-03-enrutado-autonomo-de-endpoints.md`).
+//! fast a call really is.
 //!
 //! Specialised inference providers appear faster than anyone can list them, so
 //! nothing here knows a provider by name. It reads what the provider or its

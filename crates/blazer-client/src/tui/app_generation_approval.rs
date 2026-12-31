@@ -7,8 +7,7 @@
 //! how long, and where the file goes. The cost updates as they change.
 //!
 //! What goes back to the agent is the EDITED call: the tool runs what the
-//! person approved, not what the model proposed. Spec:
-//! `design-notes/diseno/2026-09-28-generacion-imagen-video.md`.
+//! person approved, not what the model proposed.
 
 use super::modals::hints;
 use super::modals::{centered_rect, AppModal};

@@ -1,6 +1,6 @@
 //! Blazer's own vector store: append-only segments plus a manifest.
 //!
-//! Replaces LanceDB (design: `design-notes/diseno/2026-09-18-motor-rag-propio.md`).
+//! Replaces LanceDB.
 //! Same five operations as the LanceDB store, so `RagEngine` and the server do
 //! not change. What it keeps from LanceDB is the part Blazer uses — versioned,
 //! append-only storage and nearest-neighbour search — without the 257 crates
@@ -29,7 +29,7 @@
 //! rank the survivors. Small indexes skip the sweep and are scanned exactly.
 //!
 //! **Vectors only, for now.** LanceDB's store also fuses BM25; the quality
-//! baseline of 2026-09-19 (`design-notes/bench/rag/`) measured that fusion
+//! baseline of 2026-09-19 measured that fusion
 //! *lowering* MRR from 0.769 to 0.608 on a real corpus, so whether a lexical
 //! half comes back — and how — is decided by measuring, not by default.
 //! `query_text` is accepted and ignored until then.

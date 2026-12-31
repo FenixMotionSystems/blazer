@@ -393,7 +393,9 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            host: "0.0.0.0".into(),
+            // Only this machine: until somebody creates the admin account, whoever
+            // reaches the port can. Opening it to the network is a decision.
+            host: "127.0.0.1".into(),
             port: 8080,
             web_dir: None, // defaults to "web/build" in main.rs
             cors_allowed_origins: Vec::new(),

@@ -6,8 +6,7 @@
 //! matched it query for query on the quality bench (MRR 0.769, 23 of 24
 //! queries at the same rank) with ~25 ms per search instead of ~430, and
 //! without the 257 crates it pulled in. Its BM25 half went with it: the same
-//! bench measured that fusion *lowering* MRR to 0.608. See
-//! `design-notes/diseno/2026-09-18-motor-rag-propio.md`.
+//! bench measured that fusion *lowering* MRR to 0.608.
 
 /// A chunk retrieved from the vector store, including a relevance score.
 #[derive(Debug, Clone)]

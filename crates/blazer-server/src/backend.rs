@@ -107,10 +107,20 @@ fn fill_metadata_gaps_indexed(
     config: &mut LlmConfig,
     catalog: &blazer_common::models_dev::IndexedCatalog,
 ) {
+    // The window of an endpoint the person runs is what it was started with, and
+    // the catalogue only knows what the weights could hold. Filled in here, its
+    // figure became a per-model one, which every reader takes for the person's
+    // word: a llama.cpp set to 32k was told it had 1M, so nothing was ever
+    // compacted and the conversation outgrew the server.
+    let windows = blazer_common::models_dev::provider_window_is_ceiling(config.source.as_str())
+        .then(|| config.model_context_sizes.clone());
     let entry =
         select_catalog_enrichment(provider_id, &config.base_url, catalog.entries()).cloned();
     enrich_provider_metadata(config, entry);
     enrich_provider_metadata_from_origins(config, catalog);
+    if let Some(windows) = windows {
+        config.model_context_sizes = windows;
+    }
     apply_model_overrides(config);
 }
 
@@ -6381,6 +6391,32 @@ pub(crate) mod tests {
             cfg.model_metadata_source.get(model).map(String::as_str),
             Some("proveedor")
         );
+    }
+
+    fn filled(source: ProviderSource, context_size: u32, own: Option<u32>) -> LlmConfig {
+        let model = "mimo-v2.6-pro";
+        let mut cfg = LlmConfig { source, context_size, ..local_provider("Mine", model) };
+        if let Some(own) = own {
+            cfg.model_context_sizes.insert(model.into(), own);
+        }
+        let catalog = blazer_common::models_dev::baked_snapshot();
+        fill_metadata_gaps_indexed("mine", &mut cfg, &indexed(&catalog));
+        cfg
+    }
+
+    #[test]
+    fn the_catalogue_does_not_replace_the_window_of_an_endpoint_of_ones_own() {
+        for source in [ProviderSource::Local, ProviderSource::Lan] {
+            let cfg = filled(source, 32_768, None);
+            assert_eq!(cfg.context_size_for_active_model(), 32_768);
+        }
+        let own = filled(ProviderSource::Lan, 32_768, Some(65_536));
+        assert_eq!(own.context_size_for_active_model(), 65_536, "a per-model figure stays");
+    }
+
+    #[test]
+    fn the_catalogue_still_sizes_the_models_of_a_cloud_provider() {
+        assert!(filled(ProviderSource::Cloud, 32_768, None).context_size_for_active_model() > 32_768);
     }
 
     #[test]
