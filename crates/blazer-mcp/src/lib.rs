@@ -10,10 +10,12 @@ pub mod connection_manager;
 pub mod asks;
 pub mod card;
 pub mod client;
+pub mod expand;
 pub mod hook;
 pub mod oauth;
 pub mod protocol;
 pub mod registry;
+pub mod result;
 pub mod transport;
 #[cfg(all(test, unix))]
 mod supervision_tests;
@@ -35,24 +37,13 @@ pub use client::McpClient;
 pub use connection_manager::{
     config_reaches_outside, McpConnectionManager, McpEvent, McpLimits, McpServerStatus,
 };
+pub use expand::{expand_env_vars, expand_server_config};
 pub use hook::McpDetectionHook;
 pub use mcp_config::McpConfig;
-// Removed from this history: it came from another project and was rewritten later.
-                                }
-                            },
-                        };
+pub use result::mcp_result_to_string;
+pub use types::*;
 
-                        result =
-                            format!("{}{}{}", &result[..start], replacement, &result[end + 1..]);
-                        // Continue scanning from where the replacement ends
-                        search_from = start + replacement.len();
-                    }
-                }
-            }
-        }
-    }
-    result
-}
+pub mod mcp_config;
 
 /// The tools a connector's card lists in `always_ask`
 /// (`_meta["dev.blazer/connector"]` of the handshake), the ones that ask a
@@ -115,42 +106,6 @@ pub fn wrap_untrusted_mcp_error(server: &str, tool: &str, reason: &str) -> Strin
     )
 }
 
-/// Expand env vars in every string field of a `McpServerConfig`.
-/// Returns a new owned config; the original is not modified.
-pub fn expand_server_config(config: &McpServerConfig) -> McpServerConfig {
-    let mut expanded = McpServerConfig {
-// Removed from this history: it came from another project and was rewritten later.
-        headers: config
-            .headers
-            .iter()
-            .map(|(name, value)| (name.clone(), expand_env_vars(value)))
-            .collect(),
-        url: config.url.as_deref().map(expand_env_vars),
-        bearer_token_env: config.bearer_token_env.clone(),
-        server_type: config.server_type.clone(),
-        oauth: config.oauth.clone(),
-        tool_timeout_secs: config.tool_timeout_secs,
-        trust_read_only_hints: config.trust_read_only_hints,
-    };
-
-    // The key is read here, at the moment of connecting, and travels as a
-    // header. It is not written back: `config` is what goes to the file.
-    if let Some(variable) = &config.bearer_token_env {
-        if let Ok(key) = std::env::var(variable) {
-            let written = expanded
-                .headers
-                .keys()
-                .any(|name| name.eq_ignore_ascii_case("authorization"));
-            if !written {
-                expanded
-                    .headers
-                    .insert("Authorization".to_string(), format!("Bearer {key}"));
-            }
-        }
-    }
-    expanded
-}
-
 /// The revision of the protocol Blazer speaks. A server is told this one.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -158,117 +113,6 @@ pub const PROTOCOL_VERSION: &str = "2025-06-18";
 /// one it speaks, which is often an older one: it still works, because the
 /// protocol only adds.
 pub const KNOWN_PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
-
-// ---------------------------------------------------------------------------
-// Transport layer
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// MCP result → string conversion
-// ---------------------------------------------------------------------------
-
-/// Convert an MCP tool call result to a string for the model.
-///
-/// Content type handling:
-/// - `text`     → the text itself
-/// - `image`    → `[Image: <mime_type>]` with a short base64 preview
-/// - `resource` → `[Resource: <uri>]` plus text content if present
-///
-/// Mixed content is joined with newlines.
-/// If all content is empty, returns an empty string.
-pub fn mcp_result_to_string(result: &CallToolResult) -> String {
-    let parts: Vec<String> = result
-        .content
-        .iter()
-        .map(|c| match c {
-            McpContent::Text { text } => text.clone(),
-            McpContent::Image { data, mime_type } => {
-                // Saved to disk and handed over by path: the agent lifts any
-                // `path: <image>` line into an image the model can see.
-                if let Some(path) = save_mcp_image(data, mime_type) {
-                    return format!("[Image: {}]\npath: {}", mime_type, path.display());
-                }
-                let preview_len = data.len().min(32);
-                let preview = &data[..preview_len];
-                let ellipsis = if data.len() > 32 { "…" } else { "" };
-                format!(
-                    "[Image: {} | base64 preview: {}{}]",
-                    mime_type, preview, ellipsis
-                )
-            }
-            McpContent::Resource { resource } => {
-                let mut parts = vec![format!("[Resource: {}]", resource.uri)];
-                if let Some(ref text) = resource.text {
-// Removed from this history: it came from another project and was rewritten later.
-                    parts.push(format!("[Binary resource: {}]", mime));
-                }
-                parts.join("\n")
-            }
-            McpContent::Audio { mime_type, .. } => format!("[Audio: {}]", mime_type),
-            McpContent::ResourceLink {
-                uri,
-                name,
-                mime_type,
-            } => {
-                let mut line = format!("[Resource link: {}", uri);
-                if let Some(name) = name.as_deref().filter(|name| !name.is_empty()) {
-                    line.push_str(&format!(" | {}", name));
-                }
-                if let Some(mime) = mime_type {
-                    line.push_str(&format!(" | {}", mime));
-                }
-                line.push(']');
-                line
-            }
-            McpContent::Unknown => "[Content of a type Blazer cannot show]".to_string(),
-        })
-        .collect();
-
-    parts.join("\n")
-}
-
-/// Write an image an MCP tool returned to `~/.blazer/tmp/mcp-images/`, so it
-/// reaches the model as an image instead of base64 text.
-fn save_mcp_image(data: &str, mime_type: &str) -> Option<std::path::PathBuf> {
-    use base64::Engine;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let ext = match mime_type {
-        "image/png" => "png",
-        "image/jpeg" | "image/jpg" => "jpg",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        _ => return None,
-    };
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data.trim())
-        .ok()?;
-    let dir = blazer_common::machine_guard::scratch_dir("tmp").join("mcp-images");
-    std::fs::create_dir_all(&dir).ok()?;
-    // The model has seen them by the next turn: a day is plenty.
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        let day = std::time::Duration::from_secs(24 * 3600);
-        for entry in entries.flatten() {
-            let old = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age > day);
-            if old {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!("{stamp}-{}-{n}.{ext}", std::process::id()));
-    std::fs::write(&path, bytes).ok()?;
-    Some(path)
-}
 
 #[cfg(test)]
 mod tests {
@@ -308,24 +152,6 @@ mod tests {
         assert_eq!(got, vec!["a".to_string(), "b".to_string()]);
     }
 
-// Removed from this history: it came from another project and was rewritten later.
-                m
-            },
-            headers: HashMap::new(),
-            bearer_token_env: None,
-            url: None,
-            server_type: "stdio".to_string(),
-            tool_timeout_secs: None,
-            trust_read_only_hints: false,
-            oauth: None,
-        };
-        let expanded = expand_server_config(&cfg);
-        assert_eq!(expanded.command.as_deref(), Some("/home/user/bin/server"));
-        assert_eq!(expanded.args[1], "/home/user");
-        assert_eq!(
-            expanded.env.get("PATH").map(|s| s.as_str()),
-            Some("/home/user/bin")
-        );
 // Removed from this history: it came from another project and was rewritten later.
     }
 
@@ -409,119 +235,6 @@ mod tests {
             connector_untrusted_output(Some(&serde_json::json!({ "other": 1 }))),
             None
         );
-    }
-
-    // ---- mcp_result_to_string ----------------------------------------------
-
-    #[test]
-    fn test_result_to_string_text() {
-        let result = CallToolResult {
-            content: vec![McpContent::Text {
-                text: "hello".to_string(),
-            }],
-            is_error: false,
-        };
-        assert_eq!(mcp_result_to_string(&result), "hello");
-    }
-
-    // 2026-09-19 design, built 2026-10-31: an image an MCP returns (a CAD
-    // render, a diagram) reached the model as 32 characters of base64. Saved
-    // to a file, the `path:` line makes the agent loop hand it over as an
-    // image, the way read_file and generate_image already do.
-    #[test]
-    fn an_image_result_is_saved_and_handed_over_by_path() {
-        use base64::Engine;
-        let png = [0x89u8, b'P', b'N', b'G', 1, 2, 3];
-        let result = CallToolResult {
-            content: vec![
-                McpContent::Text {
-                    text: "Rendered.".into(),
-                },
-                McpContent::Image {
-                    data: base64::engine::general_purpose::STANDARD.encode(png),
-                    mime_type: "image/png".to_string(),
-                },
-            ],
-            is_error: false,
-        };
-        let s = mcp_result_to_string(&result);
-        let path = s
-            .lines()
-            .find_map(|line| line.strip_prefix("path: "))
-            .unwrap_or_else(|| panic!("no path line in {s}"));
-        assert!(path.ends_with(".png"), "{path}");
-        assert_eq!(std::fs::read(path).unwrap(), png);
-        assert!(s.starts_with("Rendered."));
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn test_result_to_string_resource_with_text() {
-        let result = CallToolResult {
-            content: vec![McpContent::Resource {
-// Removed from this history: it came from another project and was rewritten later.
-                },
-            }],
-            is_error: false,
-        };
-        let s = mcp_result_to_string(&result);
-        assert!(s.contains("[Resource: file:///foo.txt]"));
-        assert!(s.contains("file contents"));
-    }
-
-    #[test]
-    fn test_result_to_string_resource_binary() {
-        let result = CallToolResult {
-            content: vec![McpContent::Resource {
-// Removed from this history: it came from another project and was rewritten later.
-                    blob: Some("BASE64==".to_string()),
-                },
-            }],
-            is_error: false,
-        };
-        let s = mcp_result_to_string(&result);
-        assert!(s.contains("[Resource: file:///img.png]"));
-        assert!(s.contains("[Binary resource: image/png]"));
-    }
-
-    #[test]
-    fn test_result_to_string_mixed() {
-        let result = CallToolResult {
-            content: vec![
-// Removed from this history: it came from another project and was rewritten later.
-                },
-            ],
-            is_error: false,
-        };
-        assert_eq!(mcp_result_to_string(&result), "line one\nline two");
-    }
-
-    /// Blazer now announces protocol 2025-06-18, so a server may answer with
-    /// the content that revision and 2025-03-26 added: `audio` and
-    /// `resource_link`. One unreadable item used to fail the whole call, text
-    /// included; and a type from a later revision must not do it either.
-    #[test]
-    fn a_result_with_newer_content_types_is_still_read() {
-        let raw = serde_json::json!({
-            "content": [
-                { "type": "text", "text": "hecho" },
-                { "type": "audio", "data": "UklGRg==", "mimeType": "audio/wav" },
-                {
-                    "type": "resource_link",
-                    "uri": "file:///informe.pdf",
-                    "name": "informe.pdf",
-                    "mimeType": "application/pdf"
-                },
-                { "type": "something_from_2030", "whatever": 1 }
-            ],
-            "structuredContent": { "ok": true }
-        });
-        let result: CallToolResult =
-            serde_json::from_value(raw).expect("a modern tool result could not be read");
-        let s = mcp_result_to_string(&result);
-        assert!(s.contains("hecho"), "{s}");
-        assert!(s.contains("[Audio: audio/wav]"), "{s}");
-        assert!(s.contains("[Resource link: file:///informe.pdf"), "{s}");
     }
 
 }
