@@ -102,8 +102,12 @@ account first and then set `host = "0.0.0.0"` in `blazer-server.toml`. The model
 ```bash
 cargo build --release -p blazer-client    # binary: `blazer`
 cp examples/client.example.toml blazer-client.toml # mode = "direct" or "server"
+export OPENROUTER_API_KEY=sk-or-...       # the example talks to OpenRouter
 ./target/release/blazer
 ```
+
+For another provider or your own model, open `/provider` inside, or copy
+`examples/blazer-providers.example.json` to `~/.blazer/providers.json`.
 
 ## Where things are
 

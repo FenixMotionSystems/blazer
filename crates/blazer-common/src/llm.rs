@@ -108,6 +108,22 @@ pub(crate) fn normalize_http_error_impl(status: u16, body: &str) -> String {
     }
 }
 
+/// What to add to a refusal when the request carried no key at all.
+///
+/// A provider that refuses a key says so. One that got none says things like
+/// «No cookie auth credentials found» (OpenRouter), and whoever has just
+/// installed Blazer cannot tell from that what is missing. Only Blazer knows it
+/// sent nothing. A provider that signs in with its own header sent something.
+fn no_key_note(status: u16, api_key: &str, headers_sign_in: bool) -> &'static str {
+    if !matches!(status, 401 | 403) || !api_key.trim().is_empty() || headers_sign_in {
+        return "";
+    }
+    "\n\nNo se envió ninguna clave: este proveedor no tiene una guardada. Ponla en su \
+     variable de entorno, con /provider en la terminal o en Ajustes → Proveedores en la web. / \
+     No key was sent: this provider has none stored. Set its environment variable, use \
+     /provider in the terminal, or Settings → Providers on the web."
+}
+
 /// The provider's `Retry-After`, rendered so the agent loop can read it.
 ///
 /// `LlmProvider::stream_completion` surfaces failures as a message string and
@@ -5392,8 +5408,9 @@ impl LlmProvider for OpenAiCompatClient {
                                     &format!("HTTP {status} {snippet}"),
                                 );
                                 return Err(format!(
-                                    "{hint}{}",
-                                    Self::normalize_http_error(status, &snippet)
+                                    "{hint}{}{}",
+                                    Self::normalize_http_error(status, &snippet),
+                                    no_key_note(status, &api_key, !extra_headers.is_empty())
                                 ));
                             }
                             Err(error) => {
@@ -7383,7 +7400,11 @@ impl LlmProvider for AnthropicCompatClient {
                     let hint = retry_hint_prefix(resp.headers());
                     let body = resp.text().await.unwrap_or_default();
                     let snippet: String = body.chars().take(300).collect();
-                    return Err(format!("{hint}{}", normalize_http_error_impl(status, &snippet)));
+                    return Err(format!(
+                        "{hint}{}{}",
+                        normalize_http_error_impl(status, &snippet),
+                        no_key_note(status, &api_key, !extra_headers.is_empty())
+                    ));
                 }
 
                 let mut stream = resp.bytes_stream();
@@ -10525,6 +10546,25 @@ mod native_tool_tests {
         assert_eq!(models, vec!["meta/muse-ember-1.1:free", "some/model", "other/model"]);
         assert_eq!(contexts.get("meta/muse-ember-1.1:free"), Some(&1_048_576));
         assert_eq!(contexts.len(), 1, "no number, no window");
+    }
+
+    #[test]
+    fn a_refusal_says_when_no_key_was_sent() {
+        assert!(no_key_note(401, " ", false).contains("No key was sent"));
+        assert!(no_key_note(403, "", false).contains("No se envió ninguna clave"));
+        assert_eq!(no_key_note(401, "sk-wrong", false), "", "the provider names a bad key");
+        assert_eq!(no_key_note(401, "", true), "", "signed in with a header of its own");
+        assert_eq!(no_key_note(429, "", false), "");
+        // The note must not change how the failure is classified.
+        let said = format!(
+            "{}{}",
+            normalize_http_error_impl(401, "No cookie auth credentials found"),
+            no_key_note(401, "", false)
+        );
+        assert_eq!(
+            crate::provider_error::classify(None, &said),
+            crate::provider_error::ProviderErrorKind::Auth
+        );
     }
 
     #[test]
