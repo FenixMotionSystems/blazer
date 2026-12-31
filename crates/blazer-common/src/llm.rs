@@ -114,8 +114,15 @@ pub(crate) fn normalize_http_error_impl(status: u16, body: &str) -> String {
 /// «No cookie auth credentials found» (OpenRouter), and whoever has just
 /// installed Blazer cannot tell from that what is missing. Only Blazer knows it
 /// sent nothing. A provider that signs in with its own header sent something.
-fn no_key_note(status: u16, api_key: &str, headers_sign_in: bool) -> &'static str {
-    if !matches!(status, 401 | 403) || !api_key.trim().is_empty() || headers_sign_in {
+fn no_key_note(status: u16, api_key: &str, headers: &[(String, String)]) -> &'static str {
+    let signs_in = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        ["key", "token", "auth", "cookie", "secret"].iter().any(|word| name.contains(word))
+    };
+    if !matches!(status, 401 | 403)
+        || !api_key.trim().is_empty()
+        || headers.iter().any(|(name, _)| signs_in(name))
+    {
         return "";
     }
     "\n\nNo se envió ninguna clave: este proveedor no tiene una guardada. Ponla en su \
@@ -5410,7 +5417,7 @@ impl LlmProvider for OpenAiCompatClient {
                                 return Err(format!(
                                     "{hint}{}{}",
                                     Self::normalize_http_error(status, &snippet),
-                                    no_key_note(status, &api_key, !extra_headers.is_empty())
+                                    no_key_note(status, &api_key, &extra_headers)
                                 ));
                             }
                             Err(error) => {
@@ -7403,7 +7410,7 @@ impl LlmProvider for AnthropicCompatClient {
                     return Err(format!(
                         "{hint}{}{}",
                         normalize_http_error_impl(status, &snippet),
-                        no_key_note(status, &api_key, !extra_headers.is_empty())
+                        no_key_note(status, &api_key, &extra_headers)
                     ));
                 }
 
@@ -10550,16 +10557,17 @@ mod native_tool_tests {
 
     #[test]
     fn a_refusal_says_when_no_key_was_sent() {
-        assert!(no_key_note(401, " ", false).contains("No key was sent"));
-        assert!(no_key_note(403, "", false).contains("No se envió ninguna clave"));
-        assert_eq!(no_key_note(401, "sk-wrong", false), "", "the provider names a bad key");
-        assert_eq!(no_key_note(401, "", true), "", "signed in with a header of its own");
-        assert_eq!(no_key_note(429, "", false), "");
+        let with = |name: &str| vec![(name.to_string(), "x".to_string())];
+        assert!(no_key_note(401, " ", &[]).contains("No key was sent"));
+        assert!(no_key_note(403, "", &with("HTTP-Referer")).contains("No se envió ninguna clave"));
+        assert_eq!(no_key_note(401, "sk-wrong", &[]), "", "the provider names a bad key");
+        assert_eq!(no_key_note(401, "", &with("api-key")), "", "signed in with a header of its own");
+        assert_eq!(no_key_note(429, "", &[]), "");
         // The note must not change how the failure is classified.
         let said = format!(
             "{}{}",
             normalize_http_error_impl(401, "No cookie auth credentials found"),
-            no_key_note(401, "", false)
+            no_key_note(401, "", &[])
         );
         assert_eq!(
             crate::provider_error::classify(None, &said),
