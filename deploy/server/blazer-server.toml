@@ -21,7 +21,7 @@ allow_outbound_api = true
 # ocr_provider = "ocr"
 # Dedicated provider for session-title generation (tiny title model).
 # Falls back to the active provider when unset.
-title_provider = "gemma-title"
+# title_provider = "title"
 
 # ---- OCR model via llama.cpp (OCR endpoint backend) ----
 # Run on the GPU box, e.g.:
@@ -74,20 +74,21 @@ reasoning_effort = "none"
 # slot_cache_to_disk = true
 # slot_cache_max_gb = 10
 
-# ---- Gemma title model (session naming, dedicated endpoint) ----
-[providers.gemma-title]
-label = "Gemma Title"
-provider = "openai_compat"
-source = "local"
-base_url = "http://host.docker.internal:11436/v1"
-api_key_env = ""
-model_name = "gemma-title"
-models = ["gemma-title"]
-context_size = 8192
-temperature = 0.2
-max_tokens = 32
-top_p = 0.95
-stop_sequences = []
+# ---- Small title model (optional: session naming on its own endpoint) ----
+# Uncomment it together with `title_provider` above.
+# [providers.title]
+# label = "Titles"
+# provider = "openai_compat"
+# source = "local"
+# base_url = "http://host.docker.internal:11436/v1"
+# api_key_env = ""
+# model_name = "your-title-model-name"
+# models = ["your-title-model-name"]
+# context_size = 8192
+# temperature = 0.2
+# max_tokens = 32
+# top_p = 0.95
+# stop_sequences = []
 
 # ---- Anthropic cloud (optional) ----
 # Model ids are yours to fill in: every published example names none, so that

@@ -102,7 +102,7 @@ of reopening setup mode. Configure a user/API key in clients that need access.
 The container listens on port `8080` internally, bound to `127.0.0.1:8181` on
 the host. Point your reverse proxy (nginx, Caddy) at `localhost:8181`. A home
 server reached directly over the LAN or Tailscale can set
-`BLAZER_BIND_ADDRESS=0.0.0.0` in `.env` instead; anyone on that network then
+`BLAZER_BIND_ADDRESS=0.0.0.0` in `.env.local` instead; anyone on that network then
 reaches the login page, so keep it to networks you trust. Do not
 publish the runner's port. Set a nonempty `BLAZER_RUNNER_TOKEN` on both server
 and runner: Compose refuses to start without it, and a runner without the token
