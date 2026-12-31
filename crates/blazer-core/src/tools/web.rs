@@ -41,6 +41,7 @@ fn ssrf_protection_enabled() -> bool {
     ssrf_blocking_from(std::env::var("BLAZER_BLOCK_PRIVATE_FETCH").ok().as_deref())
 }
 
+// Derived from claurst (GPL-3.0), like the entity handling below. See NOTICE.
 // Removed from this history: it came from another project and was rewritten later.
 
 fn extract_title(html: &str) -> Option<String> {

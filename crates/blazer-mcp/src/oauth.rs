@@ -1,5 +1,8 @@
 //! OAuth for remote MCP servers.
 //!
+//! Derived in part from claurst (https://github.com/Kuberwastaken/claurst),
+//! GPL-3.0, and changed for Blazer. See NOTICE.
+//!
 //! The MCP specification hands authorization to OAuth and leaves three things to
 //! the server: where its authorization server lives (RFC 9728), which endpoints
 //! that one has (RFC 8414) and whether it registers a client on its own

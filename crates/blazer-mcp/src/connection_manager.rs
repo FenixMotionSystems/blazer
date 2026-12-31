@@ -1,3 +1,6 @@
+// Derived in part from claurst (https://github.com/Kuberwastaken/claurst),
+// GPL-3.0, and changed for Blazer. See NOTICE.
+
 // Keeps each MCP server apart from the agent that uses it: a server that hangs,
 // dies or never starts costs the caller an error, never a stuck turn. The
 // manager notices on its own, recovers in the background within a limit, and
