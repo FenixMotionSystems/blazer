@@ -1013,29 +1013,23 @@ fn token_from_response(
 }
 
 /// Exchanges an authorization code for an access token.
-#[allow(clippy::too_many_arguments)]
-pub async fn exchange_code(
-    token_endpoint: &str, code: &str, verifier: &str, redirect_uri: &str,
-    client_id: &str, client_secret: Option<&str>, resource: Option<&str>, server_name: &str,
-) -> anyhow::Result<McpToken> {
+pub async fn exchange_code(pending: &PendingLogin, code: &str) -> anyhow::Result<McpToken> {
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
     let mut fields: Vec<(&str, String)> = vec![
         ("grant_type", "authorization_code".into()),
         ("code", code.into()),
-        ("code_verifier", verifier.into()),
-        ("redirect_uri", redirect_uri.into()),
-        ("client_id", client_id.into()),
+        ("code_verifier", pending.verifier.clone()),
+        ("redirect_uri", pending.redirect_uri.clone()),
+        ("client_id", pending.client_id.clone()),
     ];
-    if let Some(secret) = client_secret {
-        fields.push(("client_secret", secret.into()));
+    if let Some(secret) = &pending.client_secret {
+        fields.push(("client_secret", secret.clone()));
     }
-    if let Some(resource) = resource {
-        fields.push(("resource", resource.into()));
-    }
+    fields.push(("resource", pending.resource.clone()));
     let response = http
-        .post(token_endpoint)
+        .post(&pending.token_endpoint)
         .form(&fields)
         .send()
         .await
@@ -1054,7 +1048,7 @@ pub async fn exchange_code(
     let body: serde_json::Value = response.json().await.map_err(|error| {
         anyhow::anyhow!("the token endpoint answered with something that is not JSON: {error}")
     })?;
-    token_from_response(server_name, body)
+    token_from_response(&pending.server_name, body)
 }
 
 /// Answers a login: takes the state it names, exchanges the code and stores the
@@ -1065,17 +1059,7 @@ pub async fn finish_login(state: &str, code: &str) -> anyhow::Result<McpToken> {
             "no login is waiting for this answer (unknown or expired state); start it again from the app"
         )
     })?;
-    let token = exchange_code(
-        &pending.token_endpoint,
-        code,
-        &pending.verifier,
-        &pending.redirect_uri,
-        &pending.client_id,
-        pending.client_secret.as_deref(),
-        Some(&pending.resource),
-        &pending.server_name,
-    )
-    .await?;
+    let token = exchange_code(&pending, code).await?;
     store_mcp_token(&token)?;
     Ok(token)
 }
