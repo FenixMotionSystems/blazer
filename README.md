@@ -65,8 +65,9 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 
 `blazer update` keeps it current, and uninstalling is deleting one file.
 Installing, updating, uninstalling and the Docker server are all in
-**[docs/install.md](docs/install.md)**. While this repository is private the
-raw URL above only works inside it: run `sh install.sh` from a clone instead.
+**[docs/install.md](docs/install.md)**. This is an early version: until the
+first release is published there is no binary to download, and the installer
+says so. Build it from source, as below.
 
 The quickstart below builds everything from source.
 

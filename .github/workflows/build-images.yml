@@ -5,10 +5,9 @@ name: Build images (GitHub-hosted)
 # then only pulls and restarts — seconds instead of a ~50-minute build competing
 # with the live server for CPU and memory.
 #
-# Note on runner size: this repository is private, so `ubuntu-latest` is a
-# 2-core / 7 GB machine — smaller than the deploy box. The Rust dependency graph here
-# (lance/datafusion) is heavy, so the cache below matters, and a cold build may
-# be slow. If it turns out too slow or too tight, switch `runs-on` to a larger
+# Note on runner size: `ubuntu-latest` is a small machine, and smaller still in a
+# private repository. The Rust dependency graph here (lance/datafusion) is heavy,
+# so the cache below matters, and a cold build may be slow. If it turns out too slow or too tight, switch `runs-on` to a larger
 # runner (paid) or keep the self-hosted path in deploy.yml.
 #
 # This does NOT deploy. Pairing it with a pull-and-restart job is the follow-up;

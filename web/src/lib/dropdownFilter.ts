@@ -28,7 +28,7 @@ export function dropdownNeedsFilter(optionCount: number): boolean {
 /**
  * Lowercase and no accents. Punctuation STAYS: `orbit-api` is a repo name and
  * has to be typeable, and dropping the `/` would make `acme` match inside
- * `acme/nexus` in a way nobody typed.
+ * `acme/orbit` in a way nobody typed.
  */
 export function foldDropdownText(value: string): string {
   return value

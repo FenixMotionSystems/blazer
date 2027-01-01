@@ -16,8 +16,8 @@ GitHub hides drafts and pre-releases from the "latest release" endpoint, so an
 installer that says *there is no release yet* usually means *nothing has been
 published yet*, not that the network is broken.
 
-While this repository is private, every download of a release needs a token
-(`BLAZER_GITHUB_TOKEN`); the public channel needs none.
+Downloading a release needs no token. `BLAZER_GITHUB_TOKEN` is only for a
+private fork that publishes its own.
 
 ## Install the terminal UI
 
@@ -27,8 +27,7 @@ While this repository is private, every download of a release needs a token
 curl -fsSL https://raw.githubusercontent.com/FenixMotionSystems/blazer/main/install.sh | sh
 ```
 
-While the repository is private that URL does not work for anyone outside it;
-use a clone instead:
+Or from a clone:
 
 ```bash
 git clone <this-repo> blazer && cd blazer
@@ -79,7 +78,7 @@ Both scripts read the same environment variables. Nothing here is required.
 | `BLAZER_INSTALL_DIR` | `~/.local/bin` (`%LOCALAPPDATA%\Programs\Blazer` on Windows) | where the binary goes |
 | `BLAZER_API_BASE` | `https://api.github.com` | release metadata; only for mirrors and the tests |
 | `BLAZER_RELEASE_BASE` | `https://github.com/<repo>/releases/download` | where the assets are; only for mirrors and the tests |
-| `BLAZER_GITHUB_TOKEN` | unset | a GitHub token, only while the repository is private: without one GitHub answers 404 and the script cannot tell that from "no release yet" |
+| `BLAZER_GITHUB_TOKEN` | unset | a GitHub token, only for a private repository: without one GitHub answers 404 and the script cannot tell that from "no release yet" |
 
 `blazer update` reads `BLAZER_REPO` too, so a fork sets one variable and both
 the installer and the updater use it. `BLAZER_UPDATE_REPO` is the name the

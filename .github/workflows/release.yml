@@ -15,21 +15,21 @@ name: Release (draft)
 #
 # ## Which runners — THE ONE SWITCH
 #
-# The repository is private today and the organisation is on GitHub Free with
-# no included minutes, so a private workflow must run on our own machines:
+# A private copy of this repository has no included minutes on GitHub Free, so
+# there the workflow must run on our own machines:
 # `[self-hosted, linux-pc]` and `[self-hosted, windows-pc]`. The Linux one is a
 # bubblewrap Ubuntu 24.04, which is also where Linux binaries must be built
 # (never on the laptop's Arch: that glibc is newer than anyone else's).
 #
-# The day the repository is public this flips BY ITSELF: public repositories get
+# In the public repository this flips BY ITSELF: public repositories get
 # free GitHub-hosted runners, and on a public repository our own runners must
-# never be used again, because a tag pushed by anyone with write access would
+# never be used, because a tag pushed by anyone with write access would
 # then execute code on a personal machine.
 #
 # The rule lives in one expression, repeated in each job because GitHub gives
 # `runs-on` no place to share it:
 #
-#     private repo            -> self-hosted (today)
+#     private repo            -> self-hosted
 #     public repo             -> GitHub-hosted (ubuntu-22.04, windows-2022)
 #
 # If it ever guesses wrong, set the repository variable
@@ -259,10 +259,9 @@ jobs:
 
   build-macos:
     name: Build ${{ matrix.asset }} (prepared, disabled)
-    # OFF by default and it stays off while the repository is private: there is
-    # no Mac runner of ours, and GitHub's Macs need minutes we do not have.
-    # Turn it on with the repository variable BLAZER_RELEASE_MACOS=true once the
-    # repository is public. Until then `blazer update` on a Mac says, honestly,
+    # OFF by default: there is no Mac runner of ours, and GitHub's Macs are only
+    # free in a public repository. Turn it on there with the repository variable
+    # BLAZER_RELEASE_MACOS=true. Until then `blazer update` on a Mac says, honestly,
     # that the release has no binary for it.
     if: vars.BLAZER_RELEASE_MACOS == 'true'
     needs: [check, install-scripts]

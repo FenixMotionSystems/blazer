@@ -93,7 +93,7 @@ describe('the dropdown with a long list', () => {
 
   test('typing narrows the rows, accents and case folded', () => {
     openDropdown(REPOS);
-    type('nexus');
+    type('orbit');
     expect(rows()).toEqual(['FenixMotionSystems/orbit-api', 'FenixMotionSystems/orbit-deck']);
 
     type('FÉNIX-PANEL');
@@ -138,7 +138,7 @@ describe('the dropdown with a long list', () => {
     expect(document.getElementById(activeOptionId() ?? '')?.textContent?.trim()).toBe('acme/correo');
     press('ArrowDown');
     press('ArrowDown');
-    type('acme nexus');
+    type('acme orbit');
     expect(rows()).toEqual([]);
     type('acme');
     expect(document.getElementById(activeOptionId() ?? '')?.textContent?.trim()).toBe('acme/correo');
@@ -146,7 +146,7 @@ describe('the dropdown with a long list', () => {
 
   test('Escape closes and hands the focus back to the button', () => {
     const { trigger } = openDropdown(REPOS);
-    type('nexus');
+    type('orbit');
     press('Escape');
     expect(document.querySelector('.dropdown-pop')).toBeNull();
     expect(document.activeElement).toBe(trigger);
@@ -155,7 +155,7 @@ describe('the dropdown with a long list', () => {
 
   test('a chosen row reports its value and closes', () => {
     const { picked } = openDropdown(REPOS);
-    type('nexus');
+    type('orbit');
     const row = [...document.querySelectorAll('.dropdown-option')].find(
       (option) => option.textContent?.trim() === 'FenixMotionSystems/orbit-deck',
     ) as HTMLButtonElement;

@@ -33,15 +33,15 @@ describe('filterDropdownOptions', () => {
   });
 
   test('a word narrows the list to the rows that contain it', () => {
-    expect(values(filterDropdownOptions(REPOS, 'nexus'))).toEqual([
+    expect(values(filterDropdownOptions(REPOS, 'orbit'))).toEqual([
       'FenixMotionSystems/orbit-api',
       'FenixMotionSystems/orbit-deck',
     ]);
   });
 
   test('case does not matter', () => {
-    expect(values(filterDropdownOptions(REPOS, 'NEXUS'))).toEqual(
-      values(filterDropdownOptions(REPOS, 'nexus')),
+    expect(values(filterDropdownOptions(REPOS, 'ORBIT'))).toEqual(
+      values(filterDropdownOptions(REPOS, 'orbit')),
     );
   });
 
@@ -70,7 +70,7 @@ describe('filterDropdownOptions', () => {
   test('every word has to match, in any order', () => {
     expect(values(filterDropdownOptions(REPOS, 'acme correo'))).toEqual(['acme/correo']);
     expect(values(filterDropdownOptions(REPOS, 'correo acme'))).toEqual(['acme/correo']);
-    expect(values(filterDropdownOptions(REPOS, 'acme nexus'))).toEqual([]);
+    expect(values(filterDropdownOptions(REPOS, 'acme orbit'))).toEqual([]);
   });
 
   test('a filter nobody answers is an empty list, not the whole catalogue', () => {
