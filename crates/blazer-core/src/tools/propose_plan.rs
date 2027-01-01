@@ -14,7 +14,12 @@ pub const APPROVE_OPTION: &str = "Aceptar";
 pub const REJECT_OPTION: &str = "Rechazar";
 
 /// The question the host asks on the model's behalf.
-pub const GATE_QUESTION: &str = "¿Apruebas este plan de investigación?";
+pub fn gate_question() -> &'static str {
+    blazer_common::lang::pick(
+        "Do you approve this research plan?",
+        "¿Apruebas este plan de investigación?",
+    )
+}
 
 #[derive(Clone, Debug)]
 pub struct ProposePlanRequest {
@@ -156,6 +161,13 @@ mod tests {
             verdict_from_answer("   "),
             PlanVerdict::ChangesRequested(_)
         ));
+    }
+
+    #[test]
+    fn the_gate_question_is_asked_in_the_persons_language() {
+        assert_eq!(gate_question(), "¿Apruebas este plan de investigación?");
+        let english = blazer_common::lang::with_spanish(false, gate_question);
+        assert_eq!(english, "Do you approve this research plan?");
     }
 
     #[test]

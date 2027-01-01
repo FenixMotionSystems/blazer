@@ -1,3 +1,4 @@
+use blazer_common::tx;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -350,9 +351,13 @@ pub fn resolve_agent_runtime(
             .collect::<Vec<_>>()
             .join(", ");
         if available.is_empty() {
-            format!("el proveedor '{provider_id}' no está disponible en este runtime")
+            tx!(
+                "the provider '{provider_id}' is not available in this runtime",
+                "el proveedor '{provider_id}' no está disponible en este runtime"
+            )
         } else {
-            format!(
+            tx!(
+                "the provider '{provider_id}' is not available in this runtime; available: {available}",
                 "el proveedor '{provider_id}' no está disponible en este runtime; disponibles: {available}"
             )
         }
@@ -1352,6 +1357,22 @@ provider = "local"
         .expect_err("a provider this runtime lacks must fail before launch");
         assert!(error.contains("no está disponible"), "{error}");
         assert!(error.contains("deepseek"), "{error}");
+
+        let english = blazer_common::lang::with_spanish(false, || {
+            resolve_agent_runtime(
+                &parent,
+                &execute_definition(),
+                None,
+                Some(("gone", &missing)),
+                None,
+            )
+        })
+        .expect_err("a provider this runtime lacks must fail before launch");
+        assert!(
+            english.contains("the provider 'gone' is not available in this runtime"),
+            "{english}"
+        );
+        assert!(english.contains("available:") && english.contains("deepseek"), "{english}");
     }
 
     #[test]

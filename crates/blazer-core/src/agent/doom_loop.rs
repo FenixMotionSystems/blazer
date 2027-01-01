@@ -1,3 +1,6 @@
+use blazer_common::lang::pick;
+use blazer_common::tx;
+
 /// True when the host-capabilities manifest wires a runner workspace (web chat),
 /// i.e. `workspace.runner` is present. Gates the "keep this workspace?" proposal.
 pub(super) fn runner_backed(manifest: Option<&str>) -> bool {
@@ -57,9 +60,9 @@ pub(super) fn repetition_notice(
     tools: &str,
     mode: crate::agent_profile::PermissionMode,
 ) -> String {
-    format!(
-        "Turno detenido: el agente ha pedido {repeats} veces seguidas lo mismo ({tools}) y \
-         no había nadie que lo apruebe o lo rechace. Ninguna de esas llamadas se ha ejecutado. {}",
+    tx!(
+        "Turn stopped: the agent asked for the same thing {repeats} times in a row ({tools}) and there was nobody to approve or reject it. None of those calls ran. {}",
+        "Turno detenido: el agente ha pedido {repeats} veces seguidas lo mismo ({tools}) y no había nadie que lo apruebe o lo rechace. Ninguna de esas llamadas se ha ejecutado. {}",
         how_to_make_it_ask_again(mode)
     )
 }
@@ -74,14 +77,19 @@ pub(super) fn repetition_notice(
 fn how_to_make_it_ask_again(mode: crate::agent_profile::PermissionMode) -> &'static str {
     use crate::agent_profile::PermissionMode;
     match mode {
-        PermissionMode::Yolo => "Dile qué hacer, o quita YOLO para que pueda preguntarte.",
-        PermissionMode::BypassPermissions => {
-            "Dile qué hacer, o sal de un modo que no pregunta (auto/yolo) para que pueda preguntarte."
-        }
-        PermissionMode::Swarm => {
-            "Dile qué hacer, o sal del enjambre para que pueda preguntarte."
-        }
-        _ => "Dile qué hacer.",
+        PermissionMode::Yolo => pick(
+            "Tell it what to do, or turn YOLO off so it can ask you.",
+            "Dile qué hacer, o quita YOLO para que pueda preguntarte.",
+        ),
+        PermissionMode::BypassPermissions => pick(
+            "Tell it what to do, or leave a mode that does not ask (auto/yolo) so it can ask you.",
+            "Dile qué hacer, o sal de un modo que no pregunta (auto/yolo) para que pueda preguntarte.",
+        ),
+        PermissionMode::Swarm => pick(
+            "Tell it what to do, or leave the swarm so it can ask you.",
+            "Dile qué hacer, o sal del enjambre para que pueda preguntarte.",
+        ),
+        _ => pick("Tell it what to do.", "Dile qué hacer."),
     }
 }
 
@@ -98,9 +106,9 @@ pub(super) fn output_repetition_notice(
     tools: &str,
     mode: crate::agent_profile::PermissionMode,
 ) -> String {
-    format!(
-        "Turno detenido: el agente ha recibido el mismo resultado una y otra vez ({tools}) \
-         y no había nadie que lo apruebe o lo rechace. La última llamada no se ha ejecutado. {}",
+    tx!(
+        "Turn stopped: the agent got the same result again and again ({tools}) and there was nobody to approve or reject it. The last call did not run. {}",
+        "Turno detenido: el agente ha recibido el mismo resultado una y otra vez ({tools}) y no había nadie que lo apruebe o lo rechace. La última llamada no se ha ejecutado. {}",
         how_to_make_it_ask_again(mode)
     )
 }
@@ -503,6 +511,16 @@ mod tests {
             notice.contains("Ninguna de esas llamadas se ha ejecutado"),
             "and the person is told nothing ran: {notice}"
         );
+    }
+
+    #[test]
+    fn the_repetition_notice_speaks_english_when_the_person_does() {
+        let notice = blazer_common::lang::with_spanish(false, || {
+            repetition_notice(3, "bash, bash", PermissionMode::Yolo)
+        });
+        assert!(notice.starts_with("Turn stopped:"), "{notice}");
+        assert!(notice.contains("None of those calls ran"), "{notice}");
+        assert!(notice.contains("turn YOLO off"), "{notice}");
     }
 
     /// The notice fired in `auto` on 30-11 and told the person to take YOLO

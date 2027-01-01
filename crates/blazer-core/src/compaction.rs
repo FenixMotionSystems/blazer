@@ -21,6 +21,7 @@
 //! - If user input pushes over limit: compact FIRST, then process input
 //! - Summary gives MORE weight to recent messages (pending work) than old ones
 
+use blazer_common::tx;
 use serde::{Deserialize, Serialize};
 
 // =============================================================================
@@ -928,16 +929,26 @@ pub fn describe_micro_prune(
         }
     }
     if by_tool.is_empty() {
-        return "sin cambios (nada superaba el umbral de poda)".to_string();
+        return blazer_common::lang::pick(
+            "no change (nothing was over the prune threshold)",
+            "sin cambios (nada superaba el umbral de poda)",
+        )
+        .to_string();
     }
     let total_chars: usize = by_tool.values().map(|(_, chars)| chars).sum();
     let total_sections: usize = by_tool.values().map(|(sections, _)| sections).sum();
     let per_tool = by_tool
         .iter()
-        .map(|(name, (sections, chars))| format!("{name} ({sections}×, -{chars} caracteres)"))
+        .map(|(name, (sections, chars))| {
+            tx!(
+                "{name} ({sections}×, -{chars} chars)",
+                "{name} ({sections}×, -{chars} caracteres)"
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ");
-    format!(
+    tx!(
+        "{total_sections} tool results pruned, {total_chars} characters removed: {per_tool}",
         "{total_sections} resultados de herramienta podados, {total_chars} caracteres eliminados: {per_tool}"
     )
 }
@@ -2039,6 +2050,31 @@ mod agent_history_ladder_tests {
             pruned[3].content, history[3].content,
             "the recent half is never touched"
         );
+    }
+
+    #[test]
+    fn the_micro_prune_report_speaks_the_persons_language() {
+        let history = vec![
+            tool_message("bash", &big('a')),
+            tool_message("bash", &big('b')),
+            tool_message("bash", &big('c')),
+            tool_message("bash", &big('d')),
+        ];
+        let pruned = micro_compact_history(&history, &CompactionThresholds::default());
+        let spanish = describe_micro_prune(&history, &pruned);
+        assert!(
+            spanish.contains("resultados de herramienta podados"),
+            "{spanish}"
+        );
+        let english = blazer_common::lang::with_spanish(false, || {
+            describe_micro_prune(&history, &pruned)
+        });
+        assert!(english.contains("tool results pruned"), "{english}");
+        assert!(english.contains("characters removed"), "{english}");
+        let nothing = blazer_common::lang::with_spanish(false, || {
+            describe_micro_prune(&history, &history)
+        });
+        assert!(nothing.starts_with("no change"), "{nothing}");
     }
 
     #[test]
