@@ -42,15 +42,21 @@ fn ssrf_protection_enabled() -> bool {
 }
 
 struct TextBuffer {
-    out: String,
+    lines: Vec<(String, bool)>,
+    current: String,
     pending_space: bool,
+    in_pre: bool,
+    cells_in_row: usize,
 }
 
 impl TextBuffer {
-    fn new(capacity: usize) -> Self {
+    fn new() -> Self {
         Self {
-            out: String::with_capacity(capacity),
+            lines: Vec::new(),
+            current: String::new(),
             pending_space: false,
+            in_pre: false,
+            cells_in_row: 0,
         }
     }
 
@@ -61,50 +67,123 @@ impl TextBuffer {
     }
 
     fn ch(&mut self, ch: char) {
+        if self.in_pre {
+            match ch {
+                '\n' => self.commit_raw_line(),
+                '\r' => {}
+                other => self.current.push(other),
+            }
+            return;
+        }
         if ch.is_whitespace() {
             self.pending_space = true;
             return;
         }
-        if self.pending_space && !self.out.is_empty() && !self.out.ends_with('\n') {
-            self.out.push(' ');
+        if self.pending_space && !self.current.is_empty() {
+            self.current.push(' ');
         }
         self.pending_space = false;
-        self.out.push(ch);
+        self.current.push(ch);
+    }
+
+    fn commit_raw_line(&mut self) {
+        let line = std::mem::take(&mut self.current);
+        self.lines.push((line, true));
     }
 
     fn line_break(&mut self) {
-        self.pending_space = false;
-        if !self.out.is_empty() && !self.out.ends_with('\n') {
-            self.out.push('\n');
+        if self.in_pre {
+            return;
         }
+        self.pending_space = false;
+        self.cells_in_row = 0;
+        let line = self.current.trim_end().to_owned();
+        if !line.is_empty() {
+            self.lines.push((line, false));
+        }
+        self.current.clear();
     }
 
-    fn finish(self) -> String {
-        self.out
-            .split('\n')
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n")
+    fn start_row(&mut self) {
+        self.line_break();
+        self.cells_in_row = 0;
+    }
+
+    fn start_cell(&mut self) {
+        if self.in_pre {
+            return;
+        }
+        if self.cells_in_row > 0 {
+            self.pending_space = false;
+            self.current.push_str(" | ");
+        }
+        self.cells_in_row += 1;
+    }
+
+    fn enter_pre(&mut self) {
+        if self.in_pre {
+            return;
+        }
+        self.line_break();
+        self.in_pre = true;
+        self.pending_space = false;
+        self.current.clear();
+    }
+
+    fn leave_pre(&mut self) {
+        if !self.in_pre {
+            return;
+        }
+        if !self.current.is_empty() {
+            self.commit_raw_line();
+        }
+        self.in_pre = false;
+        self.pending_space = false;
+        self.cells_in_row = 0;
+    }
+
+    fn finish(mut self) -> String {
+        if self.in_pre {
+            if !self.current.is_empty() {
+                self.commit_raw_line();
+            }
+            self.in_pre = false;
+        } else {
+            let line = self.current.trim_end().to_owned();
+            if !line.is_empty() {
+                self.lines.push((line, false));
+            }
+        }
+        let mut out = String::new();
+        for (index, (line, _raw)) in self.lines.iter().enumerate() {
+            if index > 0 {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+        out
     }
 }
 
-fn tag_end(tag: &str) -> Option<usize> {
-    let bytes = tag.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut index = 1;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        match quote {
-            Some(open) if byte == open => quote = None,
-            Some(_) => {}
-            None if byte == b'"' || byte == b'\'' => quote = Some(byte),
-            None if byte == b'>' => return Some(index),
-            None => {}
+fn find_tag_close(rest: &str, quotes_trusted: &mut bool) -> Option<usize> {
+    if *quotes_trusted {
+        let bytes = rest.as_bytes();
+        let mut quote: Option<u8> = None;
+        let mut index = 1;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            match quote {
+                Some(open) if byte == open => quote = None,
+                Some(_) => {}
+                None if byte == b'"' || byte == b'\'' => quote = Some(byte),
+                None if byte == b'>' => return Some(index),
+                None => {}
+            }
+            index += 1;
         }
-        index += 1;
+        *quotes_trusted = false;
     }
-    None
+    rest.find('>')
 }
 
 fn skip_element(content: &str, name: &str) -> usize {
@@ -164,13 +243,10 @@ fn is_block_tag(name: &str) -> bool {
             | "dd"
             | "table"
             | "tr"
-            | "td"
-            | "th"
             | "thead"
             | "tbody"
             | "tfoot"
             | "blockquote"
-            | "pre"
             | "hr"
             | "form"
     )
@@ -230,11 +306,18 @@ fn decode_entity(text: &str) -> Option<(String, usize)> {
 }
 
 fn strip_html(html: &str) -> String {
-    let mut text = TextBuffer::new(html.len());
+    let mut text = TextBuffer::new();
     let bytes = html.as_bytes();
     let mut pos = 0;
+    let mut quotes_trusted = true;
+    let mut tags_possible = true;
     while pos < bytes.len() {
         if bytes[pos] == b'<' {
+            if !tags_possible {
+                text.ch('<');
+                pos += 1;
+                continue;
+            }
             let rest = &html[pos..];
             if rest.starts_with("<!--") {
                 match rest[4..].find("-->") {
@@ -252,7 +335,8 @@ fn strip_html(html: &str) -> String {
                 pos += 1;
                 continue;
             }
-            let Some(close) = tag_end(rest) else {
+            let Some(close) = find_tag_close(rest, &mut quotes_trusted) else {
+                tags_possible = false;
                 text.ch('<');
                 pos += 1;
                 continue;
@@ -265,14 +349,33 @@ fn strip_html(html: &str) -> String {
                 .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == ':' || *ch == '-')
                 .map(|ch| ch.to_ascii_lowercase())
                 .collect();
+            let self_closing = rest[1..close].trim_end().ends_with('/');
             if !closing && (name == "script" || name == "style") {
-                let self_closing = rest[1..close].trim_end().ends_with('/');
                 let content_start = pos + close + 1;
                 pos = if self_closing {
                     content_start
                 } else {
                     content_start + skip_element(&html[content_start..], &name)
                 };
+                continue;
+            }
+            if name == "pre" {
+                if closing {
+                    text.leave_pre();
+                } else if !self_closing {
+                    text.enter_pre();
+                }
+                pos += close + 1;
+                continue;
+            }
+            if !closing && name == "tr" {
+                text.start_row();
+                pos += close + 1;
+                continue;
+            }
+            if !closing && (name == "td" || name == "th") {
+                text.start_cell();
+                pos += close + 1;
                 continue;
             }
             if is_block_tag(&name) {
@@ -288,7 +391,9 @@ fn strip_html(html: &str) -> String {
                 pos += 1;
             }
         } else {
-            let ch = html[pos..].chars().next().unwrap();
+            let Some(ch) = html[pos..].chars().next() else {
+                break;
+            };
             text.ch(ch);
             pos += ch.len_utf8();
         }
@@ -2587,6 +2692,47 @@ mod tests {
         assert_eq!(strip_html("<b>roto"), "roto");
         assert_eq!(strip_html("<SCRIPT>no</SCRIPT><P>sí</P>"), "sí");
         assert!(strip_html("<a href=\">\">enlace</a>").contains("enlace"));
+    }
+
+    #[test]
+    fn strip_html_is_linear_on_many_unclosed_tags() {
+        let input = "<a ".repeat(340_000);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let output = strip_html(&input);
+            let _ = tx.send(output);
+        });
+        let output = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("strip_html did not finish in time on ~1 MB of unclosed tags");
+        assert!(output.contains("<a"), "the remaining text is kept: {output:.40}");
+    }
+
+    #[test]
+    fn strip_html_survives_a_stray_quote_in_a_tag() {
+        let html = "<p title=it's>uno</p><p>dos</p>";
+        assert_eq!(strip_html(html), "uno\ndos");
+    }
+
+    #[test]
+    fn strip_html_keeps_preformatted_text_whole() {
+        let html = "<p>introducción</p><pre><code>def greet(name):\n    print(name)\n\n    return name\n</code></pre><p>final</p>";
+        assert_eq!(
+            strip_html(html),
+            "introducción\ndef greet(name):\n    print(name)\n\n    return name\nfinal"
+        );
+    }
+
+    #[test]
+    fn strip_html_keeps_pre_text_around_nested_inline_tags() {
+        let html = "<pre><code><span>if x:</span>\n    <span>pass</span>\n</code></pre>";
+        assert_eq!(strip_html(html), "if x:\n    pass");
+    }
+
+    #[test]
+    fn strip_html_keeps_a_table_row_on_one_line_with_separated_cells() {
+        let html = "<table><tr><th>Nombre</th><th>Edad</th></tr><tr><td>Ada</td><td>36</td></tr></table>";
+        assert_eq!(strip_html(html), "Nombre | Edad\nAda | 36");
     }
 
     // ---- Zone A: batched queries + filter pass ----
