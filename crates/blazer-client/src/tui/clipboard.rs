@@ -17,32 +17,45 @@ pub fn try_copy_to_clipboard(text: &str) -> bool {
         }
         return false;
     }
-
     #[cfg(target_os = "macos")]
     {
-        use std::io::Write;
-// Removed from this history: it came from another project and was rewritten later.
-            if let Some((program, args)) = parts.split_first() {
-                if let Ok(mut child) = std::process::Command::new(program)
-                    .args(args)
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
-                    if let Some(stdin) = child.stdin.as_mut() {
-                        let _ = stdin.write_all(text.as_bytes());
-                    }
-                    if child.wait().map(|status| status.success()).unwrap_or(false) {
-                        return true;
-                    }
-                }
+        return feed_program("pbcopy", &[], text);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        const TOOLS: &[(&str, &[&str])] = &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ];
+        for (program, args) in TOOLS {
+            if feed_program(program, args, text) {
+                return true;
             }
         }
+        return false;
     }
-
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     false
+}
+
+/// Runs a clipboard program with `text` on its stdin and reports whether it
+/// accepted it.
+#[cfg(unix)]
+fn feed_program(program: &str, args: &[&str], text: &str) -> bool {
+    use std::io::Write;
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    command.stdin(std::process::Stdio::piped());
+    command.stdout(std::process::Stdio::null());
+    command.stderr(std::process::Stdio::null());
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    child.wait().is_ok_and(|status| status.success())
 }
 
 /// Toast body for a Ctrl+C attempt. The shortcut used to discard the copy

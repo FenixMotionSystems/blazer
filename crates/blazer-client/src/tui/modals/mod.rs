@@ -7079,16 +7079,17 @@ fn render_sync_bind_memo_screen(
     );
 }
 
-/// Helper function to create a centered rect using up certain percentage of the available rect `r`
+/// A rectangle centred in `r`, taking `percent_x` of its width and `percent_y`
+/// of its height.
 pub fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    let popup_layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-// Removed from this history: it came from another project and was rewritten later.
+    let width = ((u32::from(r.width) * u32::from(percent_x.min(100))) / 100) as u16;
+    let height = ((u32::from(r.height) * u32::from(percent_y.min(100))) / 100) as u16;
+    Rect {
+        x: r.x + (r.width - width) / 2,
+        y: r.y + (r.height - height) / 2,
+        width,
+        height,
+    }
 }
 
 /// Trim a modal down to the height its content needs, keeping it centred.
