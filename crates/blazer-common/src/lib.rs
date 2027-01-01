@@ -42,6 +42,8 @@ pub mod fake_llama;
 pub mod generation;
 pub mod image_limits;
 pub mod key_uses;
+/// English or Spanish, for the sentences written in the code.
+pub mod lang;
 pub mod ledger;
 pub mod ledger_upload;
 pub mod llm;
