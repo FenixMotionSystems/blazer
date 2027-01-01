@@ -439,7 +439,10 @@ fn build_message_lines(
         let header = match msg.role {
             // Task 14: emergency compaction notes render as system dividers
             MessageRole::User if is_compaction_note => Line::from(vec![Span::styled(
-                "--- compactación de emergencia ---",
+                blazer_common::lang::pick(
+                    "--- emergency compaction ---",
+                    "--- compactación de emergencia ---",
+                ),
                 Style::default()
                     .fg(theme.fg_dim)
                     .add_modifier(Modifier::ITALIC),

@@ -19,9 +19,8 @@ use blazer_mcp::{McpClient, McpServerConfig};
 
 use crate::cli::Paint;
 
-/// Which language the report is written in. The rest of the command line is
-/// Spanish; the checker speaks both, because the contract is published in both
-/// and the person reading it may be neither.
+/// Which language the report is written in. `--lang` chooses it for one report;
+/// without it, the one the rest of the command line speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
     Es,
@@ -29,11 +28,12 @@ pub enum Lang {
 }
 
 impl Lang {
-    /// `BLAZER_LANG=en` or `--lang en`; Spanish when nobody said.
+    /// The language the rest of the command line speaks.
     pub fn from_env() -> Self {
-        match std::env::var("BLAZER_LANG").unwrap_or_default().to_lowercase() {
-            value if value.starts_with("en") => Lang::En,
-            _ => Lang::Es,
+        if blazer_common::lang::spanish() {
+            Lang::Es
+        } else {
+            Lang::En
         }
     }
 

@@ -126,6 +126,8 @@ async fn main() -> Result<()> {
     // that far, failing with ENXIO instead. Everything below this block is the
     // interactive path and only the interactive path.
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    // Before anything is said, a usage error included.
+    tui::i18n::speak(&tui::i18n::resolve_lang());
     // The doors `blazer --browser` and `--computer-use` open for the sessions
     // this process starts (lote 222). Only the TUI arm reads them; every other
     // arm returns below.

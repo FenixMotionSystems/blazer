@@ -9,6 +9,8 @@
 //! install only when the user types the command — an agent that rewrites its
 //! own binary because it felt like it is not a feature.
 
+use blazer_common::lang::pick;
+use blazer_common::tx;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
@@ -157,14 +159,14 @@ fn checksum_for(manifest: &str, file: &str) -> Option<String> {
 fn verify_download(file: &str, bytes: &[u8], manifest: &str) -> Result<()> {
     let Some(expected) = checksum_for(manifest, file) else {
         return Err(anyhow!(
-            "{file} no está en {CHECKSUMS_ASSET}: la release no acredita ese binario"
-        ));
+            "{}", tx!("{file} is not in {CHECKSUMS_ASSET}: the release does not vouch for that binary", "{file} no está en {CHECKSUMS_ASSET}: la release no acredita ese binario"
+        )));
     };
     let actual = sha256_hex(bytes);
     if actual != expected {
         return Err(anyhow!(
-            "el sha256 de {file} no coincide: esperaba {expected}, ha llegado {actual}"
-        ));
+            "{}", tx!("sha256 mismatch for {file}: expected {expected}, got {actual}", "el sha256 de {file} no coincide: esperaba {expected}, ha llegado {actual}"
+        )));
     }
     Ok(())
 }
@@ -251,7 +253,7 @@ pub async fn check(current: &str) -> UpdateStatus {
             }
         }
         Ok(None) => UpdateStatus::Unknown {
-            reason: format!("{} todavía no tiene releases publicadas.", repo()),
+            reason: tx!("{} has no published releases yet.", "{} todavía no tiene releases publicadas.", repo()),
         },
         Err(error) => UpdateStatus::Unknown {
             reason: error.to_string(),
@@ -268,9 +270,9 @@ async fn fetch_latest(betas: bool) -> Result<Option<Release>> {
         .user_agent(format!("blazer/{}", crate::cli::version_number()))
         .default_headers(default_headers())
         .build()
-        .context("no se pudo preparar el cliente HTTP")?;
+        .context(pick("could not prepare the HTTP client", "no se pudo preparar el cliente HTTP"))?;
 
-    let response = client.get(&url).send().await.context("sin respuesta")?;
+    let response = client.get(&url).send().await.context(pick("no answer", "sin respuesta"))?;
 
     // A repository with no releases answers 404, which is not an error worth
     // shouting about — it is simply the state Blazer is in before its first
@@ -279,10 +281,10 @@ async fn fetch_latest(betas: bool) -> Result<Option<Release>> {
         return Ok(None);
     }
     if !response.status().is_success() {
-        return Err(anyhow!("GitHub respondió {}", response.status()));
+        return Err(anyhow!("{}", tx!("GitHub answered {}", "GitHub respondió {}", response.status())));
     }
 
-    let body: serde_json::Value = response.json().await.context("respuesta ilegible")?;
+    let body: serde_json::Value = response.json().await.context(pick("unreadable answer", "respuesta ilegible"))?;
     match body.as_array() {
         Some(list) => newest_published(list).map(release_from).transpose(),
         None => release_from(&body).map(Some),
@@ -305,7 +307,7 @@ fn release_from(body: &serde_json::Value) -> Result<Release> {
     let version = body
         .get("tag_name")
         .and_then(|value| value.as_str())
-        .ok_or_else(|| anyhow!("la release no trae tag_name"))?
+        .ok_or_else(|| anyhow!("{}", tx!("the release has no tag_name", "la release no trae tag_name")))?
         .to_string();
 
     let wanted = asset_name();
@@ -363,10 +365,10 @@ fn asset_url(body: &serde_json::Value, wanted: &str) -> Option<String> {
 pub async fn install(release: &Release) -> Result<PathBuf> {
     let Some(url) = release.asset_url.as_deref() else {
         return Err(anyhow!(
-            "la release {} no trae un binario para {}",
+            "{}", tx!("the release {} has no binary for {}", "la release {} no trae un binario para {}",
             release.version,
             asset_name()
-        ));
+        )));
     };
 
     // No manifest, no install. The release always ships one; a release without
@@ -374,15 +376,15 @@ pub async fn install(release: &Release) -> Result<PathBuf> {
     // way to tell a good download from a mangled one.
     let Some(checksums_url) = release.checksums_url.as_deref() else {
         return Err(anyhow!(
-            "la release {} no trae {CHECKSUMS_ASSET}; no instalo un binario que no puedo comprobar",
+            "{}", tx!("the release {} has no {CHECKSUMS_ASSET}; a binary that cannot be checked is not installed", "la release {} no trae {CHECKSUMS_ASSET}; no instalo un binario que no puedo comprobar",
             release.version
-        ));
+        )));
     };
 
-    let target = std::env::current_exe().context("no sé desde dónde me estoy ejecutando")?;
+    let target = std::env::current_exe().context(pick("could not tell where this program is running from", "no sé desde dónde me estoy ejecutando"))?;
     let directory = target
         .parent()
-        .ok_or_else(|| anyhow!("el binario no está dentro de ninguna carpeta"))?;
+        .ok_or_else(|| anyhow!("{}", tx!("the binary is not inside any folder", "el binario no está dentro de ninguna carpeta")))?;
 
     let client = reqwest::Client::builder()
         .user_agent(format!("blazer/{}", crate::cli::version_number()))
@@ -392,38 +394,38 @@ pub async fn install(release: &Release) -> Result<PathBuf> {
         .get(url)
         .send()
         .await
-        .context("no se pudo descargar")?
+        .context(pick("could not download it", "no se pudo descargar"))?
         .error_for_status()
-        .context("la descarga falló")?
+        .context(pick("the download failed", "la descarga falló"))?
         .bytes()
         .await
-        .context("la descarga se cortó")?;
+        .context(pick("the download was cut short", "la descarga se cortó"))?;
 
     // An empty or tiny file means the download failed in a way the HTTP status
     // did not report. Swapping it in would leave the user with no working
     // binary and no way to run `blazer update` to fix it.
     if bytes.len() < 1024 {
         return Err(anyhow!(
-            "la descarga son solo {} bytes; no parece un binario",
+            "{}", tx!("the download is only {} bytes; it does not look like a binary", "la descarga son solo {} bytes; no parece un binario",
             bytes.len()
-        ));
+        )));
     }
 
     let manifest = client
         .get(checksums_url)
         .send()
         .await
-        .context("no se pudo descargar la lista de checksums")?
+        .context(pick("could not download the checksum list", "no se pudo descargar la lista de checksums"))?
         .error_for_status()
-        .context("la lista de checksums no está")?
+        .context(pick("the checksum list is not there", "la lista de checksums no está"))?
         .text()
         .await
-        .context("la lista de checksums llegó cortada")?;
+        .context(pick("the checksum list arrived cut short", "la lista de checksums llegó cortada"))?;
     verify_download(&asset_name(), &bytes, &manifest)?;
 
     let staged = directory.join(format!(".blazer-update-{}", std::process::id()));
     std::fs::write(&staged, &bytes)
-        .with_context(|| format!("no se pudo escribir en {}", staged.display()))?;
+        .with_context(|| tx!("could not write to {}", "no se pudo escribir en {}", staged.display()))?;
     make_executable(&staged)?;
 
     swap_into_place(&staged, &target)?;
@@ -446,8 +448,7 @@ fn swap_into_place(staged: &Path, target: &Path) -> Result<Option<PathBuf>> {
     };
     if !cfg!(windows) {
         return Err(refusal).with_context(|| {
-            format!(
-                "no se pudo poner el binario nuevo en {} (se queda en {})",
+            tx!("could not put the new binary in {} (it stays in {})", "no se pudo poner el binario nuevo en {} (se queda en {})",
                 target.display(),
                 staged.display()
             )
@@ -456,15 +457,13 @@ fn swap_into_place(staged: &Path, target: &Path) -> Result<Option<PathBuf>> {
 
     let leftover = old_executable_sibling(target, std::process::id());
     std::fs::rename(target, &leftover).with_context(|| {
-        format!(
-            "no se pudo apartar {} ({refusal}); el binario nuevo se queda en {}",
+        tx!("could not move {} aside ({refusal}); the new binary stays in {}", "no se pudo apartar {} ({refusal}); el binario nuevo se queda en {}",
             target.display(),
             staged.display()
         )
     })?;
     std::fs::rename(staged, target).with_context(|| {
-        format!(
-            "no se pudo poner el binario nuevo en {} (se queda en {}; el viejo está en {})",
+        tx!("could not put the new binary in {} (it stays in {}; the old one is in {})", "no se pudo poner el binario nuevo en {} (se queda en {}; el viejo está en {})",
             target.display(),
             staged.display(),
             leftover.display()
@@ -496,10 +495,10 @@ pub async fn run_cli(check_only: bool) -> Result<()> {
     let current = crate::cli::version_number();
 
     print!("{}", crate::cli::banner(&paint));
-    println!("{}", paint.dim(&format!("Mirando {}…", repo())));
+    println!("{}", paint.dim(&tx!("Checking {}…", "Mirando {}…", repo())));
     match check(current).await {
         UpdateStatus::UpToDate { current } => {
-            println!("{} blazer {} es la última.", paint.good("✓"), current);
+            println!("{}", tx!("{} blazer {} is the latest.", "{} blazer {} es la última.", paint.good("✓"), current));
             Ok(())
         }
         UpdateStatus::Unknown { reason } => {
@@ -507,31 +506,31 @@ pub async fn run_cli(check_only: bool) -> Result<()> {
             // expected answer until the first release, and a non-zero status
             // would make every wrapper script think the update broke.
             println!("{} {}", paint.warn("·"), reason);
-            println!("  {}", paint.dim(&format!("Estás en la {current}.")));
+            println!("  {}", paint.dim(&tx!("You have {current}.", "Estás en la {current}.")));
             Ok(())
         }
         UpdateStatus::Available(release) => {
             println!(
-                "{} hay una {} (tienes la {}).",
+                "{}", tx!("{} {} is available (you have {}).", "{} hay una {} (tienes la {}).",
                 paint.brand("↑"),
                 paint.bold(&release.version),
                 current
-            );
+            ));
             if !release.notes_url.is_empty() {
                 println!("  {}", paint.dim(&release.notes_url));
             }
             if check_only {
                 println!(
                     "  {}",
-                    paint.dim("Ejecuta «blazer update» para instalarla.")
+                    paint.dim(pick("Run \"blazer update\" to install it.", "Ejecuta «blazer update» para instalarla."))
                 );
                 return Ok(());
             }
             let path = install(&release).await?;
-            println!("{} instalada en {}.", paint.good("✓"), path.display());
+            println!("{}", tx!("{} installed in {}.", "{} instalada en {}.", paint.good("✓"), path.display()));
             println!(
                 "  {}",
-                paint.dim("Si tenías Blazer abierto, ciérralo y vuelve a abrirlo.")
+                paint.dim(pick("If Blazer was open, close it and open it again.", "Si tenías Blazer abierto, ciérralo y vuelve a abrirlo."))
             );
             Ok(())
         }

@@ -4,6 +4,7 @@
 //! so the TUI loads it like any other and the bridge in the TUI forwards what
 //! you type to the host instead of starting a second local agent.
 
+use blazer_common::tx;
 use anyhow::{anyhow, Result};
 
 use crate::agents_proto::{Request, Response};
@@ -19,7 +20,7 @@ pub async fn attach_cli(name: &str) -> Result<i32> {
     let session_id = match response {
         Response::Agent { agent, .. } => agent.session_id,
         Response::Error { message, .. } => return Err(anyhow!(message)),
-        other => return Err(anyhow!("respuesta inesperada: {other:?}")),
+        other => return Err(anyhow!("{}", tx!("unexpected answer: {other:?}", "respuesta inesperada: {other:?}"))),
     };
 
     let exe = std::env::current_exe()?;
@@ -33,7 +34,7 @@ pub async fn attach_cli(name: &str) -> Result<i32> {
         use std::os::unix::process::CommandExt;
         // Replace this process: the TUI owns the terminal from here.
         let error = command.exec();
-        Err(anyhow!("no pude abrir la interfaz: {error}"))
+        Err(anyhow!("{}", tx!("could not open the interface: {error}", "no pude abrir la interfaz: {error}")))
     }
     #[cfg(not(unix))]
     {

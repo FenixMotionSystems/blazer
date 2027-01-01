@@ -111,7 +111,7 @@ impl LlmClient {
                 Ok(r)  => r,
                 Err(e) => {
                     let _ = tx.send(ServerMessage::TokenChunk {
-                        content: format!("[Error conexión: {}]", e),
+                        content: blazer_common::tx!("[Connection error: {}]", "[Error conexión: {}]", e),
                     }).await;
                     let _ = tx.send(ServerMessage::MessageComplete { tokens_used: 0, duration_ms: 0, tokens_per_sec: 0.0 }).await;
                     return;

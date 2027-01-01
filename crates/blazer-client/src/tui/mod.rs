@@ -2544,7 +2544,7 @@ impl App {
                     }
                     Ok(_) => {
                         self.status =
-                            AppStatus::Error("respuesta inesperada del anfitrión".into());
+                            AppStatus::Error(blazer_common::tx!("unexpected answer from the agents host", "respuesta inesperada del anfitrión"));
                     }
                     Err(error) => {
                         self.status = AppStatus::Error(format!(

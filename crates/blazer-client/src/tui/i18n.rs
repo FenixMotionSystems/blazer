@@ -68,46 +68,47 @@ fn build_bundle(lang_id: LanguageIdentifier, ftl: String) -> FluentBundle<Fluent
 
 /// Resolve the language with this priority chain:
 ///   1. CLI flag `--lang <code>` (parsed at startup)
-///   2. Config file `~/.blazer/client.toml → [ui] lang`
-///   3. OS system locale (`sys-locale` crate — works on Linux, macOS, Windows)
-///   4. `$LANG` env var fallback
-///   5. Spanish (hard default)
+///   2. `BLAZER_LANG`, which the installers read too
+///   3. Config file `~/.blazer/client.toml → [ui] lang`
+///   4. OS system locale (`sys-locale` crate — works on Linux, macOS, Windows)
+///   5. English
 ///
 /// Override at runtime with `/lang en|es`.
 pub fn resolve_lang() -> LanguageIdentifier {
-    // 1. CLI flag --lang
-    if let Some(lang) = lang_from_cli_args() {
-        return lang;
-    }
+    lang_from_cli_args()
+        .or_else(|| known_lang(&std::env::var("BLAZER_LANG").unwrap_or_default()))
+        .or_else(lang_from_config_file)
+        .unwrap_or_else(|| lang_for_locale(sys_locale::get_locale().as_deref()))
+}
 
-    // 2. Config file ~/.blazer/client.toml → [ui] lang
-    if let Some(lang) = lang_from_config_file() {
-        return lang;
+/// The language of this process, as [`speak`] left it.
+pub fn current_lang() -> LanguageIdentifier {
+    if blazer_common::lang::spanish() {
+        lang_es()
+    } else {
+        lang_en()
     }
+}
 
-    // 3. OS system locale (cross-platform: Linux, macOS, Windows)
-    if let Some(locale) = sys_locale::get_locale() {
-        let lang = locale
-            .split(|c| c == '_' || c == '.' || c == '-')
-            .next()
-            .unwrap_or("es");
-        match lang {
-            "en" => return lang_en(),
-            "es" => return lang_es(),
-            _ => {} // continue to fallback
-        }
-    }
+/// Tell everything below the interface (the command line, the agent loop, the
+/// agents' host) which language to speak: the same one the interface does.
+pub fn speak(lang: &LanguageIdentifier) {
+    blazer_common::lang::set_spanish(code(lang) == "es");
+}
 
-    // 4. $LANG env var
-    let lang_str = std::env::var("LANG").unwrap_or_else(|_| "es_ES.UTF-8".into());
-    let lang = lang_str
-        .split(|c| c == '_' || c == '.' || c == '-')
-        .next()
-        .unwrap_or("es");
-    match lang {
-        "en" => lang_en(),
-        _ => lang_es(),
+/// `es`, `es_ES.UTF-8`, `en-GB`: one of our two languages, or nothing.
+fn known_lang(text: &str) -> Option<LanguageIdentifier> {
+    match text.trim().to_lowercase().split(['_', '.', '-']).next() {
+        Some("es") => Some(lang_es()),
+        Some("en") => Some(lang_en()),
+        _ => None,
     }
+}
+
+/// Somebody whose system speaks neither of our languages is far more likely to
+/// read English than Spanish. It was the other way round until the first beta.
+fn lang_for_locale(locale: Option<&str>) -> LanguageIdentifier {
+    locale.and_then(known_lang).unwrap_or_else(lang_en)
 }
 
 /// Parse a 2-letter language code from a CLI argument (e.g. `--lang en`).
@@ -229,6 +230,23 @@ macro_rules! tr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_system_in_neither_language_gets_english() {
+        for (locale, expected) in [
+            (Some("es_ES.UTF-8"), "es"),
+            (Some("es-MX"), "es"),
+            (Some("en-GB"), "en"),
+            (Some("fr-FR"), "en"),
+            (Some("de_DE.UTF-8"), "en"),
+            (Some("C"), "en"),
+            (None, "en"),
+        ] {
+            assert_eq!(code(&lang_for_locale(locale)), expected, "{locale:?}");
+        }
+        assert_eq!(known_lang("ES").as_ref().map(code), Some("es"));
+        assert_eq!(known_lang("fr"), None, "the next one in the chain decides");
+    }
 
     // `/agents` had every form label hard-coded in English, in both locales.
     // A missing key now means the form shows `{missing: ...}` in the language

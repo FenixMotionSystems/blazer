@@ -11,6 +11,9 @@
 
 use std::fmt::Write as _;
 
+use blazer_common::lang::{pick, spanish};
+use blazer_common::tx;
+
 use crate::tui::utils::BLAZER_LOGO;
 
 /// What the user asked for on the command line.
@@ -215,7 +218,7 @@ pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Cli, ParseError> {
             "chatgpt" => return parse_chatgpt(&args[1..]),
             "attach" => {
                 let name = args.get(1).ok_or_else(|| ParseError {
-                    message: "`blazer attach` necesita el nombre del agente.".into(),
+                    message: tx!("`blazer attach` needs the name of the agent.", "`blazer attach` necesita el nombre del agente."),
                 })?;
                 return Ok(Cli::Attach {
                     name: (*name).to_string(),
@@ -255,7 +258,7 @@ pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Cli, ParseError> {
         }
         if arg.starts_with('-') {
             return Err(ParseError {
-                message: format!("No conozco la opción «{arg}»."),
+                message: tx!("Unknown option \"{arg}\".", "No conozco la opción «{arg}»."),
             });
         }
         index += 1;
@@ -319,7 +322,7 @@ fn help_topic(args: &[&str]) -> Option<String> {
 fn take_value<'a>(args: &[&'a str], index: &mut usize, flag: &str) -> Result<&'a str, ParseError> {
     *index += 1;
     args.get(*index).copied().ok_or_else(|| ParseError {
-        message: format!("`{flag}` necesita un valor."),
+        message: tx!("`{flag}` needs a value.", "`{flag}` necesita un valor."),
     })
 }
 
@@ -353,8 +356,7 @@ fn parse_run(args: &[&str]) -> Result<Cli, ParseError> {
                 let value = take_value(args, &mut index, "--connection")?;
                 if value != "direct" && value != "server" {
                     return Err(ParseError {
-                        message: format!(
-                            "conexión desconocida «{value}»: usa `direct` o `server`."
+                        message: tx!("unknown connection \"{value}\": use `direct` or `server`.", "conexión desconocida «{value}»: usa `direct` o `server`."
                         ),
                     });
                 }
@@ -394,8 +396,7 @@ fn parse_run(args: &[&str]) -> Result<Cli, ParseError> {
                     let tool = tool.trim();
                     if !OPENABLE_RUN_TOOLS.contains(&tool) {
                         return Err(ParseError {
-                            message: format!(
-                                "herramienta desconocida «{tool}»: `--tools` solo enciende {}.",
+                            message: tx!("unknown tool \"{tool}\": `--tools` only turns on {}.", "herramienta desconocida «{tool}»: `--tools` solo enciende {}.",
                                 OPENABLE_RUN_TOOLS.join(", ")
                             ),
                         });
@@ -407,7 +408,7 @@ fn parse_run(args: &[&str]) -> Result<Cli, ParseError> {
             }
             other if other.starts_with('-') => {
                 return Err(ParseError {
-                    message: format!("No conozco la opción «{other}» de `blazer run`."),
+                    message: tx!("Unknown option \"{other}\" for `blazer run`.", "No conozco la opción «{other}» de `blazer run`."),
                 })
             }
             other => prompt.push(other.to_string()),
@@ -416,13 +417,12 @@ fn parse_run(args: &[&str]) -> Result<Cli, ParseError> {
     }
     if prompt.is_empty() {
         return Err(ParseError {
-            message: "`blazer run` necesita un prompt entre comillas.".into(),
+            message: tx!("`blazer run` needs a prompt in quotes.", "`blazer run` necesita un prompt entre comillas."),
         });
     }
     if options.output != "text" && options.output != "jsonl" {
         return Err(ParseError {
-            message: format!(
-                "salida desconocida «{}»: usa `text` o `jsonl`.",
+            message: tx!("unknown output \"{}\": use `text` or `jsonl`.", "salida desconocida «{}»: usa `text` o `jsonl`.",
                 options.output
             ),
         });
@@ -434,7 +434,7 @@ fn parse_run(args: &[&str]) -> Result<Cli, ParseError> {
 fn parse_agents(args: &[&str]) -> Result<Cli, ParseError> {
     let Some(command) = args.first() else {
         return Err(ParseError {
-            message: "`blazer agents` necesita un subcomando: serve, list, show, watch, send, stop, rename."
+            message: pick("`blazer agents` needs a subcommand: serve, list, show, watch, send, stop, rename.", "`blazer agents` necesita un subcomando: serve, list, show, watch, send, stop, rename.")
                 .into(),
         });
     };
@@ -445,7 +445,7 @@ fn parse_agents(args: &[&str]) -> Result<Cli, ParseError> {
         "list" => Ok(Cli::Agents(AgentsCommand::List)),
         "show" => {
             let name = args.get(1).ok_or_else(|| ParseError {
-                message: "`blazer agents show` necesita un nombre.".into(),
+                message: tx!("`blazer agents show` needs a name.", "`blazer agents show` necesita un nombre."),
             })?;
             Ok(Cli::Agents(AgentsCommand::Show {
                 name: (*name).to_string(),
@@ -463,7 +463,7 @@ fn parse_agents(args: &[&str]) -> Result<Cli, ParseError> {
                     "--once" => once = true,
                     other if other.starts_with('-') => {
                         return Err(ParseError {
-                            message: format!("No conozco la opción «{other}» de `agents watch`."),
+                            message: tx!("Unknown option \"{other}\" for `agents watch`.", "No conozco la opción «{other}» de `agents watch`."),
                         })
                     }
                     name => names.push(name.to_string()),
@@ -488,7 +488,7 @@ fn parse_agents(args: &[&str]) -> Result<Cli, ParseError> {
                     "--interrupt" => interrupt = true,
                     "--mode" => {
                         let value = rest.next().ok_or_else(|| ParseError {
-                            message: "`--mode` de `agents send` necesita un valor.".into(),
+                            message: tx!("`--mode` in `agents send` needs a value.", "`--mode` de `agents send` necesita un valor."),
                         })?;
                         mode = Some((*value).to_string());
                     }
@@ -497,8 +497,7 @@ fn parse_agents(args: &[&str]) -> Result<Cli, ParseError> {
                     }
                     other if other.starts_with('-') => {
                         return Err(ParseError {
-                            message: format!(
-                                "No conozco la opción «{other}» de `agents send` (están \
+                            message: tx!("Unknown option \"{other}\" for `agents send` (there are `--interrupt` and `--mode`).", "No conozco la opción «{other}» de `agents send` (están \
                                  `--interrupt` y `--mode`)."
                             ),
                         })
@@ -508,7 +507,7 @@ fn parse_agents(args: &[&str]) -> Result<Cli, ParseError> {
             }
             if words.len() != 2 {
                 return Err(ParseError {
-                    message: "`blazer agents send` necesita un nombre y un mensaje.".into(),
+                    message: tx!("`blazer agents send` needs a name and a message.", "`blazer agents send` necesita un nombre y un mensaje."),
                 });
             }
             Ok(Cli::Agents(AgentsCommand::Send {
@@ -520,7 +519,7 @@ fn parse_agents(args: &[&str]) -> Result<Cli, ParseError> {
         }
         "stop" => {
             let name = args.get(1).ok_or_else(|| ParseError {
-                message: "`blazer agents stop` necesita un nombre.".into(),
+                message: tx!("`blazer agents stop` needs a name.", "`blazer agents stop` necesita un nombre."),
             })?;
             Ok(Cli::Agents(AgentsCommand::Stop {
                 name: (*name).to_string(),
@@ -528,10 +527,10 @@ fn parse_agents(args: &[&str]) -> Result<Cli, ParseError> {
         }
         "rename" => {
             let name = args.get(1).ok_or_else(|| ParseError {
-                message: "`blazer agents rename` necesita un nombre.".into(),
+                message: tx!("`blazer agents rename` needs a name.", "`blazer agents rename` necesita un nombre."),
             })?;
             let new_name = args.get(2).ok_or_else(|| ParseError {
-                message: "`blazer agents rename` necesita el nombre nuevo.".into(),
+                message: tx!("`blazer agents rename` needs the new name.", "`blazer agents rename` necesita el nombre nuevo."),
             })?;
             Ok(Cli::Agents(AgentsCommand::Rename {
                 name: (*name).to_string(),
@@ -539,7 +538,7 @@ fn parse_agents(args: &[&str]) -> Result<Cli, ParseError> {
             }))
         }
         other => Err(ParseError {
-            message: format!("Subcomando de `blazer agents` desconocido: «{other}»."),
+            message: tx!("Unknown `blazer agents` subcommand: \"{other}\".", "Subcomando de `blazer agents` desconocido: «{other}»."),
         }),
     }
 }
@@ -548,7 +547,7 @@ fn parse_agents(args: &[&str]) -> Result<Cli, ParseError> {
 fn parse_chatgpt(args: &[&str]) -> Result<Cli, ParseError> {
     let Some(order) = args.first() else {
         return Err(ParseError {
-            message: "`blazer chatgpt` necesita una orden: `push-login <servidor>`.".into(),
+            message: tx!("`blazer chatgpt` needs an order: `push-login <server>`.", "`blazer chatgpt` necesita una orden: `push-login <servidor>`."),
         });
     };
     match *order {
@@ -564,13 +563,13 @@ fn parse_chatgpt(args: &[&str]) -> Result<Cli, ParseError> {
                     }
                     flag if flag.starts_with('-') => {
                         return Err(ParseError {
-                            message: format!("No conozco la opción «{flag}» de `blazer chatgpt`."),
+                            message: tx!("Unknown option \"{flag}\" for `blazer chatgpt`.", "No conozco la opción «{flag}» de `blazer chatgpt`."),
                         })
                     }
                     value => {
                         if server.is_some() {
                             return Err(ParseError {
-                                message: "`blazer chatgpt push-login` toma un solo servidor."
+                                message: pick("`blazer chatgpt push-login` takes one server only.", "`blazer chatgpt push-login` toma un solo servidor.")
                                     .into(),
                             });
                         }
@@ -582,8 +581,7 @@ fn parse_chatgpt(args: &[&str]) -> Result<Cli, ParseError> {
             Ok(Cli::Chatgpt(ChatgptCommand::PushLogin { server, lang }))
         }
         other => Err(ParseError {
-            message: format!(
-                "No conozco la orden «{other}» de `blazer chatgpt`; la única es `push-login`."
+            message: tx!("Unknown `blazer chatgpt` order \"{other}\"; the only one is `push-login`.", "No conozco la orden «{other}» de `blazer chatgpt`; la única es `push-login`."
             ),
         }),
     }
@@ -592,7 +590,7 @@ fn parse_chatgpt(args: &[&str]) -> Result<Cli, ParseError> {
 fn parse_connector(args: &[&str]) -> Result<Cli, ParseError> {
     let Some(command) = args.first() else {
         return Err(ParseError {
-            message: "`blazer connector` necesita un subcomando: check.".into(),
+            message: tx!("`blazer connector` needs a subcommand: check.", "`blazer connector` necesita un subcomando: check."),
         });
     };
     match *command {
@@ -606,15 +604,14 @@ fn parse_connector(args: &[&str]) -> Result<Cli, ParseError> {
                         let value = take_value(args, &mut index, "--lang")?;
                         if !matches!(value, "es" | "en") {
                             return Err(ParseError {
-                                message: format!("idioma desconocido «{value}»: usa `es` o `en`."),
+                                message: tx!("unknown language \"{value}\": use `es` or `en`.", "idioma desconocido «{value}»: usa `es` o `en`."),
                             });
                         }
                         lang = Some(value.to_string());
                     }
                     other if other.starts_with('-') && !other.contains(char::is_whitespace) => {
                         return Err(ParseError {
-                            message: format!(
-                                "No conozco la opción «{other}» de `blazer connector check`."
+                            message: tx!("Unknown option \"{other}\" for `blazer connector check`.", "No conozco la opción «{other}» de `blazer connector check`."
                             ),
                         });
                     }
@@ -627,8 +624,8 @@ fn parse_connector(args: &[&str]) -> Result<Cli, ParseError> {
             }
             if target.is_empty() {
                 return Err(ParseError {
-                    message: "`blazer connector check` necesita una URL o un comando. Ejemplo: \
-                              blazer connector check \"python3 hello.py\""
+                    message: pick("`blazer connector check` needs a URL or a command. Example: blazer connector check \"python3 hello.py\"", "`blazer connector check` necesita una URL o un comando. Ejemplo: \
+                              blazer connector check \"python3 hello.py\"")
                         .into(),
                 });
             }
@@ -638,17 +635,17 @@ fn parse_connector(args: &[&str]) -> Result<Cli, ParseError> {
             }))
         }
         other => Err(ParseError {
-            message: format!("Subcomando de `blazer connector` desconocido: «{other}»."),
+            message: tx!("Unknown `blazer connector` subcommand: \"{other}\".", "Subcomando de `blazer connector` desconocido: «{other}»."),
         }),
     }
 }
 
 fn parse_reply(args: &[&str]) -> Result<Cli, ParseError> {
     let name = args.first().ok_or_else(|| ParseError {
-        message: "`blazer reply` necesita el nombre del agente y el id.".into(),
+        message: tx!("`blazer reply` needs the name of the agent and the id.", "`blazer reply` necesita el nombre del agente y el id."),
     })?;
     let id = args.get(1).ok_or_else(|| ParseError {
-        message: "`blazer reply` necesita el id de la petición.".into(),
+        message: tx!("`blazer reply` needs the id of the request.", "`blazer reply` necesita el id de la petición."),
     })?;
     let mut decision = None;
     let mut reason = None;
@@ -675,18 +672,18 @@ fn parse_reply(args: &[&str]) -> Result<Cli, ParseError> {
             "--reason" => reason = Some(take_value(args, &mut index, "--reason")?.to_string()),
             other => {
                 return Err(ParseError {
-                    message: format!("No conozco la opción «{other}» de `blazer reply`."),
+                    message: tx!("Unknown option \"{other}\" for `blazer reply`.", "No conozco la opción «{other}» de `blazer reply`."),
                 })
             }
         }
         index += 1;
     }
     let decision = decision.ok_or_else(|| ParseError {
-        message: "`blazer reply` necesita `--allow`, `--deny` o `--answer`.".into(),
+        message: tx!("`blazer reply` needs `--allow`, `--deny` or `--answer`.", "`blazer reply` necesita `--allow`, `--deny` o `--answer`."),
     })?;
     if decision == "answer" && answer.is_none() {
         return Err(ParseError {
-            message: "`--answer` necesita un texto.".into(),
+            message: tx!("`--answer` needs a text.", "`--answer` necesita un texto."),
         });
     }
     Ok(Cli::Reply(ReplyOptions {
@@ -789,7 +786,7 @@ pub fn version_text() -> String {
     let _ = writeln!(
         out,
         "{}  {} {}",
-        paint.dim("plataforma"),
+        paint.dim(pick("platform  ", "plataforma")),
         std::env::consts::OS,
         std::env::consts::ARCH
     );
@@ -831,87 +828,87 @@ pub fn help_text() -> String {
     let _ = writeln!(
         out,
         "  {}  {}\n",
-        "Un agente de programación que vive en tu terminal.",
+        pick("A coding agent that lives in your terminal.", "Un agente de programación que vive en tu terminal."),
         paint.dim(&format!("v{}", version_number()))
     );
 
-    let _ = writeln!(out, "{}", paint.bold("USO"));
+    let _ = writeln!(out, "{}", paint.bold(pick("USAGE", "USO")));
     let _ = writeln!(
         out,
         "  blazer                       {}",
-        paint.dim("abre la interfaz")
+        paint.dim(pick("opens the interface", "abre la interfaz"))
     );
-    let _ = writeln!(out, "  blazer <comando> [opciones]\n");
+    let _ = writeln!(out, "{}", pick("  blazer <command> [options]\n", "  blazer <comando> [opciones]\n"));
 
-    let _ = writeln!(out, "{}", paint.bold("COMANDOS"));
+    let _ = writeln!(out, "{}", paint.bold(pick("COMMANDS", "COMANDOS")));
     for (name, description) in [
         (
             "run",
-            "Un agente sin pantalla. Devuelve su respuesta final.",
+            pick("One agent without a screen. It returns its final answer.", "Un agente sin pantalla. Devuelve su respuesta final."),
         ),
         (
             "agents",
-            "Lista, mira, espera, escribe o para los agentes sin pantalla.",
+            pick("List, follow, write to or stop the agents without a screen.", "Lista, mira, espera, escribe o para los agentes sin pantalla."),
         ),
         (
             "reply",
-            "Contesta un permiso o una pregunta de un agente.",
+            pick("Answers a permission or a question from an agent.", "Contesta un permiso o una pregunta de un agente."),
         ),
-        ("attach", "Abre la interfaz sobre un agente sin pantalla."),
-        ("mcp", "Habla MCP por stdio con las siete herramientas de agentes."),
+        ("attach", pick("Opens the interface on an agent without a screen.", "Abre la interfaz sobre un agente sin pantalla.")),
+        ("mcp", pick("Speaks MCP over stdio with the agent tools.", "Habla MCP por stdio con las siete herramientas de agentes.")),
         (
             "connector",
-            "Comprueba un conector: saludo, ficha, anotaciones y esquemas.",
+            pick("Checks a connector: handshake, card, annotations and schemas.", "Comprueba un conector: saludo, ficha, anotaciones y esquemas."),
         ),
         (
             "version",
-            "La versión instalada, el commit y la plataforma.",
+            pick("The installed version, the commit and the platform.", "La versión instalada, el commit y la plataforma."),
         ),
-        ("help", "Esto."),
+        ("help", pick("This.", "Esto.")),
         (
             "update",
-            "Busca una versión nueva y la instala. --check solo mira.",
+            pick("Looks for a new version and installs it. --check only looks.", "Busca una versión nueva y la instala. --check solo mira."),
         ),
         (
             "doctor",
-            "Revisa instalación, configuración y credenciales.",
+            pick("Checks the installation, the configuration and the credentials.", "Revisa instalación, configuración y credenciales."),
         ),
         (
             "report",
-            "Prepara un fichero para avisar de un fallo, sin datos privados.",
+            pick("Prepares a file to report a failure, with no private data.", "Prepara un fichero para avisar de un fallo, sin datos privados."),
         ),
     ] {
         let _ = writeln!(out, "  {:<12} {}", paint.brand(name), description);
     }
     out.push('\n');
 
-    let _ = writeln!(out, "{}", paint.bold("AGENTES SIN PANTALLA"));
+    let _ = writeln!(out, "{}", paint.bold(pick("AGENTS WITHOUT A SCREEN", "AGENTES SIN PANTALLA")));
     for (flag, description) in [
         (
             "run \"<prompt>\"",
             "--cwd, --model, --mode, --profile, --name, --max-cost, --output text|jsonl",
         ),
-        ("agents list|show|watch", "watch admite --jsonl, --events y --once."),
-        ("agents send|stop", "Escribe a un agente o páralo."),
-        ("agents rename", "Dale otro nombre a un agente."),
-        ("reply <nombre> <id>", "--allow | --deny [motivo] | --answer \"…\""),
+        ("agents list|show|watch", pick("watch takes --jsonl, --events and --once.", "watch admite --jsonl, --events y --once.")),
+        ("agents send|stop", pick("Write to an agent or stop it.", "Escribe a un agente o páralo.")),
+        ("agents rename", pick("Give an agent another name.", "Dale otro nombre a un agente.")),
+        (pick("reply <name> <id>", "reply <nombre> <id>"), pick("--allow | --deny [reason] | --answer \"…\"", "--allow | --deny [motivo] | --answer \"…\"")),
     ] {
         let _ = writeln!(out, "  {:<22} {}", paint.brand(flag), description);
     }
     out.push('\n');
 
-    let _ = writeln!(out, "{}", paint.bold("OPCIONES DE LA INTERFAZ"));
+    let _ = writeln!(out, "{}", paint.bold(pick("INTERFACE OPTIONS", "OPCIONES DE LA INTERFAZ")));
     for (flag, description) in [
-        ("--resume <id>", "Reabre una sesión guardada."),
-        ("--lang <es|en>", "Fuerza el idioma."),
-        ("--demo", "Modo demostración."),
+        ("--resume <id>", pick("Reopens a saved session.", "Reabre una sesión guardada.")),
+        ("--lang <es|en>", pick("Sets the language.", "Fuerza el idioma.")),
+        ("--demo", pick("Demo mode.", "Modo demostración.")),
         (
             "--browser",
-            "Las sesiones de esta arranque abren con el navegador del agente.",
+            pick("The sessions of this start open with the agent's browser.", "Las sesiones de esta arranque abren con el navegador del agente."),
         ),
         (
             "--computer-use",
-            "Las sesiones de esta arranque abren con el ratón y la pantalla.",
+            pick("The sessions of this start open with the mouse and the screen.", "Las sesiones de esta arranque abren con el ratón y la pantalla."),
         ),
     ] {
         let _ = writeln!(out, "  {:<16} {}", paint.brand(flag), description);
@@ -921,25 +918,255 @@ pub fn help_text() -> String {
     let _ = writeln!(
         out,
         "  {}",
-        paint.dim("Dentro de la interfaz, /help lista los atajos y las herramientas.")
+        paint.dim(pick("Inside the interface, /help lists the shortcuts and the tools.", "Dentro de la interfaz, /help lista los atajos y las herramientas."))
     );
     out
 }
 
 /// `blazer <comando> --help`: the page for that command.
 ///
-/// A page of its own, in the language the rest of the command line speaks
-/// (Spanish, like `blazer help`): what the command is for, how it is written
+/// A page of its own, in the language the rest of the command line speaks: what the command is for, how it is written
 /// and every option it takes. A topic nobody knows falls back to the general
 /// help rather than to an error — the person asking for help should never be
 /// told they got that wrong.
 pub fn command_help(topic: &str) -> String {
     let paint = Paint::new();
-    let (usage, about, list_title, entries): (&str, &str, &str, &[(&str, &str)]) = match topic {
+    let page = if spanish() {
+        spanish_page(topic)
+    } else {
+        english_page(topic)
+    };
+    let Some((usage, about, entries)) = page else {
+        return help_text();
+    };
+    let list_title = if matches!(topic, "agents" | "connector" | "chatgpt") {
+        pick("SUBCOMMANDS", "SUBCOMANDOS")
+    } else {
+        pick("OPTIONS", "OPCIONES")
+    };
+
+    let mut out = banner(&paint);
+    let _ = writeln!(out, "  {}\n", about);
+    let _ = writeln!(out, "{}", paint.bold(pick("USAGE", "USO")));
+    let _ = writeln!(out, "  {}\n", paint.brand(usage));
+    let _ = writeln!(out, "{}", paint.bold(list_title));
+    for (name, description) in entries {
+        let _ = writeln!(out, "  {:<26} {}", paint.brand(name), description);
+    }
+    out.push('\n');
+    let _ = writeln!(
+        out,
+        "  {}",
+        paint.dim(pick("Everything else blazer takes: \"blazer help\".", "Todo lo demás que acepta blazer, en «blazer help»."))
+    );
+    out
+}
+
+/// How a page is written, what the command is for, and what it takes.
+type Page = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+);
+
+/// The pages in English. The same commands and options as [`spanish_page`], in
+/// the same order: a test holds the two together.
+fn english_page(topic: &str) -> Option<Page> {
+    Some(match topic {
+        "run" => (
+            "blazer run \"<prompt>\" [options]",
+            "One agent without a screen, on that prompt. It returns its final answer.",
+            &[
+                ("--cwd <path>", "Where the agent works."),
+                ("--model <name>", "The model it uses."),
+                ("--provider <id>", "The provider of that model."),
+                ("--mode <mode>", "auto, plan, accept-edits, yolo…"),
+                ("--profile <name>", "A configured agent profile."),
+                ("--connection direct|server", "How it reaches the model: directly or through the server."),
+                ("--name <name>", "The name to control it by afterwards."),
+                ("--max-cost <money>", "Stops it when it has spent that much."),
+                ("--max-steps <n>", "Maximum number of steps."),
+                ("--output text|jsonl", "How it reports what it does."),
+                ("--wait-replies", "Waits for you to answer its permissions."),
+                ("--no-coauthor", "Its commits do not name Blazer as co-author."),
+                ("--browser", "Turns on the agent's browser, as `/tools browser` does in the TUI."),
+                ("--computer-use", "Turns on the mouse and the screen, as `/tools computer-use` does in the TUI."),
+                ("--tools script|browser|computer-use", "Turns them on for this agent, as `/tools` does in the TUI."),
+                ("--worktree <name>", "A git worktree of its own, outside the repository, on its own branch from the current HEAD. Off by default; it is not deleted at the end."),
+                ("-h, --help", "This help."),
+            ],
+        ),
+        "agents" => (
+            "blazer agents <subcommand>",
+            "The agents without a screen on this computer.",
+            &[
+                ("serve [--daemon]", "The host that runs them in the background."),
+                ("list", "Which ones there are and how they are."),
+                ("show <name>", "Everything known about one."),
+                ("watch [names…]", "Follows the agents and tells what happens to them."),
+                ("send <name> \"<message>\"", "Write to it as its person."),
+                ("stop <name>", "Stop it."),
+                ("rename <name> <new>", "Give it another name; the session stays where it is."),
+            ],
+        ),
+        "agents serve" => (
+            "blazer agents serve [--daemon]",
+            "The host that runs the agents without a screen.",
+            &[
+                ("--daemon", "Stays in the background."),
+                ("-h, --help", "This help."),
+            ],
+        ),
+        "agents list" => (
+            "blazer agents list",
+            "The agents on this computer and their state.",
+            &[
+                ("-h, --help", "This help."),
+            ],
+        ),
+        "agents show" => (
+            "blazer agents show <name>",
+            "Everything known about an agent: state, task and last answer.",
+            &[
+                ("<name>", "The name it was started with."),
+                ("-h, --help", "This help."),
+            ],
+        ),
+        "agents watch" => (
+            "blazer agents watch [names…] [options]",
+            "Follows the agents: it opens with the header and the last steps of each one, and goes on live.",
+            &[
+                ("<names…>", "Who to follow. Without names, all of them."),
+                ("--jsonl", "One JSON line per event, for a program to read."),
+                ("--events", "With --jsonl, tells every step too, not only the stops."),
+                ("--once", "Ends at the first stop. For waiting in the background."),
+                ("-h, --help", "This help."),
+            ],
+        ),
+        "agents send" => (
+            "blazer agents send <name> \"<message>\" [options]",
+            "Write to an agent as its person: it reads the message between two tools, and --interrupt cuts what it is doing.",
+            &[
+                ("<name>", "The name it was started with."),
+                ("<message>", "What you tell it, in quotes."),
+                ("--interrupt", "Cuts the call or the command in flight and goes on with the message."),
+                ("--mode <mode>", "The permission mode from now on: ask, edit, auto, yolo, plan."),
+                ("-h, --help", "This help."),
+            ],
+        ),
+        "agents stop" => (
+            "blazer agents stop <name>",
+            "Stops an agent.",
+            &[
+                ("<name>", "The name it was started with."),
+                ("-h, --help", "This help."),
+            ],
+        ),
+        "agents rename" => (
+            "blazer agents rename <name> <new>",
+            "Gives an agent another name. The session and its history stay where they are.",
+            &[
+                ("<name>", "The name it has now."),
+                ("<new>", "The new name: lowercase letters, digits and hyphens; it cannot be taken."),
+                ("-h, --help", "This help."),
+            ],
+        ),
+        "reply" => (
+            "blazer reply <name> <id> --allow|--deny|--answer",
+            "Answers a permission or a question from an agent.",
+            &[
+                ("--allow", "Allows it."),
+                ("--deny [reason]", "Denies it, and says why."),
+                ("--answer \"<text>\"", "Answers its question."),
+                ("--reason \"<text>\"", "The reason, when it does not follow --deny."),
+                ("-h, --help", "This help."),
+            ],
+        ),
+        "attach" => (
+            "blazer attach <name>",
+            "Opens the interface on an agent that runs without a screen.",
+            &[
+                ("<name>", "The name it was started with."),
+                ("-h, --help", "This help."),
+            ],
+        ),
+        "mcp" => (
+            "blazer mcp",
+            "Speaks MCP over stdio with the agent tools.",
+            &[
+                ("-h, --help", "This help."),
+            ],
+        ),
+        "connector" => (
+            "blazer connector <subcommand>",
+            "Checks a connector made for Blazer.",
+            &[
+                ("check <url|command>", "Connects and says plainly what is wrong: handshake, card, annotations, schemas and times."),
+            ],
+        ),
+        "connector check" => (
+            "blazer connector check <url|command> [--lang es|en]",
+            "Connects to a connector and says plainly what is wrong. Exits with 0 if it is fine and with 1 if there is something to fix.",
+            &[
+                ("<url|command>", "The URL (http://…/mcp) of a remote connector, or the command of a local one in quotes."),
+                ("--lang es|en", "The language of the report. By default, the one of the terminal."),
+                ("-h, --help", "This help."),
+            ],
+        ),
+        "chatgpt" => (
+            "blazer chatgpt <subcommand>",
+            "The ChatGPT subscription when you signed in on another machine.",
+            &[
+                ("push-login [<server>]", "Copies to that server the official-path credential already linked here, over the usual authenticated channel. The server uses its own machine identifier."),
+            ],
+        ),
+        "chatgpt push-login" => (
+            "blazer chatgpt push-login [<server>] [--lang es|en]",
+            "Copies the official-path credential of this laptop to the server. It is needed because the answer of the sign-in can only reach 127.0.0.1 on the machine with the browser.",
+            &[
+                ("<server>", "The address of the server. If left out, the one in client.toml."),
+                ("--lang es|en", "The language of the report. By default, the one of the terminal."),
+                ("-h, --help", "This help."),
+            ],
+        ),
+        "update" | "upgrade" => (
+            "blazer update [--check]",
+            "Looks for a new version and installs it.",
+            &[
+                ("--check", "Only looks; installs nothing."),
+                ("-h, --help", "This help."),
+            ],
+        ),
+        "doctor" => (
+            "blazer doctor",
+            "Checks the installation, the configuration and the credentials.",
+            &[
+                ("-h, --help", "This help."),
+            ],
+        ),
+        "report" => (
+            "blazer report",
+            "Computer, version and counted failures, with no keys, paths or conversations. It sends nothing.",
+            &[
+                ("-h, --help", "This help."),
+            ],
+        ),
+        "version" => (
+            "blazer version",
+            "The installed version, the commit and the platform.",
+            &[
+                ("-h, --help", "This help."),
+            ],
+        ),
+        _ => return None,
+    })
+}
+
+fn spanish_page(topic: &str) -> Option<Page> {
+    Some(match topic {
         "run" => (
             "blazer run \"<prompt>\" [opciones]",
             "Un agente sin pantalla sobre ese prompt. Devuelve su respuesta final.",
-            "OPCIONES",
             &[
                 ("--cwd <ruta>", "Dónde trabaja el agente."),
                 ("--model <nombre>", "El modelo que usa."),
@@ -981,7 +1208,6 @@ pub fn command_help(topic: &str) -> String {
         "agents" => (
             "blazer agents <subcomando>",
             "Los agentes sin pantalla de este ordenador.",
-            "SUBCOMANDOS",
             &[
                 (
                     "serve [--daemon]",
@@ -998,7 +1224,6 @@ pub fn command_help(topic: &str) -> String {
         "agents serve" => (
             "blazer agents serve [--daemon]",
             "El anfitrión que ejecuta los agentes sin pantalla.",
-            "OPCIONES",
             &[
                 ("--daemon", "Se queda en segundo plano."),
                 ("-h, --help", "Esta ayuda."),
@@ -1007,13 +1232,11 @@ pub fn command_help(topic: &str) -> String {
         "agents list" => (
             "blazer agents list",
             "Los agentes de este ordenador y su estado.",
-            "OPCIONES",
             &[("-h, --help", "Esta ayuda.")],
         ),
         "agents show" => (
             "blazer agents show <nombre>",
             "Todo lo que se sabe de un agente: estado, tarea y última respuesta.",
-            "OPCIONES",
             &[
                 ("<nombre>", "El nombre con el que se lanzó."),
                 ("-h, --help", "Esta ayuda."),
@@ -1022,7 +1245,6 @@ pub fn command_help(topic: &str) -> String {
         "agents watch" => (
             "blazer agents watch [nombres…] [opciones]",
             "Sigue a los agentes: abre con la cabecera y los últimos pasos de cada uno, y sigue en vivo.",
-            "OPCIONES",
             &[
                 (
                     "<nombres…>",
@@ -1041,7 +1263,6 @@ pub fn command_help(topic: &str) -> String {
             "blazer agents send <nombre> \"<mensaje>\" [opciones]",
             "Escribe a un agente como si fueras su persona: lo lee entre dos herramientas, y con \
              --interrupt cortas lo que está haciendo.",
-            "OPCIONES",
             &[
                 ("<nombre>", "El nombre con el que se lanzó."),
                 ("<mensaje>", "Lo que le dices, entre comillas."),
@@ -1059,7 +1280,6 @@ pub fn command_help(topic: &str) -> String {
         "agents stop" => (
             "blazer agents stop <nombre>",
             "Para un agente.",
-            "OPCIONES",
             &[
                 ("<nombre>", "El nombre con el que se lanzó."),
                 ("-h, --help", "Esta ayuda."),
@@ -1068,7 +1288,6 @@ pub fn command_help(topic: &str) -> String {
         "agents rename" => (
             "blazer agents rename <nombre> <nuevo>",
             "Le da otro nombre a un agente. La sesión y su historia no se mueven.",
-            "OPCIONES",
             &[
                 ("<nombre>", "El nombre que tiene ahora."),
                 (
@@ -1081,7 +1300,6 @@ pub fn command_help(topic: &str) -> String {
         "reply" => (
             "blazer reply <nombre> <id> --allow|--deny|--answer",
             "Contesta un permiso o una pregunta de un agente.",
-            "OPCIONES",
             &[
                 ("--allow", "Lo permite."),
                 ("--deny [motivo]", "Lo niega, y le dice por qué."),
@@ -1093,7 +1311,6 @@ pub fn command_help(topic: &str) -> String {
         "attach" => (
             "blazer attach <nombre>",
             "Abre la interfaz sobre un agente que corre sin pantalla.",
-            "OPCIONES",
             &[
                 ("<nombre>", "El nombre con el que se lanzó."),
                 ("-h, --help", "Esta ayuda."),
@@ -1102,13 +1319,11 @@ pub fn command_help(topic: &str) -> String {
         "mcp" => (
             "blazer mcp",
             "Habla MCP por stdio con las herramientas de agentes.",
-            "OPCIONES",
             &[("-h, --help", "Esta ayuda.")],
         ),
         "connector" => (
             "blazer connector <subcomando>",
             "Comprueba un conector hecho para Blazer.",
-            "SUBCOMANDOS",
             &[(
                 "check <url|comando>",
                 "Se conecta y dice en llano qué falla: saludo, ficha, anotaciones, esquemas y tiempos.",
@@ -1117,20 +1332,18 @@ pub fn command_help(topic: &str) -> String {
         "connector check" => (
             "blazer connector check <url|comando> [--lang es|en]",
             "Se conecta a un conector y dice en llano qué falla. Sale con 0 si está bien y con 1 si hay algo que arreglar.",
-            "OPCIONES",
             &[
                 (
                     "<url|comando>",
                     "Una URL (http://…/mcp) de un conector remoto, o el comando de uno local entre comillas.",
                 ),
-                ("--lang es|en", "El idioma del informe. Por defecto, BLAZER_LANG o español."),
+                ("--lang es|en", "El idioma del informe. Por defecto, el de la terminal."),
                 ("-h, --help", "Esta ayuda."),
             ],
         ),
         "chatgpt" => (
             "blazer chatgpt <subcomando>",
             "La suscripción de ChatGPT cuando el inicio de sesión ocurrió en otra máquina.",
-            "SUBCOMANDOS",
             &[(
                 "push-login [<servidor>]",
                 "Copia a ese servidor la credencial de la vía oficial que ya está vinculada aquí, por el canal autenticado de siempre. El servidor pone su propio identificador de máquina.",
@@ -1139,20 +1352,18 @@ pub fn command_help(topic: &str) -> String {
         "chatgpt push-login" => (
             "blazer chatgpt push-login [<servidor>] [--lang es|en]",
             "Copia la credencial de la vía oficial de este portátil al servidor. Hace falta porque la vuelta del inicio de sesión solo puede llegar a 127.0.0.1 en la máquina que tiene el navegador.",
-            "OPCIONES",
             &[
                 (
                     "<servidor>",
                     "La dirección del servidor. Si se omite, la de client.toml.",
                 ),
-                ("--lang es|en", "El idioma del informe. Por defecto, BLAZER_LANG o español."),
+                ("--lang es|en", "El idioma del informe. Por defecto, el de la terminal."),
                 ("-h, --help", "Esta ayuda."),
             ],
         ),
         "update" | "upgrade" => (
             "blazer update [--check]",
             "Busca una versión nueva y la instala.",
-            "OPCIONES",
             &[
                 ("--check", "Solo mira si hay una nueva; no instala nada."),
                 ("-h, --help", "Esta ayuda."),
@@ -1161,39 +1372,20 @@ pub fn command_help(topic: &str) -> String {
         "doctor" => (
             "blazer doctor",
             "Revisa instalación, configuración y credenciales.",
-            "OPCIONES",
             &[("-h, --help", "Esta ayuda.")],
         ),
         "report" => (
             "blazer report",
             "Equipo, versión y fallos contados, sin claves, rutas ni conversaciones. No envía nada.",
-            "OPCIONES",
             &[("-h, --help", "Esta ayuda.")],
         ),
         "version" => (
             "blazer version",
             "La versión instalada, el commit y la plataforma.",
-            "OPCIONES",
             &[("-h, --help", "Esta ayuda.")],
         ),
-        _ => return help_text(),
-    };
-
-    let mut out = banner(&paint);
-    let _ = writeln!(out, "  {}\n", about);
-    let _ = writeln!(out, "{}", paint.bold("USO"));
-    let _ = writeln!(out, "  {}\n", paint.brand(usage));
-    let _ = writeln!(out, "{}", paint.bold(list_title));
-    for (name, description) in entries {
-        let _ = writeln!(out, "  {:<26} {}", paint.brand(name), description);
-    }
-    out.push('\n');
-    let _ = writeln!(
-        out,
-        "  {}",
-        paint.dim("Todo lo demás que acepta blazer, en «blazer help».")
-    );
-    out
+        _ => return None,
+    })
 }
 
 /// What to print when the command line did not make sense.
@@ -1207,7 +1399,7 @@ pub fn error_text(error: &ParseError) -> String {
         banner(&paint),
         paint.wrap("1;31", "error:"),
         error.message,
-        paint.dim("Prueba «blazer help» para ver lo que acepta.")
+        paint.dim(pick("Try \"blazer help\" to see what it takes.", "Prueba «blazer help» para ver lo que acepta."))
     )
 }
 
@@ -1718,6 +1910,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Two tables, one help: a command or an option that is only in one of them
+    /// is an option half of the people never hear about.
+    #[test]
+    fn the_help_says_the_same_in_both_languages() {
+        for topic in [
+            "run", "agents", "agents serve", "agents list", "agents show", "agents watch",
+            "agents send", "agents stop", "agents rename", "reply", "attach", "mcp", "connector",
+            "connector check", "chatgpt", "chatgpt push-login", "update", "doctor", "report",
+            "version",
+        ] {
+            let (_, _, english) = english_page(topic).expect(topic);
+            let (_, _, spanish) = spanish_page(topic).expect(topic);
+            let flags = |rows: &[(&'static str, &'static str)]| {
+                rows.iter()
+                    .map(|(name, _)| name.split(' ').next().unwrap_or_default())
+                    .map(|word| if word.starts_with(['<', '[']) { "<>" } else { word })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(flags(english), flags(spanish), "{topic}");
+        }
+    }
+
+    #[test]
+    fn an_english_speaker_reads_no_spanish() {
+        blazer_common::lang::with_spanish(false, || {
+            let mut text = help_text() + &version_text();
+            for topic in ["run", "agents", "agents send", "connector check", "update"] {
+                text += &command_help(topic);
+            }
+            for wrong in [
+                &["--verison"][..], &["run"], &["run", "--nope"], &["agents"], &["agents", "nope"],
+                &["reply"], &["attach"], &["connector", "nope"], &["chatgpt"],
+            ] {
+                text += &error_text(&parse(wrong).expect_err("a mistake"));
+            }
+            for spanish in ["Uso", "USO", "COMANDOS", "OPCIONES", "necesita", "conozco", "«", "ayuda", "ó", "á"] {
+                assert!(!text.contains(spanish), "«{spanish}» in:\n{text}");
+            }
+            assert!(text.contains("USAGE") && text.contains("needs"));
+        });
     }
 
     /// `--help` after a flag that takes a value IS that value: `--cwd -h` is a

@@ -1810,11 +1810,13 @@ impl App {
             SyncCommand::Lang => match parts.get(1).copied() {
                 Some("en") => {
                     self.lang = i18n::lang_en();
+                    i18n::speak(&self.lang);
                     let m = crate::tr!(self, "cmd-lang-changed-en").to_string();
                     self.push_system_message(m);
                 }
                 Some("es") => {
                     self.lang = i18n::lang_es();
+                    i18n::speak(&self.lang);
                     let m = crate::tr!(self, "cmd-lang-changed-es").to_string();
                     self.push_system_message(m);
                 }

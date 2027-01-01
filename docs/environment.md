@@ -50,7 +50,7 @@ read at all.
 | Variable | Default | What it does | Read in |
 |---|---|---|---|
 | `BLAZER_NOTIFY` | on | `off`, `0`, `no` or `false` closes every desktop notice for this process, whatever `[notify] desktop` says | `blazer-client/src/tui/desktop_notice.rs` |
-| `BLAZER_LANG` | `es` | `en` for the language of `blazer connector check` reports, anything else for Spanish; it is also the fallback of `--lang`. The installers and `blazer report` read it too, and without it they follow the system. The TUI's own language is `/lang` | `blazer-client/src/connector_check.rs`, `blazer-client/src/report.rs`, `install.sh`, `install.ps1` |
+| `BLAZER_LANG` | the system's language | `es` or `en`: what the terminal, its commands, the agents and the installers speak. Without it, the language chosen with `/lang`, then the system's; English when that is neither. For the server it sets the language of its own notices, Spanish when unset | `blazer-client/src/tui/i18n.rs`, `blazer-server/src/main.rs`, `install.sh`, `install.ps1` |
 | `BLAZER_BROWSER` | detect | `chromium`, `firefox`, `edge` or `safari`: which installed browser the browser tools open. Without it, one browser is detected and several are a question | `blazer-core/src/tools/browser.rs` |
 | `BLAZER_AUTO_JAIL` | on | `off`, `0` or `false` turns the jail of `auto` off. There is no `on`: a machine where the jail cannot start runs unjailed and says so | `blazer-core/src/tools/jail.rs` |
 | `BLAZER_COAUTHOR` | on | `off`, `0`, `no` or `false` stops signing commits with the co-author line; `on` keeps it | `blazer-core/src/tools/bash.rs` |

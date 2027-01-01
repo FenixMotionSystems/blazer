@@ -1,5 +1,7 @@
 //! `blazer agents …` and `blazer reply`: the controls over the headless host.
 
+use blazer_common::lang::pick;
+use blazer_common::tx;
 use std::io::IsTerminal;
 
 use anyhow::{anyhow, Result};
@@ -21,7 +23,7 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
         AgentsCommand::Serve { daemon } => {
             let Some(_claim) = host::claim_host(&paths).await? else {
                 if !daemon {
-                    eprintln!("ya hay un anfitrión de agentes en {}", paths.dir.display());
+                    eprintln!("{}", tx!("there is already an agents host in {}", "ya hay un anfitrión de agentes en {}", paths.dir.display()));
                 }
                 return Ok(0);
             };
@@ -36,7 +38,7 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
                     .with_state_dir(paths.dir.clone()),
             );
             if !daemon {
-                eprintln!("anfitrión de agentes escuchando en {}", paths.dir.display());
+                eprintln!("{}", tx!("agents host listening in {}", "anfitrión de agentes escuchando en {}", paths.dir.display()));
             }
             let shutdown = tokio_util::sync::CancellationToken::new();
             let token = shutdown.clone();
@@ -75,7 +77,7 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
                     Ok(0)
                 }
                 Response::Error { message, .. } => Err(anyhow!(message)),
-                other => Err(anyhow!("respuesta inesperada: {other:?}")),
+                other => Err(anyhow!("{}", tx!("unexpected answer: {other:?}", "respuesta inesperada: {other:?}"))),
             }
         }
         AgentsCommand::Show { name } => {
@@ -89,7 +91,7 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
                     Ok(0)
                 }
                 Response::Error { message, .. } => Err(anyhow!(message)),
-                other => Err(anyhow!("respuesta inesperada: {other:?}")),
+                other => Err(anyhow!("{}", tx!("unexpected answer: {other:?}", "respuesta inesperada: {other:?}"))),
             }
         }
         AgentsCommand::Watch {
@@ -116,18 +118,18 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
                     Ok(0)
                 }
                 Response::Error { message, .. } => Err(anyhow!(message)),
-                other => Err(anyhow!("respuesta inesperada: {other:?}")),
+                other => Err(anyhow!("{}", tx!("unexpected answer: {other:?}", "respuesta inesperada: {other:?}"))),
             }
         }
         AgentsCommand::Stop { name } => one_ack(&paths, Request::Stop { name }).await,
         AgentsCommand::Rename { name, new_name } => {
             match host::request(&paths, &Request::Rename { name, new_name }).await? {
                 Response::Renamed { name } => {
-                    println!("el agente ahora se llama «{name}»");
+                    println!("{}", tx!("the agent is now called \"{name}\"", "el agente ahora se llama «{name}»"));
                     Ok(0)
                 }
                 Response::Error { message, .. } => Err(anyhow!(message)),
-                other => Err(anyhow!("respuesta inesperada: {other:?}")),
+                other => Err(anyhow!("{}", tx!("unexpected answer: {other:?}", "respuesta inesperada: {other:?}"))),
             }
         }
     }
@@ -183,7 +185,7 @@ async fn watch_cli(names: Vec<String>, jsonl: bool, events: bool, once: bool) ->
                     something_to_follow |= open;
                 }
                 Response::Error { message, .. } => return Err(anyhow!(message)),
-                other => return Err(anyhow!("respuesta inesperada: {other:?}")),
+                other => return Err(anyhow!("{}", tx!("unexpected answer: {other:?}", "respuesta inesperada: {other:?}"))),
             }
         }
         // Every agent asked for had already ended, and the header said so:
@@ -568,7 +570,7 @@ async fn one_ack(paths: &RuntimePaths, request: Request) -> Result<i32> {
     match host::request(paths, &request).await? {
         Response::Ack | Response::Ok => Ok(0),
         Response::Error { message, .. } => Err(anyhow!(message)),
-        other => Err(anyhow!("respuesta inesperada: {other:?}")),
+        other => Err(anyhow!("{}", tx!("unexpected answer: {other:?}", "respuesta inesperada: {other:?}"))),
     }
 }
 
@@ -577,21 +579,21 @@ async fn one_ack(paths: &RuntimePaths, request: Request) -> Result<i32> {
 fn sent_line(delivery: SendDelivery) -> &'static str {
     match delivery {
         SendDelivery::BetweenTools => {
-            "El agente lo leerá entre dos herramientas; no se ha cortado nada."
+            pick("The agent will read it between two tools; nothing was interrupted.", "El agente lo leerá entre dos herramientas; no se ha cortado nada.")
         }
-        SendDelivery::Interrupted => "He cortado lo que estaba haciendo; sigue con el mensaje.",
-        SendDelivery::NewTurn => "El agente no estaba trabajando: arranca un turno nuevo con él.",
+        SendDelivery::Interrupted => pick("What it was doing was interrupted; it goes on with the message.", "He cortado lo que estaba haciendo; sigue con el mensaje."),
+        SendDelivery::NewTurn => pick("The agent was not working: the message starts a new turn.", "El agente no estaba trabajando: arranca un turno nuevo con él."),
     }
 }
 
 pub fn print_list(agents: &[AgentSummary], max_concurrent: usize) {
     if agents.is_empty() {
-        println!("No hay agentes.");
+        println!("{}", tx!("There are no agents.", "No hay agentes."));
         return;
     }
     println!(
         "{:<18} {:<20} {:<10} {:<10} {:<24} {}",
-        "NOMBRE", "ESTADO", "MODELO", "GASTO", "CARPETA", "AHORA"
+        pick("NAME", "NOMBRE"), pick("STATE", "ESTADO"), pick("MODEL", "MODELO"), pick("SPENT", "GASTO"), pick("FOLDER", "CARPETA"), pick("NOW", "AHORA")
     );
     for agent in agents {
         let cost = agent
@@ -617,19 +619,19 @@ pub fn print_list(agents: &[AgentSummary], max_concurrent: usize) {
         // agent was given does not stay forgotten; nothing deletes it.
         if let Some(worktree) = &agent.worktree {
             println!(
-                "{:<18} worktree: {} (rama {})",
+                "{}", tx!("{:<18} worktree: {} (branch {})", "{:<18} worktree: {} (rama {})",
                 "",
                 worktree.path,
                 worktree.branch
-            );
+            ));
         }
         if let Some(report) = &agent.report {
             if !report.changed_files.is_empty() {
                 println!(
-                    "{:<18} ficheros: {}",
+                    "{}", tx!("{:<18} files: {}", "{:<18} ficheros: {}",
                     "",
                     report.changed_files.join(", ")
-                );
+                ));
             }
         }
         for child in &agent.children {
@@ -645,44 +647,44 @@ pub fn print_list(agents: &[AgentSummary], max_concurrent: usize) {
     }
     if agents.iter().any(|agent| agent.queued) {
         println!(
-            "\n(se ejecutan {} a la vez; los demás esperan en cola)",
+            "{}", tx!("\n({} run at a time; the rest wait in the queue)", "\n(se ejecutan {} a la vez; los demás esperan en cola)",
             max_concurrent
-        );
+        ));
     }
 }
 
 pub fn print_agent(agent: &AgentSummary) {
-    println!("nombre:    {}", agent.name);
-    println!("sesión:    {}", agent.session_id);
-    println!("estado:    {}", state_label(&agent.status, agent.queued));
-    println!("origen:    {}", agent.origin);
-    println!("modelo:    {}", agent.model.as_deref().unwrap_or("-"));
-    println!("proveedor: {}", agent.provider.as_deref().unwrap_or("-"));
-    println!("carpeta:   {}", agent.cwd);
+    println!("{}", tx!("name:      {}", "nombre:    {}", agent.name));
+    println!("{}", tx!("session:   {}", "sesión:    {}", agent.session_id));
+    println!("{}", tx!("state:     {}", "estado:    {}", state_label(&agent.status, agent.queued)));
+    println!("{}", tx!("origin:    {}", "origen:    {}", agent.origin));
+    println!("{}", tx!("model:     {}", "modelo:    {}", agent.model.as_deref().unwrap_or("-")));
+    println!("{}", tx!("provider:  {}", "proveedor: {}", agent.provider.as_deref().unwrap_or("-")));
+    println!("{}", tx!("folder:    {}", "carpeta:   {}", agent.cwd));
     // Encargo 272: where the work lives when the agent was given a worktree.
     if let Some(worktree) = &agent.worktree {
-        println!("worktree:  {} (rama {})", worktree.path, worktree.branch);
+        println!("{}", tx!("worktree:  {} (branch {})", "worktree:  {} (rama {})", worktree.path, worktree.branch));
     }
-    println!("modo:      {}", agent.mode);
-    println!("empezó:    {}", agent.started_at);
-    println!("contexto:  {} tokens", agent.context_tokens);
+    println!("{}", tx!("mode:      {}", "modo:      {}", agent.mode));
+    println!("{}", tx!("started:   {}", "empezó:    {}", agent.started_at));
+    println!("{}", tx!("context:   {} tokens", "contexto:  {} tokens", agent.context_tokens));
     if let Some(current) = &agent.current {
-        println!("ahora:     {current}");
+        println!("{}", tx!("now:       {current}", "ahora:     {current}"));
     }
     if let Some(pending) = &agent.pending {
-        println!("pendiente: {} {}", pending.kind, pending.id);
+        println!("{}", tx!("pending:   {} {}", "pendiente: {} {}", pending.kind, pending.id));
         if let Some(question) = &pending.question {
-            println!("pregunta:  {question}");
+            println!("{}", tx!("question:  {question}", "pregunta:  {question}"));
         }
         if let Some(tool) = &pending.tool {
-            println!("herramienta: {tool}");
+            println!("{}", tx!("tool:      {tool}", "herramienta: {tool}"));
         }
     }
     if let Some(cost) = agent.cost_usd {
-        println!("gasto:     ${cost:.4}");
+        println!("{}", tx!("spent:     ${cost:.4}", "gasto:     ${cost:.4}"));
     }
     if !agent.children.is_empty() {
-        println!("\nhijos:");
+        println!("{}", tx!("\nchildren:", "\nhijos:"));
         for child in &agent.children {
             println!(
                 "  {} · {} · {} · {}{}",
@@ -700,19 +702,19 @@ pub fn print_agent(agent: &AgentSummary) {
     }
     if let Some(report) = &agent.report {
         if !report.response.is_empty() {
-            println!("\nrespuesta:\n{}", report.response);
+            println!("{}", tx!("\nanswer:\n{}", "\nrespuesta:\n{}", report.response));
         }
         if !report.changed_files.is_empty() {
-            println!("\nficheros cambiados: {}", report.changed_files.join(", "));
+            println!("{}", tx!("\nchanged files: {}", "\nficheros cambiados: {}", report.changed_files.join(", ")));
         }
         if let Some(diff) = &report.diff_stat {
             println!("\ndiff:\n{diff}");
         }
         if !report.outside_paths.is_empty() {
-            println!("\nfuera de la carpeta: {}", report.outside_paths.join(", "));
+            println!("{}", tx!("\noutside the folder: {}", "\nfuera de la carpeta: {}", report.outside_paths.join(", ")));
         }
         if !report.permissions.is_empty() {
-            println!("\npermisos:");
+            println!("{}", tx!("\npermissions:", "\npermisos:"));
             for note in &report.permissions {
                 println!(
                     "  {} {} → {}{}",
@@ -727,16 +729,16 @@ pub fn print_agent(agent: &AgentSummary) {
             }
         }
         if !report.questions.is_empty() {
-            println!("\npreguntas:");
+            println!("{}", tx!("\nquestions:", "\npreguntas:"));
             for note in &report.questions {
                 println!(
                     "  {} {} → {}{}",
                     note.id,
                     note.question,
                     if note.answered {
-                        "contestada"
+                        pick("answered", "contestada")
                     } else {
-                        "sin nadie que contestara"
+                        pick("nobody there to answer", "sin nadie que contestara")
                     },
                     note.answer
                         .as_deref()
@@ -769,7 +771,7 @@ pub fn human_stop(event: &StopEvent) -> String {
             if *answerable {
                 ""
             } else {
-                " (denegado: no había nadie)"
+                pick(" (denied: nobody was there)", " (denegado: no había nadie)")
             }
         ),
         StopKind::Question {
@@ -781,17 +783,17 @@ pub fn human_stop(event: &StopEvent) -> String {
             if *answerable {
                 ""
             } else {
-                " (sin nadie: decide el agente)"
+                pick(" (nobody there: the agent decides)", " (sin nadie: decide el agente)")
             }
         ),
         StopKind::ContextFull {
             context_tokens,
             max_context_tokens,
-        } => format!("contexto lleno ({context_tokens}/{max_context_tokens})"),
+        } => tx!("context full ({context_tokens}/{max_context_tokens})", "contexto lleno ({context_tokens}/{max_context_tokens})"),
         StopKind::Budget { reason, .. } => reason.clone(),
         StopKind::Error { message } => message.clone(),
-        StopKind::Stopped => "parado".into(),
-        StopKind::Crashed { message } => format!("muerto sin cerrar: {message}"),
+        StopKind::Stopped => tx!("stopped", "parado"),
+        StopKind::Crashed { message } => tx!("died without closing: {message}", "muerto sin cerrar: {message}"),
     };
     format!("[{}] {:<8} {}", event.agent, kind_name(&event.body), detail)
 }
@@ -829,18 +831,18 @@ fn kind_name(kind: &StopKind) -> &'static str {
 
 fn state_label(status: &str, queued: bool) -> String {
     if queued {
-        "en cola".into()
+        tx!("queued", "en cola")
     } else {
         match status {
-            "running" => "trabajando".into(),
-            "waiting_permission" => "permiso".into(),
-            "waiting_question" => "pregunta".into(),
-            "finished" => "terminado".into(),
-            "context_full" => "contexto".into(),
-            "budget" => "tope".into(),
+            "running" => tx!("working", "trabajando"),
+            "waiting_permission" => tx!("permission", "permiso"),
+            "waiting_question" => tx!("question", "pregunta"),
+            "finished" => tx!("finished", "terminado"),
+            "context_full" => tx!("context", "contexto"),
+            "budget" => tx!("limit", "tope"),
             "error" => "error".into(),
-            "stopped" => "parado".into(),
-            "crashed" => "caído".into(),
+            "stopped" => tx!("stopped", "parado"),
+            "crashed" => tx!("crashed", "caído"),
             other => other.into(),
         }
     }

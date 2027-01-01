@@ -338,18 +338,9 @@ fn render(facts: &[(&str, String)], problems: &Problems) -> String {
     out
 }
 
-/// `BLAZER_LANG` if it is set, and the system's language otherwise.
-fn spanish() -> bool {
-    std::env::var("BLAZER_LANG")
-        .ok()
-        .filter(|lang| !lang.trim().is_empty())
-        .or_else(sys_locale::get_locale)
-        .is_some_and(|lang| lang.to_lowercase().starts_with("es"))
-}
-
 /// The line that points here after a failure, in the person's language.
 pub fn hint() -> &'static str {
-    if spanish() {
+    if blazer_common::lang::spanish() {
         "Para avisar del fallo: «blazer report» prepara un fichero sin claves ni conversaciones."
     } else {
         "To report this: `blazer report` prepares a file with no keys or conversations in it."
@@ -367,7 +358,7 @@ pub fn run() -> Result<()> {
     let path = folder.join(name);
     let saved = std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&path, &text));
     // On stderr, so `blazer report > file` holds the report and nothing else.
-    if spanish() {
+    if blazer_common::lang::spanish() {
         match &saved {
             Ok(()) => eprintln!("Guardado en {}", path.display()),
             Err(_) => eprintln!("No se pudo guardar; copia el texto de arriba."),

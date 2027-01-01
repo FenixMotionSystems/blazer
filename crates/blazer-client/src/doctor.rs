@@ -10,6 +10,8 @@
 //! diagnostic people are expected to paste into a public issue has to be safe
 //! to paste into a public issue.
 
+use blazer_common::lang::pick;
+use blazer_common::tx;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -84,16 +86,16 @@ fn blazer_dir() -> Option<PathBuf> {
 /// get saved?", and safe in a screenshot.
 fn credential_summary(path: &Path) -> Check {
     if !path.exists() {
-        return Check::plain("credenciales", "ninguna guardada todavía");
+        return Check::plain(pick("credentials", "credenciales"), pick("none saved yet", "ninguna guardada todavía"));
     }
     let Ok(raw) = std::fs::read_to_string(path) else {
         return Check::warn(
-            "credenciales",
-            format!("{} no se puede leer", path.display()),
+            pick("credentials", "credenciales"),
+            tx!("{} cannot be read", "{} no se puede leer", path.display()),
         );
     };
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return Check::warn("credenciales", "el fichero existe pero no es JSON válido");
+        return Check::warn(pick("credentials", "credenciales"), pick("the file exists but is not valid JSON", "el fichero existe pero no es JSON válido"));
     };
 
     let namespaces = parsed.get("namespaces").unwrap_or(&parsed);
@@ -112,10 +114,10 @@ fn credential_summary(path: &Path) -> Check {
     providers.sort();
 
     if providers.is_empty() {
-        Check::plain("credenciales", "el fichero existe pero está vacío")
+        Check::plain(pick("credentials", "credenciales"), pick("the file exists but is empty", "el fichero existe pero está vacío"))
     } else {
         Check::good(
-            "credenciales",
+            pick("credentials", "credenciales"),
             format!("{} — {}", providers.len(), providers.join(", ")),
         )
     }
@@ -127,21 +129,21 @@ fn log_summary(path: &Path) -> Check {
             let megabytes = meta.len() as f64 / (1024.0 * 1024.0);
             let value = format!("{} ({megabytes:.1} MB)", path.display());
             if megabytes > 50.0 {
-                Check::warn("registro", value)
+                Check::warn(pick("log", "registro"), value)
             } else {
-                Check::plain("registro", value)
+                Check::plain(pick("log", "registro"), value)
             }
         }
-        Err(_) => Check::plain("registro", "todavía no se ha escrito nada"),
+        Err(_) => Check::plain(pick("log", "registro"), pick("nothing written yet", "todavía no se ha escrito nada")),
     }
 }
 
 fn workspace_summary(dir: &Path) -> Check {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return Check::plain("workspaces", "ninguno todavía");
+        return Check::plain("workspaces", pick("none yet", "ninguno todavía"));
     };
     let count = entries.filter_map(Result::ok).count();
-    Check::plain("workspaces", format!("{count} en {}", dir.display()))
+    Check::plain("workspaces", tx!("{count} in {}", "{count} en {}", dir.display()))
 }
 
 /// The local ear of the dictation, and the microphone: the two pieces that are
@@ -153,7 +155,7 @@ fn workspace_summary(dir: &Path) -> Check {
 /// optional piece: not having a microphone installed is not an alarm.
 fn dictation_summary() -> Vec<Check> {
     use crate::dictation::EarName;
-    let lang = crate::tui::i18n::lang_es();
+    let lang = crate::tui::i18n::current_lang();
     let settings = crate::dictation::config::DictationSettings::resolve(
         &crate::tui::app_dictation::dictation_base_from_config_file(),
     );
@@ -162,20 +164,19 @@ fn dictation_summary() -> Vec<Check> {
     let ear_check = match settings.ear {
         EarName::Api => match settings.resolved_api_key() {
             Some(_) => Check::good(
-                "dictado",
-                format!("listo — oído api ({})", settings.api_model),
+                pick("dictation", "dictado"),
+                tx!("ready — api ear ({})", "listo — oído api ({})", settings.api_model),
             ),
             None => Check::plain(
-                "dictado",
-                format!(
-                    "oído api sin clave: pon {} en el entorno o api_key en [dictation]",
+                pick("dictation", "dictado"),
+                tx!("api ear without a key: set {} in the environment or api_key in [dictation]", "oído api sin clave: pon {} en el entorno o api_key en [dictation]",
                     settings.api_key_env
                 ),
             ),
         },
         EarName::Server => Check::plain(
-            "dictado",
-            "oído del servidor: se elige en una sesión en modo servidor (/dictation server)",
+            pick("dictation", "dictado"),
+            pick("server ear: chosen inside a session in server mode (/dictation server)", "oído del servidor: se elige en una sesión en modo servidor (/dictation server)"),
         ),
         EarName::Local => {
             let ear = crate::dictation::local_ear::LocalEar::new(settings.clone());
@@ -185,14 +186,14 @@ fn dictation_summary() -> Vec<Check> {
             };
             match readiness {
                 Ok(()) => {
-                    Check::good("dictado", format!("listo — oído local ({})", settings.device))
+                    Check::good(pick("dictation", "dictado"), tx!("ready — local ear ({})", "listo — oído local ({})", settings.device))
                 }
                 Err(error) => {
                     let why = crate::tui::app_dictation::reason_text(
                         &lang,
                         &crate::dictation::StopReason::Ear(error),
                     );
-                    Check::plain("dictado", why)
+                    Check::plain(pick("dictation", "dictado"), why)
                 }
             }
         }
@@ -203,9 +204,9 @@ fn dictation_summary() -> Vec<Check> {
         match crate::dictation::microphone::Microphone::open(None) {
             Ok(mut microphone) => {
                 microphone.close();
-                Check::plain("micrófono", "listo")
+                Check::plain(pick("microphone", "micrófono"), pick("ready", "listo"))
             }
-            Err(detail) => Check::plain("micrófono", detail),
+            Err(detail) => Check::plain(pick("microphone", "micrófono"), detail),
         }
     };
     vec![
@@ -221,34 +222,34 @@ pub async fn run() -> Result<()> {
     let paint = Paint::new();
     let mut checks: Vec<Check> = Vec::new();
 
-    checks.push(Check::good("versión", crate::cli::version_number()));
+    checks.push(Check::good(pick("version", "versión"), crate::cli::version_number()));
     if let Some(sha) = option_env!("BLAZER_GIT_SHA") {
         checks.push(Check::plain("commit", sha));
     }
     checks.push(Check::plain(
-        "plataforma",
+        pick("platform", "plataforma"),
         format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
     ));
 
     match std::env::current_exe() {
-        Ok(path) => checks.push(Check::good("binario", path.display().to_string())),
-        Err(error) => checks.push(Check::warn("binario", error.to_string())),
+        Ok(path) => checks.push(Check::good(pick("binary", "binario"), path.display().to_string())),
+        Err(error) => checks.push(Check::warn(pick("binary", "binario"), error.to_string())),
     }
 
     match blazer_dir() {
         Some(dir) if dir.is_dir() => {
-            checks.push(Check::good("carpeta", dir.display().to_string()));
+            checks.push(Check::good(pick("folder", "carpeta"), dir.display().to_string()));
             checks.push(credential_summary(&dir.join("auth.json")));
             checks.push(log_summary(&dir.join("tui.log")));
             checks.push(workspace_summary(&dir.join("workspaces")));
         }
         Some(dir) => checks.push(Check::plain(
-            "carpeta",
-            format!("{} — se creará al primer arranque", dir.display()),
+            pick("folder", "carpeta"),
+            tx!("{} — will be created at the first start", "{} — se creará al primer arranque", dir.display()),
         )),
         None => checks.push(Check::warn(
-            "carpeta",
-            "no encuentro tu directorio personal",
+            pick("folder", "carpeta"),
+            pick("your home folder was not found", "no encuentro tu directorio personal"),
         )),
     }
 
@@ -267,21 +268,21 @@ pub async fn run() -> Result<()> {
     println!();
     match crate::update::check(crate::cli::version_number()).await {
         crate::update::UpdateStatus::UpToDate { .. } => {
-            println!("  {} {:<14} al día", paint.good("✓"), paint.dim("versión"));
+            println!("{}", tx!("  {} {:<14} up to date", "  {} {:<14} al día", paint.good("✓"), paint.dim(pick("version", "versión"))));
         }
         crate::update::UpdateStatus::Available(release) => {
             println!(
-                "  {} {:<14} hay una {} disponible",
+                "{}", tx!("  {} {:<14} {} is available", "  {} {:<14} hay una {} disponible",
                 paint.warn("!"),
-                paint.dim("versión"),
+                paint.dim(pick("version", "versión")),
                 release.version
-            );
+            ));
         }
         crate::update::UpdateStatus::Unknown { reason } => {
             println!(
                 "  {} {:<14} {}",
                 paint.dim("·"),
-                paint.dim("versión"),
+                paint.dim(pick("version", "versión")),
                 reason
             );
         }
@@ -297,10 +298,10 @@ pub async fn run() -> Result<()> {
 /// missing `COLORTERM` is why somebody's themes look flat, and it is the first
 /// thing to ask for and the last thing anyone thinks to include.
 fn terminal_description() -> String {
-    let term = std::env::var("TERM").unwrap_or_else(|_| "(sin TERM)".into());
+    let term = std::env::var("TERM").unwrap_or_else(|_| tx!("(no TERM)", "(sin TERM)"));
     match std::env::var("COLORTERM") {
         Ok(colour) if !colour.is_empty() => format!("{term} · {colour}"),
-        _ => format!("{term} · sin COLORTERM (colores limitados)"),
+        _ => tx!("{term} · no COLORTERM (limited colours)", "{term} · sin COLORTERM (colores limitados)"),
     }
 }
 

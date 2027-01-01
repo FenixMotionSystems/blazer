@@ -2048,6 +2048,14 @@ async fn main() -> Result<()> {
     });
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
+    // One language for the sentences written in the code: a server answers
+    // several people, so whoever runs it chooses. Unset, it stays in Spanish.
+    if let Ok(lang) = std::env::var("BLAZER_LANG") {
+        if !lang.trim().is_empty() {
+            blazer_common::lang::set_spanish(lang.trim().to_lowercase().starts_with("es"));
+        }
+    }
+
     // The spending ledger is ON by default: this server is the one book every
     // surface's spend ends up in, and a server that silently keeps none is how
     // the TUI's calls went unrecorded for months. `BLAZER_LEDGER_DIR` says

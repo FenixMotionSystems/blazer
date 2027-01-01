@@ -974,7 +974,13 @@ async fn publish_on(
                     // reading: the answer comes back through the select.
                     tokio::spawn(async move {
                         let answer = answer_rx.await.unwrap_or_else(|_| {
-                            DeckAnswer::refused("unavailable", "la TUI no contestó la orden")
+                            DeckAnswer::refused(
+                                "unavailable",
+                                blazer_common::lang::pick(
+                                    "the interface did not answer the order",
+                                    "la TUI no contestó la orden",
+                                ),
+                            )
                         });
                         let _ = results.send(PublisherLine::CommandResult {
                             cmd_id,

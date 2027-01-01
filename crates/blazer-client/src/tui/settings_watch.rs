@@ -209,6 +209,7 @@ impl App {
                 };
                 match wanted {
                     Some(lang) if lang != self.lang => {
+                        super::i18n::speak(&lang);
                         self.lang = lang;
                         language = Some(code.to_string());
                         repaint = true;

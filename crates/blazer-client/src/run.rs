@@ -3,6 +3,8 @@
 //! This module is only the CLI face. The agent itself lives in the host, so
 //! closing the terminal that ran this command does not stop it.
 
+use blazer_common::lang::pick;
+use blazer_common::tx;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
@@ -23,7 +25,7 @@ pub async fn run_cli(options: RunOptions) -> Result<i32> {
         Some(path) => {
             let path = PathBuf::from(path);
             path.canonicalize()
-                .map_err(|error| anyhow!("carpeta inválida «{}»: {error}", path.display()))?
+                .map_err(|error| anyhow!("{}", tx!("invalid folder \"{}\": {error}", "carpeta inválida «{}»: {error}", path.display())))?
         }
         None => std::env::current_dir()?,
     };
@@ -33,7 +35,7 @@ pub async fn run_cli(options: RunOptions) -> Result<i32> {
         .map(|value| {
             value
                 .parse::<f64>()
-                .map_err(|_| anyhow!("--max-cost no es un número: «{value}»"))
+                .map_err(|_| anyhow!("{}", tx!("--max-cost is not a number: \"{value}\"", "--max-cost no es un número: «{value}»")))
         })
         .transpose()?;
     let max_steps = options
@@ -42,7 +44,7 @@ pub async fn run_cli(options: RunOptions) -> Result<i32> {
         .map(|value| {
             value
                 .parse::<usize>()
-                .map_err(|_| anyhow!("--max-steps no es un número entero: «{value}»"))
+                .map_err(|_| anyhow!("{}", tx!("--max-steps is not a whole number: \"{value}\"", "--max-steps no es un número entero: «{value}»")))
         })
         .transpose()?;
 
@@ -77,32 +79,32 @@ pub async fn run_cli(options: RunOptions) -> Result<i32> {
             notice,
         } => {
             eprintln!(
-                "agente {name} · sesión {session_id}{}",
-                if queued { " · en cola" } else { "" }
-            );
+                "{}", tx!("agent {name} · session {session_id}{}", "agente {name} · sesión {session_id}{}",
+                if queued { pick(" · queued", " · en cola") } else { "" }
+            ));
             // Encargo 272: the answer says where the agent works when it was
             // given a worktree of its own, and warns when another live session
             // shares its folder. Nothing is deleted afterwards: the path stays
             // so it is not forgotten.
             if let Some(worktree) = worktree {
                 eprintln!(
-                    "worktree {} · rama {}{}",
+                    "{}", tx!("worktree {} · branch {}{}", "worktree {} · rama {}{}",
                     worktree.path,
                     worktree.branch,
                     if worktree.origin_dirty {
-                        " · el origen tenía cambios sin guardar: no viajan al worktree"
+                        pick(" · the origin had unsaved changes: they do not travel to the worktree", " · el origen tenía cambios sin guardar: no viajan al worktree")
                     } else {
                         ""
                     }
-                );
+                ));
             }
             if let Some(notice) = notice {
-                eprintln!("aviso: {notice}");
+                eprintln!("{}", tx!("notice: {notice}", "aviso: {notice}"));
             }
             (name, session_id)
         }
         Response::Error { message, .. } => return Err(anyhow!(message)),
-        other => return Err(anyhow!("respuesta inesperada del anfitrión: {other:?}")),
+        other => return Err(anyhow!("{}", tx!("unexpected answer from the agents host: {other:?}", "respuesta inesperada del anfitrión: {other:?}"))),
     };
     let _ = session_id;
 
@@ -145,7 +147,7 @@ pub async fn run_cli(options: RunOptions) -> Result<i32> {
             _ => {}
         }
     }
-    Err(anyhow!("el anfitrión cerró la conexión antes de que el agente parase"))
+    Err(anyhow!("{}", tx!("the agents host closed the connection before the agent stopped", "el anfitrión cerró la conexión antes de que el agente parase")))
 }
 
 /// Handle one stop. Returns `Some(exit_code)` when the run is over.
@@ -177,12 +179,12 @@ async fn maybe_answer(
             answerable,
         } => {
             if *answerable && wait_replies && interactive {
-                eprintln!("[permiso] {tool}: {}", summarize(args));
+                eprintln!("{}", tx!("[permission] {tool}: {}", "[permiso] {tool}: {}", summarize(args)));
                 if let Some(warning) = risk_warning {
                     eprintln!("  {warning}");
                 }
                 eprintln!("  id: {id}");
-                eprint!("Responde allow | deny [motivo] | answer <texto>: ");
+                eprint!("{}", tx!("Answer allow | deny [reason] | answer <text>: ", "Responde allow | deny [motivo] | answer <texto>: "));
                 let decision = read_decision().await?;
                 let reply = Request::Reply {
                     name: name.to_string(),
@@ -205,17 +207,17 @@ async fn maybe_answer(
             ..
         } => {
             if *answerable && wait_replies && interactive {
-                eprintln!("[pregunta] {question}");
+                eprintln!("{}", tx!("[question] {question}", "[pregunta] {question}"));
                 if !options.is_empty() {
-                    eprintln!("  opciones: {}", options.join(" | "));
+                    eprintln!("{}", tx!("  options: {}", "  opciones: {}", options.join(" | ")));
                 }
                 eprintln!("  id: {id}");
-                eprint!("Responde con el texto de la respuesta: ");
+                eprint!("{}", tx!("Type your answer: ", "Responde con el texto de la respuesta: "));
                 let decision = read_decision().await?;
                 let answer = decision
                     .2
                     .or_else(|| decision.1)
-                    .unwrap_or_else(|| "decide tú".into());
+                    .unwrap_or_else(|| tx!("you decide", "decide tú"));
                 let reply = Request::Reply {
                     name: name.to_string(),
                     id: id.clone(),
@@ -234,7 +236,7 @@ async fn maybe_answer(
             Ok(Some(1))
         }
         StopKind::ContextFull { .. } => {
-            eprintln!("el agente se paró con el contexto lleno; sigue con `blazer agents send`");
+            eprintln!("{}", tx!("the agent stopped with its context full; go on with `blazer agents send`", "el agente se paró con el contexto lleno; sigue con `blazer agents send`"));
             Ok(Some(1))
         }
         StopKind::Error { message } => {
@@ -242,11 +244,11 @@ async fn maybe_answer(
             Ok(Some(1))
         }
         StopKind::Stopped => {
-            eprintln!("el agente se paró");
+            eprintln!("{}", tx!("the agent stopped", "el agente se paró"));
             Ok(Some(1))
         }
         StopKind::Crashed { message } => {
-            eprintln!("el agente murió sin cerrar: {message}");
+            eprintln!("{}", tx!("the agent died without closing: {message}", "el agente murió sin cerrar: {message}"));
             Ok(Some(1))
         }
     }
@@ -261,7 +263,7 @@ async fn read_decision() -> Result<(String, Option<String>, Option<String>)> {
     if read == 0 {
         return Ok((
             "deny".into(),
-            Some("no hubo respuesta en la entrada estándar".into()),
+            Some(tx!("there was no answer on standard input", "no hubo respuesta en la entrada estándar")),
             None,
         ));
     }
@@ -272,7 +274,7 @@ fn parse_decision(line: &str) -> (String, Option<String>, Option<String>) {
     let line = line.trim();
     let lower = line.to_lowercase();
     match lower.as_str() {
-        "" => ("deny".into(), Some("respuesta vacía".into()), None),
+        "" => ("deny".into(), Some(tx!("empty answer", "respuesta vacía")), None),
         "allow" | "y" | "yes" | "sí" | "si" | "a" => ("allow".into(), None, None),
         "deny" | "n" | "no" | "d" => ("deny".into(), None, None),
         _ => {
