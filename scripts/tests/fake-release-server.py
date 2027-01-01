@@ -125,8 +125,11 @@ def main():
     with open(args.port_file, "w") as handle:
         handle.write(str(server.server_address[1]))
 
+    # Not `server.shutdown()`: it waits for serve_forever to finish, and this
+    # runs on top of serve_forever, in the same thread. It never returned, and
+    # every test run left its servers behind.
     def stop(*_):
-        server.shutdown()
+        raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, stop)
     print("fake release server on 127.0.0.1:%d" % server.server_address[1], flush=True)

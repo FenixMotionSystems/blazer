@@ -380,6 +380,21 @@ fi
 run_installer "$work/libs" FAKE_REASON="version \`GLIBC_2.35' not found"
 if grep -q 'too old' "$work/err"; then ok "avisa de un sistema demasiado antiguo"; else not_ok "avisa de un sistema demasiado antiguo: $(cat "$work/err")"; fi
 
+# ---- nothing left running -------------------------------------------------
+
+kill "$server" 2>/dev/null
+for _ in $(seq 1 100); do
+    kill -0 "$server" 2>/dev/null || break
+    sleep 0.05
+done
+if kill -0 "$server" 2>/dev/null; then
+    kill -9 "$server"
+    not_ok "el servidor de mentira se apaga cuando se le pide"
+else
+    ok "el servidor de mentira se apaga cuando se le pide"
+fi
+server=""
+
 echo
 if [ "$failed" -ne 0 ]; then
     echo "install.sh: hay casos en rojo"
