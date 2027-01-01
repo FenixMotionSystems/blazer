@@ -1,10 +1,7 @@
-// Model Context Protocol (MCP) client implementation.
-//
-// Derived in part from claurst (https://github.com/Kuberwastaken/claurst),
-// GPL-3.0, and changed for Blazer. See NOTICE.
-//
-// Removed from this history: it came from another project and was rewritten later.
-// - Connection manager with exponential-backoff reconnection
+//! Model Context Protocol (MCP) client for Blazer.
+//!
+//! JSON-RPC 2.0, the 2025-06-18 revision types, stdio and Streamable HTTP
+//! transports, OAuth and the connection manager.
 
 pub mod connection_manager;
 pub mod asks;
@@ -30,8 +27,6 @@ mod protocol_version_tests;
 pub mod types;
 
 use serde_json::Value;
-use std::collections::HashMap;
-use std::sync::Arc;
 
 pub use client::McpClient;
 pub use connection_manager::{
@@ -152,7 +147,13 @@ mod tests {
         assert_eq!(got, vec!["a".to_string(), "b".to_string()]);
     }
 
-// Removed from this history: it came from another project and was rewritten later.
+    #[test]
+    fn a_request_serializes_the_json_rpc_envelope() {
+        let request = JsonRpcRequest::new(1u64, "tools/list", None);
+        let encoded = serde_json::to_value(&request).unwrap();
+        assert_eq!(encoded["jsonrpc"], "2.0");
+        assert_eq!(encoded["method"], "tools/list");
+        assert_eq!(encoded["id"], 1);
     }
 
     // ---- untrusted output --------------------------------------------------
@@ -247,6 +248,8 @@ mod tests {
 mod concurrency_tests {
     use super::transport::McpTransport;
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::Arc;
     use std::time::Duration;
 
     /// A stand-in MCP server over real stdio: it reads two requests, then
@@ -368,6 +371,7 @@ sleep 5
 #[cfg(test)]
 mod protocol_pagination_tests {
     use super::*;
+    use std::collections::HashMap;
     use std::time::Duration;
 
     fn config_for(script: &str) -> McpServerConfig {

@@ -43,7 +43,7 @@ fn render_resource(resource: &ResourceContents) -> String {
     if let Some(text) = &resource.text {
         lines.push(text.clone());
     } else if resource.blob.is_some() {
-// Removed from this history: it came from another project and was rewritten later.
+        let mime = resource.mime_type.as_deref().unwrap_or("application/octet-stream");
         lines.push(format!("[Binary resource: {}]", mime));
     }
     lines.join("\n")
@@ -114,16 +114,38 @@ fn discard_old_images(directory: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::McpContent;
+    use crate::protocol::{CallToolResult, McpContent, ResourceContents};
+
+    fn text_item(value: &str) -> McpContent {
+        McpContent::Text { text: value.to_owned() }
+    }
+
+    fn resource_item(
+        uri: &str,
+        mime_type: Option<&str>,
+        text: Option<&str>,
+        blob: Option<&str>,
+    ) -> McpContent {
+        McpContent::Resource {
+            resource: ResourceContents {
+                uri: uri.to_owned(),
+                mime_type: mime_type.map(str::to_owned),
+                text: text.map(str::to_owned),
+                blob: blob.map(str::to_owned),
+            },
+        }
+    }
+
+    fn answer(content: Vec<McpContent>) -> CallToolResult {
+        CallToolResult {
+            content,
+            is_error: false,
+        }
+    }
 
     #[test]
     fn text_content_is_returned_verbatim() {
-        let result = CallToolResult {
-            content: vec![McpContent::Text {
-                text: "hello".to_owned(),
-            }],
-            is_error: false,
-        };
+        let result = answer(vec![text_item("hello")]);
         assert_eq!(mcp_result_to_string(&result), "hello");
     }
 
@@ -131,18 +153,13 @@ mod tests {
     fn an_image_result_is_saved_and_handed_over_by_path() {
         use base64::Engine;
         let png = [0x89u8, b'P', b'N', b'G', 1, 2, 3];
-        let result = CallToolResult {
-            content: vec![
-                McpContent::Text {
-                    text: "Rendered.".into(),
-                },
-                McpContent::Image {
-                    data: base64::engine::general_purpose::STANDARD.encode(png),
-                    mime_type: "image/png".to_string(),
-                },
-            ],
-            is_error: false,
-        };
+        let result = answer(vec![
+            text_item("Rendered."),
+            McpContent::Image {
+                data: base64::engine::general_purpose::STANDARD.encode(png),
+                mime_type: "image/png".to_string(),
+            },
+        ]);
         let text = mcp_result_to_string(&result);
         let path = text
             .lines()
@@ -156,13 +173,12 @@ mod tests {
 
     #[test]
     fn a_resource_with_text_shows_its_uri_and_contents() {
-        let result = CallToolResult {
-            content: vec![McpContent::Resource {
-// Removed from this history: it came from another project and was rewritten later.
-                },
-            }],
-            is_error: false,
-        };
+        let result = answer(vec![resource_item(
+            "file:///foo.txt",
+            Some("text/plain"),
+            Some("file contents"),
+            None,
+        )]);
         let text = mcp_result_to_string(&result);
         assert!(text.contains("[Resource: file:///foo.txt]"));
         assert!(text.contains("file contents"));
@@ -170,14 +186,12 @@ mod tests {
 
     #[test]
     fn a_binary_resource_shows_its_mime_type() {
-        let result = CallToolResult {
-            content: vec![McpContent::Resource {
-// Removed from this history: it came from another project and was rewritten later.
-                    blob: Some("BASE64==".to_string()),
-                },
-            }],
-            is_error: false,
-        };
+        let result = answer(vec![resource_item(
+            "file:///img.png",
+            Some("image/png"),
+            None,
+            Some("BASE64=="),
+        )]);
         let text = mcp_result_to_string(&result);
         assert!(text.contains("[Resource: file:///img.png]"));
         assert!(text.contains("[Binary resource: image/png]"));
@@ -185,13 +199,7 @@ mod tests {
 
     #[test]
     fn mixed_content_is_joined_with_newlines() {
-        let result = CallToolResult {
-            content: vec![
-// Removed from this history: it came from another project and was rewritten later.
-                },
-            ],
-            is_error: false,
-        };
+        let result = answer(vec![text_item("line one"), text_item("line two")]);
         assert_eq!(mcp_result_to_string(&result), "line one\nline two");
     }
 
@@ -221,13 +229,10 @@ mod tests {
 
     #[test]
     fn a_non_ascii_image_preview_is_cut_whole_and_does_not_panic() {
-        let result = CallToolResult {
-            content: vec![McpContent::Image {
-                data: "数据😀".repeat(20),
-                mime_type: "image/unknown".into(),
-            }],
-            is_error: false,
-        };
+        let result = answer(vec![McpContent::Image {
+            data: "数据😀".repeat(20),
+            mime_type: "image/unknown".into(),
+        }]);
         let rendered = std::panic::catch_unwind(|| mcp_result_to_string(&result))
             .expect("cutting the preview must not panic on non-ASCII bytes");
         assert!(rendered.contains("[Image: image/unknown"), "{rendered}");

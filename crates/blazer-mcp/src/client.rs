@@ -45,7 +45,7 @@ impl Page for ListPromptsResult {
 }
 
 /// A client whose handshake has finished.
-// Removed from this history: it came from another project and was rewritten later.
+pub struct McpClient {
     /// Tools named by the connector's card in `always_ask`.
     pub always_ask: Vec<String>,
     /// Tools the card marks as `untrusted_output`, or `None` when no card
@@ -53,6 +53,17 @@ impl Page for ListPromptsResult {
     pub untrusted_output: Option<Vec<String>>,
     /// The validated connector card, if the server carries one.
     pub card: Option<crate::card::ConnectorCard>,
+    /// Tools discovered from the server.
+    pub tools: Vec<McpTool>,
+    /// Resources the server publishes.
+    pub resources: Vec<McpResource>,
+    /// Prompt templates the server offers.
+    pub prompts: Vec<McpPrompt>,
+    /// Prose the server sent with the handshake.
+    pub instructions: Option<String>,
+    pub server_info: Option<ServerInfo>,
+    pub capabilities: ServerCapabilities,
+    pub server_name: String,
     transport: Arc<dyn McpTransport>,
     next_id: AtomicU64,
 }
