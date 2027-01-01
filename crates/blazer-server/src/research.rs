@@ -1414,26 +1414,34 @@ pub fn sweep(sessions_dir: &Path, retention_hours: u64) -> u64 {
         }
         // Zone A server fetches outside research runs land in web_cache/ and
         // share the same TTL (spec §A2 retention column).
-        let cache = session_dir.join("web_cache");
-        if let Ok(entries) = std::fs::read_dir(&cache) {
-            for file in entries.flatten() {
-                let path = file.path();
-                let stale = std::fs::metadata(&path)
-                    .and_then(|meta| meta.modified())
-                    .map(|modified| {
-                        std::time::SystemTime::now()
-                            .duration_since(modified)
-                            .map(|age| age.as_secs() >= retention_hours * 3600)
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(false);
-                if stale {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-        }
+        sweep_cache(&session_dir.join("web_cache"), retention_hours);
     }
     visited
+}
+
+/// Delete what is older than `retention_hours` in a `web_cache/`, folders
+/// included: video frames and Figma exports go into one of their own, and a
+/// sweep of the files alone kept them for good.
+fn sweep_cache(dir: &Path, retention_hours: u64) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        // Of the entry itself, so a link is deleted and never followed.
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            sweep_cache(&path, retention_hours);
+            // Only goes if nothing is left in it.
+            let _ = std::fs::remove_dir(&path);
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| std::time::SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age.as_secs() >= retention_hours * 3600);
+        if stale {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Startup + periodic sweep task. Runs once immediately, then hourly.
@@ -1778,9 +1786,15 @@ mod tests {
         let cache = web_cache_dir(&root, "s");
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::write(cache.join("old.md"), "x").unwrap();
+        std::fs::create_dir_all(cache.join("youtube_frames")).unwrap();
+        std::fs::write(cache.join("youtube_frames").join("1.png"), "x").unwrap();
+
+        sweep(&root, 1);
+        assert!(cache.join("youtube_frames").join("1.png").exists(), "still fresh");
 
         sweep(&root, 0);
         assert!(!cache.join("old.md").exists());
+        assert!(!cache.join("youtube_frames").exists());
         std::fs::remove_dir_all(&root).ok();
     }
 
