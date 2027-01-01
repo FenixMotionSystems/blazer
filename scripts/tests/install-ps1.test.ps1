@@ -36,6 +36,8 @@ $release = Join-Path $work 'release'
 New-Item -ItemType Directory -Force -Path $release | Out-Null
 
 $failed = 0
+# The cases below read the messages in English, whatever this Windows speaks.
+$env:BLAZER_LANG = 'en'
 function Ok { param([string]$Message) Write-Host "  ok   $Message" }
 function NotOk { param([string]$Message) Write-Host "  FAIL $Message"; $script:failed = 1 }
 
@@ -43,11 +45,13 @@ function NotOk { param([string]$Message) Write-Host "  FAIL $Message"; $script:f
 
 $exeName = 'blazer-windows-x86_64.exe'
 $exe = Join-Path $release $exeName
-$bytes = New-Object byte[] 4096
-$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
-$rng.GetBytes($bytes)
-$rng.Dispose()
-[IO.File]::WriteAllBytes($exe, $bytes)
+# Real programs, because the installer runs what it downloads once.
+function New-FakeBlazer {
+    param([string]$Path, [int]$ExitCode, [string]$Class)
+    Add-Type -OutputAssembly $Path -OutputType ConsoleApplication -TypeDefinition (
+        "public static class $Class { public static int Main() { System.Console.WriteLine(""blazer 0.9.9""); return $ExitCode; } }")
+}
+New-FakeBlazer -Path $exe -ExitCode 0 -Class 'GoodBlazer'
 
 function Write-Checksums {
     param([string]$Root, [string]$Name)
@@ -370,6 +374,40 @@ try {
         Ok 'sin versión terminada instala la beta más nueva'
     } else {
         NotOk "sin versión terminada instala la beta: $($result.Output)"
+    }
+    Stop-FakeServer
+
+    # ---- a binary that does not start here -------------------------------
+
+    $broken = Join-Path $work 'broken'
+    New-Item -ItemType Directory -Force -Path $broken | Out-Null
+    New-FakeBlazer -Path (Join-Path $broken $exeName) -ExitCode 53 -Class 'BrokenBlazer'
+    Write-Checksums -Root $broken -Name $exeName
+    Start-FakeServer -Root $broken
+    $before = (Get-FileHash -LiteralPath $target).Hash
+    $result = Invoke-Installer -ReleaseBase "http://localhost:$script:port/download" -InstallDir $bin
+    if ($result.Code -ne 0 -and ($result.Output -replace '\s', '') -match 'doesnotstart.*0x00000035') {
+        Ok 'un programa que no arranca no se instala, y dice el motivo'
+    } else {
+        NotOk "un programa que no arranca no se instala: $($result.Code) $($result.Output)"
+    }
+    if ((Get-FileHash -LiteralPath $target).Hash -eq $before -and @(Get-ChildItem -LiteralPath $bin -Force).Count -eq 1) {
+        Ok 'y se queda el que había'
+    } else {
+        NotOk 'y se queda el que había'
+    }
+    Stop-FakeServer
+
+    # ---- in Spanish -------------------------------------------------------
+
+    Start-FakeServer -Root $release
+    $env:BLAZER_LANG = 'es'
+    $result = Invoke-Installer -ReleaseBase "http://localhost:$script:port/download" -InstallDir (Join-Path $work 'es-bin')
+    $env:BLAZER_LANG = 'en'
+    if ($result.Code -eq 0 -and $result.Output -match 'Instalado:' -and $result.Output -notmatch 'Installed|\\u00') {
+        Ok 'habla español'
+    } else {
+        NotOk "habla español: $($result.Output)"
     }
     Stop-FakeServer
 

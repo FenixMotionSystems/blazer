@@ -30,3 +30,9 @@ global-min-publish-age = "7 days"
 #
 # Once the version is in Cargo.lock, later resolves keep it: the lock is always
 # allowed. `cargo install` ignores the window entirely.
+
+# Windows: the Microsoft C runtime goes inside the program. Linked the default
+# way, `blazer.exe` asks for VCRUNTIME140.dll, which a fresh Windows does not
+# have, and it would not even open there.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

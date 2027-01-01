@@ -47,6 +47,9 @@ The script:
   `sh install.sh` in a clone;
 - checks it against the `SHA256SUMS` the release ships and **installs nothing**
   if the hash does not match or the file is missing;
+- runs it once before putting it in place: if it cannot start on your machine it
+  installs nothing, keeps the version you had, and says what is missing and how
+  to get it;
 - puts it in `~/.local/bin/blazer`, executable, by writing beside it and
   renaming — never over a file that is being executed;
 - tells you if `~/.local/bin` is not in your `PATH`, with the line to add.
@@ -86,6 +89,7 @@ Both scripts read the same environment variables. Nothing here is required.
 | `BLAZER_REPO` | `FenixMotionSystems/blazer` | where the releases live (a fork or a mirror). `blazer update` reads this same name |
 | `BLAZER_INSTALL_DIR` | `~/.local/bin` (`%LOCALAPPDATA%\Programs\Blazer` on Windows) | where the binary goes |
 | `BLAZER_NO_MODIFY_PATH` | unset | Windows only: with any value, the script leaves `PATH` alone and only warns |
+| `BLAZER_LANG` | the system's language | `es` or `en`: the language of the messages |
 | `BLAZER_API_BASE` | `https://api.github.com` | release metadata; only for mirrors and the tests |
 | `BLAZER_RELEASE_BASE` | `https://github.com/<repo>/releases/download` | where the assets are; only for mirrors and the tests |
 | `BLAZER_GITHUB_TOKEN` | unset | a GitHub token, only for a private repository: without one GitHub answers 404 and the script cannot tell that from "no release yet" |
@@ -113,8 +117,8 @@ a test in `crates/blazer-client/src/update.rs`.
 ### About the Linux binary
 
 It needs glibc 2.35 or newer: Ubuntu 22.04, Debian 12 and anything later. It also
-needs four libraries that a desktop already has and a bare server may not. If
-the terminal says *error while loading shared libraries*, on Debian and Ubuntu:
+needs four libraries that a desktop already has and a bare server may not. The
+installer tells you which ones are missing. By hand, on Debian and Ubuntu:
 
 ```bash
 sudo apt install libasound2 libgbm1 libwayland-client0 libxcb1

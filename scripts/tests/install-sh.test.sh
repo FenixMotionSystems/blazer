@@ -38,11 +38,14 @@ not_ok() { printf '  FAIL %s\n' "$1"; failed=1; }
 
 # ---- a release that looks real --------------------------------------------
 
-# Bigger than the 1 KiB floor install.sh (and blazer update) refuse to install.
-head -c 4096 /dev/urandom > "$release/blazer-linux-x86_64" 2>/dev/null \
-    || dd if=/dev/urandom of="$release/blazer-linux-x86_64" bs=4096 count=1 2>/dev/null
-head -c 4096 /dev/urandom > "$release/blazer-linux-aarch64" 2>/dev/null \
-    || dd if=/dev/urandom of="$release/blazer-linux-aarch64" bs=4096 count=1 2>/dev/null
+# A program that starts: the installer runs it once before putting it in place.
+# It reads its stdin on purpose: in `curl | sh` that would eat the installer.
+cat > "$release/blazer-linux-x86_64" <<'EOF'
+#!/bin/sh
+cat >/dev/null
+echo 'blazer 0.9.9'
+EOF
+cp "$release/blazer-linux-x86_64" "$release/blazer-linux-aarch64"
 
 write_checksums() {
     ( cd "$release" && sha256sum blazer-linux-x86_64 blazer-linux-aarch64 > SHA256SUMS )
@@ -293,6 +296,89 @@ if grep -q 'newest beta' "$work/out" && grep -q 'v0.9.9-beta.2' "$work/out"; the
 else
     not_ok "y dice que es una beta: $(cat "$work/out")"
 fi
+
+# ---- curl ... | sh --------------------------------------------------------
+
+if env -i HOME="$work/home" PATH="/usr/local/bin:/usr/bin:/bin" \
+    BLAZER_API_BASE="http://127.0.0.1:$port" BLAZER_RELEASE_BASE="http://127.0.0.1:$port/download" \
+    BLAZER_INSTALL_DIR="$work/pipe-bin" sh <"$installer" >"$work/out" 2>"$work/err" &&
+    [ -x "$work/pipe-bin/blazer" ] && grep -q 'Update later' "$work/out"; then
+    ok "por tubería llega hasta el final"
+else
+    not_ok "por tubería llega hasta el final: $(cat "$work/out" "$work/err")"
+fi
+
+# ---- in Spanish -----------------------------------------------------------
+
+if run_installer "$work/es-bin" LANG=es_ES.UTF-8 && grep -q 'Instalado:' "$work/out" &&
+    grep -q 'no está en el PATH' "$work/err" && ! grep -q 'Installed' "$work/out"; then
+    ok "habla español con el sistema en español"
+else
+    not_ok "habla español con el sistema en español: $(cat "$work/out" "$work/err")"
+fi
+if run_installer "$work/es-bin" LANG=es_ES.UTF-8 BLAZER_LANG=en && grep -q 'Installed:' "$work/out"; then
+    ok "BLAZER_LANG manda sobre el sistema"
+else
+    not_ok "BLAZER_LANG manda sobre el sistema: $(cat "$work/out")"
+fi
+
+# ---- a binary that does not start here ------------------------------------
+
+broken="$work/broken"
+mkdir -p "$broken" "$work/fake"
+cat > "$broken/blazer-linux-x86_64" <<'EOF'
+#!/bin/sh
+echo "${FAKE_REASON:-boom}" >&2
+exit 127
+EOF
+( cd "$broken" && sha256sum blazer-linux-x86_64 > SHA256SUMS )
+# A Debian 12 and an Ubuntu 24.04 with two libraries missing.
+cat > "$work/fake/ldd" <<'EOF'
+#!/bin/sh
+[ "$1" = --version ] && { echo 'ldd (GNU libc)'; exit 0; }
+echo '	libasound.so.2 => not found'
+echo '	libgbm.so.1 => not found'
+echo '	libc.so.6 => /lib/libc.so.6 (0x0)'
+EOF
+printf '#!/bin/sh\necho "glibc $FAKE_GLIBC"\n' > "$work/fake/getconf"
+printf '#!/bin/sh\n' > "$work/fake/apt-get"
+chmod +x "$work/fake/"*
+
+kill "$server" 2>/dev/null
+python3 "$here/fake-release-server.py" --root "$broken" --tag v0.9.9 \
+    --port-file "$work/port7" >"$work/server7.log" 2>&1 &
+server=$!
+for _ in $(seq 1 200); do
+    [ -s "$work/port7" ] && break
+    sleep 0.05
+done
+port="$(cat "$work/port7")"
+
+mkdir -p "$work/old-bin"
+echo 'the one that worked' > "$work/old-bin/blazer"
+if run_installer "$work/old-bin"; then
+    not_ok "un programa que no arranca no se instala"
+elif grep -q 'the one that worked' "$work/old-bin/blazer" && [ "$(ls -A "$work/old-bin")" = blazer ]; then
+    ok "un programa que no arranca no sustituye al que había"
+else
+    not_ok "un programa que no arranca no sustituye al que había: $(ls -A "$work/old-bin")"
+fi
+if grep -q boom "$work/err"; then ok "y enseña el motivo"; else not_ok "y enseña el motivo: $(cat "$work/err")"; fi
+
+run_installer "$work/libs" PATH="$work/fake:/usr/local/bin:/usr/bin:/bin" FAKE_GLIBC=2.36
+if grep -q 'apt install libasound2 libgbm1$' "$work/err"; then
+    ok "dice qué bibliotecas faltan y cómo ponerlas"
+else
+    not_ok "dice qué bibliotecas faltan y cómo ponerlas: $(cat "$work/err")"
+fi
+run_installer "$work/libs" PATH="$work/fake:/usr/local/bin:/usr/bin:/bin" FAKE_GLIBC=2.39
+if grep -q 'apt install libasound2t64 libgbm1$' "$work/err"; then
+    ok "con el nombre que tienen en ese sistema"
+else
+    not_ok "con el nombre que tienen en ese sistema: $(cat "$work/err")"
+fi
+run_installer "$work/libs" FAKE_REASON="version \`GLIBC_2.35' not found"
+if grep -q 'too old' "$work/err"; then ok "avisa de un sistema demasiado antiguo"; else not_ok "avisa de un sistema demasiado antiguo: $(cat "$work/err")"; fi
 
 echo
 if [ "$failed" -ne 0 ]; then

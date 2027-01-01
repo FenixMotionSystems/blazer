@@ -234,6 +234,13 @@ jobs:
           $ErrorActionPreference = 'Continue'
           & '${{ matrix.binary }}' --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          # This machine has Visual Studio, so starting here proves nothing
+          # about a fresh Windows: the program must not ask for its DLLs.
+          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$PWD\${{ matrix.binary }}"))
+          if ($text -match '(?i)(vcruntime|msvcp)\d+(_\d)?\.dll') {
+            Write-Host "::error::the binary needs $($Matches[0]), which a fresh Windows does not have"
+            exit 1
+          }
           & '${{ matrix.binary }}' report
           if ($LASTEXITCODE -ne 0) { exit 1 }
 

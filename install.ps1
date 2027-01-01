@@ -5,8 +5,9 @@
 
 .DESCRIPTION
     Downloads the newest published release, checks it against the SHA256SUMS
-    that the release ships, puts blazer.exe in %LOCALAPPDATA%\Programs\Blazer
-    and adds that folder to the user's PATH. No administrator rights, no package
+    that the release ships, checks that it starts on this machine, puts
+    blazer.exe in %LOCALAPPDATA%\Programs\Blazer and adds that folder to the
+    user's PATH. No administrator rights, no package
     manager, no other file outside that folder and a temporary directory.
 
     It runs in two ways, and both have to work: piped into `iex`, inside the
@@ -19,7 +20,8 @@
 
     Environment variables, all optional: BLAZER_REPO (owner/name), BLAZER_VERSION
     (tag, e.g. v0.1.0), BLAZER_INSTALL_DIR, BLAZER_NO_MODIFY_PATH (any value:
-    leave PATH alone), BLAZER_API_BASE and BLAZER_RELEASE_BASE (the last two for
+    leave PATH alone), BLAZER_LANG (es or en, the language of the messages; the
+    system's by default), BLAZER_API_BASE and BLAZER_RELEASE_BASE (the last two for
     mirrors and the test suite), and BLAZER_GITHUB_TOKEN, only for a private
     repository: GitHub answers 404 to everything else, which looks like "no
     release yet". BLAZER_REPO is the name `blazer update` reads too;
@@ -49,8 +51,22 @@ $installBlazer = {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
 
-    function Write-Say { param([string]$Message) Write-Host $Message }
-    function Fail { param([string]$Message) throw $Message }
+    $language = if ($env:BLAZER_LANG) { $env:BLAZER_LANG } else { (Get-UICulture).Name }
+    $useSpanish = $language -like 'es*'
+
+    # Every message is written twice, in English and in Spanish, side by side.
+    # The accents go as \uXXXX because this file has to stay plain ASCII:
+    # Windows PowerShell reads a file without a byte order mark in the system's
+    # old code page, and with one the script no longer runs through `iex`.
+    function Get-Text {
+        param([string]$English, [string]$Spanish, [object[]]$Values)
+        $text = if ($useSpanish) { [Regex]::Unescape($Spanish) } else { $English }
+        if ($Values) { return ($text -f $Values) }
+        return $text
+    }
+    function Write-Say { param([string]$English, [string]$Spanish, [object[]]$Values) Write-Host (Get-Text $English $Spanish $Values) }
+    function Write-Caution { param([string]$English, [string]$Spanish, [object[]]$Values) Write-Warning (Get-Text $English $Spanish $Values) }
+    function Fail { param([string]$English, [string]$Spanish, [object[]]$Values) throw (Get-Text $English $Spanish $Values) }
 
     if (-not $Repo) { $Repo = $env:BLAZER_UPDATE_REPO }
     if (-not $Repo) { $Repo = 'FenixMotionSystems/blazer' }
@@ -58,7 +74,8 @@ $installBlazer = {
     if (-not $ReleaseBase) { $ReleaseBase = "https://github.com/$Repo/releases/download" }
     if (-not $InstallDir) {
         if (-not $env:LOCALAPPDATA) {
-            Fail 'LOCALAPPDATA is not set, so I do not know where to install.'
+            Fail 'LOCALAPPDATA is not set, so I do not know where to install.' `
+                'LOCALAPPDATA no est\u00e1 definida y no se sabe d\u00f3nde instalar.'
         }
         $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\Blazer'
     }
@@ -86,7 +103,7 @@ $installBlazer = {
         try {
             Invoke-WebRequest -Uri $Url -OutFile $Destination -Headers $headers @web -ErrorAction Stop | Out-Null
         } catch {
-            throw "I could not download $Url ($($_.Exception.Message))"
+            throw "$Url ($($_.Exception.Message))"
         }
     }
 
@@ -119,6 +136,22 @@ $installBlazer = {
         [Environment]::SetEnvironmentVariable('BLAZER_PATH_CHANGED', $null, 'User')
     }
 
+    # What `blazer --version` answers: its exit code, and why it failed.
+    function Test-Start {
+        param([string]$File)
+        # Anything it says on stderr is text to read, not an error of this script.
+        $ErrorActionPreference = 'Continue'
+        try {
+            $said = (& $File --version 2>&1 | ForEach-Object { "$_" }) -join ' '
+            $code = $LASTEXITCODE
+        } catch {
+            return @{ Code = -1; Why = $_.Exception.Message }
+        }
+        # In hexadecimal, which is how Windows names these failures (0xC0000135
+        # is a missing DLL) and how people look them up.
+        return @{ Code = $code; Why = ("0x{0:X8} {1}" -f $code, $said).Trim() }
+    }
+
     # ---- which binary is this machine -------------------------------------
 
     # The value is wrong when the process is a 32-bit one on a 64-bit system, so
@@ -127,7 +160,8 @@ $installBlazer = {
     switch ($arch) {
         'AMD64' { $asset = 'blazer-windows-x86_64.exe' }
         'ARM64' { $asset = 'blazer-windows-aarch64.exe' }
-        default { Fail "there is no Blazer binary for Windows $arch yet." }
+        default { Fail 'there is no Blazer binary for Windows {0} yet.' `
+            'todav\u00eda no hay programa de Blazer para Windows {0}.' $arch }
     }
 
     # ---- find the release --------------------------------------------------
@@ -151,16 +185,16 @@ $installBlazer = {
             } catch { }
         }
         if (-not $release) {
-            Fail @"
-I could not read the releases of $Repo at $api.
-  Either there is no published release yet, or there is no network.
-"@
+            Fail 'could not read the releases of {0} at {1}. Either there is no published release yet, or there is no network.' `
+                'no se pueden leer las versiones de {0} en {1}. O todav\u00eda no hay ninguna publicada, o no hay red.' $Repo, $api
         }
-        Write-Say 'There is no finished version yet: installing the newest beta.'
+        Write-Say 'There is no finished version yet: installing the newest beta.' `
+            'Todav\u00eda no hay versi\u00f3n terminada: se instala la beta m\u00e1s nueva.'
     }
 
     $tag = if ($Version) { $Version } else { $release.tag_name }
-    if (-not $tag) { Fail 'the release metadata has no tag_name.' }
+    if (-not $tag) { Fail 'the release metadata has no tag_name.' `
+        'los datos de la versi\u00f3n no traen tag_name.' }
 
     $checksumAsset = 'SHA256SUMS'
     $binaryUrl = "$ReleaseBase/$tag/$asset"
@@ -175,17 +209,20 @@ I could not read the releases of $Repo at $api.
         $downloaded = Join-Path $tmp $asset
         $manifest = Join-Path $tmp $checksumAsset
 
-        Write-Say "Downloading Blazer $tag..."
+        Write-Say 'Downloading Blazer {0}...' `
+            'Descargando Blazer {0}...' $tag
         try {
             Get-RemoteFile -Url $binaryUrl -Destination $downloaded
         } catch {
-            Fail "the release $tag has no $asset ($($_.Exception.Message))"
+            Fail 'the release {0} has no {1}. {2}' `
+                'la versi\u00f3n {0} no trae {1}. {2}' $tag, $asset, ($_.Exception.Message)
         }
 
         try {
             Get-RemoteFile -Url $checksumsUrl -Destination $manifest
         } catch {
-            Fail "the release $tag has no $checksumAsset, so I cannot check the binary and I will not install it."
+            Fail 'the release {0} has no {1}, so I cannot check the binary and I will not install it.' `
+                'la versi\u00f3n {0} no trae {1}: no se puede comprobar el programa y no se instala.' $tag, $checksumAsset
         }
 
         $expected = $null
@@ -200,16 +237,18 @@ I could not read the releases of $Repo at $api.
             }
         }
         if (-not $expected) {
-            Fail "$asset is not listed in $checksumAsset; the release does not vouch for it."
+            Fail '{0} is not listed in {1}; the release does not vouch for it.' `
+                '{0} no aparece en {1}: la versi\u00f3n no responde por \u00e9l.' $asset, $checksumAsset
         }
 
         $actual = (Get-FileHash -LiteralPath $downloaded -Algorithm SHA256).Hash.ToLower()
         if ($actual -ne $expected) {
-            Fail "sha256 mismatch for $asset`: expected $expected, got $actual. Nothing was installed."
+            Fail 'sha256 mismatch for {0}: expected {1}, got {2}. Nothing was installed.' `
+                'el sha256 de {0} no coincide: se esperaba {1} y ha salido {2}. No se ha instalado nada.' $asset, $expected, $actual
         }
 
         $size = (Get-Item -LiteralPath $downloaded).Length
-        Write-Say "Blazer $tag ($size bytes, sha256 $($expected.Substring(0, 12))...)"
+        Write-Host "Blazer $tag ($size bytes, sha256 $($expected.Substring(0, 12))...)"
 
         # ---- install -------------------------------------------------------
 
@@ -226,7 +265,8 @@ I could not read the releases of $Repo at $api.
             Copy-Item -LiteralPath $downloaded -Destination $staged -Force -ErrorAction Stop
         } catch {
             Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
-            Fail "I cannot write in $InstallDir. ($($_.Exception.Message))"
+            Fail 'I cannot write in {0}. ({1})' `
+                'no se puede escribir en {0}. ({1})' $InstallDir, ($_.Exception.Message)
         }
 
         # What is about to become `blazer.exe` is checked again: the copy that
@@ -234,7 +274,17 @@ I could not read the releases of $Repo at $api.
         $stagedHash = (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash.ToLower()
         if ($stagedHash -ne $expected) {
             Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
-            Fail "the copy in $InstallDir is not the file I downloaded: expected $expected, got $stagedHash. Nothing was installed."
+            Fail 'the copy in {0} is not the file I downloaded: expected {1}, got {2}. Nothing was installed.' `
+                'la copia en {0} no es el fichero descargado: se esperaba {1} y ha salido {2}. No se ha instalado nada.' $InstallDir, $expected, $stagedHash
+        }
+
+        # Run once before it takes the place of the old one: a program that
+        # cannot start here must not replace one that did.
+        $start = Test-Start -File $staged
+        if ($start.Code -ne 0) {
+            Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+            Fail 'the download is right, but Blazer does not start on this machine ({0}). Nothing was installed.' `
+                'la descarga es correcta, pero Blazer no arranca en este equipo ({0}). No se ha instalado nada.' ($start.Why)
         }
 
         # Windows refuses to replace a program that is running, and Blazer may be
@@ -244,10 +294,12 @@ I could not read the releases of $Repo at $api.
             Move-Item -LiteralPath $staged -Destination $target -Force -ErrorAction Stop
         } catch {
             Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
-            Fail "I cannot write $target. Close Blazer and run this again. ($($_.Exception.Message))"
+            Fail 'I cannot write {0}. Close Blazer and run this again. ({1})' `
+                'no se puede escribir {0}. Cierra Blazer y repite la instalaci\u00f3n. ({1})' $target, ($_.Exception.Message)
         }
 
-        Write-Say "Installed: $target"
+        Write-Say 'Installed: {0}' `
+            'Instalado: {0}' $target
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -263,16 +315,19 @@ I could not read the releases of $Repo at $api.
 
     if ($env:BLAZER_NO_MODIFY_PATH) {
         if (-not ($inSaved -or $inSession)) {
-            Write-Warning "$InstallDir is not in your PATH, so typing 'blazer' will not find it yet."
+            Write-Caution '{0} is not in your PATH, so typing "blazer" will not find it yet.' `
+                '{0} no est\u00e1 en el PATH, as\u00ed que todav\u00eda no basta con escribir "blazer".' $InstallDir
         }
     } else {
         if (-not $inSaved) {
             try {
                 Add-ToUserPath -Folder $InstallDir
                 $inSaved = $true
-                Write-Say "Added to your PATH: $InstallDir"
+                Write-Say 'Added to your PATH: {0}' `
+                    'A\u00f1adido al PATH: {0}' $InstallDir
             } catch {
-                Write-Warning "I could not add $InstallDir to your PATH: add it by hand. ($($_.Exception.Message))"
+                Write-Caution 'I could not add {0} to your PATH: add it by hand. ({1})' `
+                    'no se ha podido a\u00f1adir {0} al PATH: hay que a\u00f1adirlo a mano. ({1})' $InstallDir, ($_.Exception.Message)
             }
         }
         if (-not $inSession) { $env:Path = $env:Path.TrimEnd(';') + ';' + $InstallDir }
@@ -280,13 +335,15 @@ I could not read the releases of $Repo at $api.
         # As a file this is a process of its own, and the terminal that launched
         # it keeps the PATH it already had.
         if ($AsFile -and -not $inSession) {
-            if ($inSaved) { Write-Say 'Open a new terminal and type: blazer' }
+            if ($inSaved) { Write-Say 'Open a new terminal and type: blazer' `
+                'Abre otra terminal y escribe: blazer' }
         } else {
-            Write-Say 'Ready. Type: blazer'
+            Write-Say 'Ready. Type: blazer' 'Listo. Escribe: blazer'
         }
     }
 
-    Write-Say 'Update later with: blazer update'
+    Write-Say 'Update later with: blazer update' `
+        'Para actualizarlo m\u00e1s adelante: blazer update'
 }
 
 # Through `iex` there is no file, or it is the one of somebody else's script.
