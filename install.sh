@@ -274,7 +274,18 @@ fi
 say "Installed: $INSTALL_DIR/blazer" "Instalado: $INSTALL_DIR/blazer"
 
 case ":$PATH:" in
-    *":$INSTALL_DIR:"*) ;;
+    *":$INSTALL_DIR:"*)
+        # In PATH, but another folder may come first. Somebody else's file is
+        # not deleted: it is named, and the person decides. The same bytes are
+        # the same program, a link to it for example.
+        other="$(command -v blazer 2>/dev/null || true)"
+        if [ -n "$other" ] && [ "$other" != "$INSTALL_DIR/blazer" ] && ! cmp -s "$other" "$INSTALL_DIR/blazer"; then
+            warn "there is another Blazer before this one in your PATH, and typing 'blazer' opens that one: $other" \
+                "hay otro Blazer antes que este en el PATH, y al escribir «blazer» se abre ese: $other"
+            say "If you do not need it, delete that file. Meanwhile, this one opens with: $INSTALL_DIR/blazer" \
+                "Si no hace falta, borra ese fichero. Mientras tanto, este se abre con: $INSTALL_DIR/blazer"
+        fi
+        ;;
     *)
         warn "$INSTALL_DIR is not in your PATH, so typing 'blazer' will not find it yet. Run the line for your shell:" \
             "$INSTALL_DIR no está en el PATH, así que todavía no basta con escribir «blazer». Ejecuta la línea de tu terminal:"

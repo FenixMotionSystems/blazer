@@ -171,7 +171,19 @@ fn system() -> String {
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
         .unwrap_or_default();
     let number = text.find(|c: char| c.is_ascii_digit()).map_or("", |at| &text[at..]);
-    format!("Windows {}", leading_version(number))
+    windows_name(&leading_version(number))
+}
+
+/// Windows 11 still calls itself 10.0; only the build number tells them apart,
+/// from 22000 on. The number stays, because it is what pins a failure down.
+#[cfg(any(windows, test))]
+fn windows_name(version: &str) -> String {
+    let build: u32 = version.split('.').nth(2).and_then(|b| b.parse().ok()).unwrap_or(0);
+    match build {
+        22_000.. => format!("Windows 11 ({version})"),
+        10_240.. => format!("Windows 10 ({version})"),
+        _ => format!("Windows {version}"),
+    }
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
@@ -406,6 +418,9 @@ mod tests {
             assert_eq!(identifier(Some(odd.into())), "unusual value, left out");
         }
         assert_eq!(leading_version("7.3.11-ana-laptop"), "7.3.11");
+        assert_eq!(windows_name("10.0.26300.10253"), "Windows 11 (10.0.26300.10253)");
+        assert_eq!(windows_name("10.0.19045.5011"), "Windows 10 (10.0.19045.5011)");
+        assert_eq!(windows_name("unknown"), "Windows unknown");
     }
 
     /// Against real files, with something private in each of them.

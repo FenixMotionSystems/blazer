@@ -118,7 +118,9 @@ $installBlazer = {
 
     # The registry and not [Environment]::SetEnvironmentVariable: that one reads
     # `%USERPROFILE%\bin` already expanded and writes it back as fixed text, and
-    # the person's other entries have to come out of here as they went in.
+    # the person's other entries have to come out of here as they went in. In
+    # front, so that a Blazer from before (one built with cargo, say) does not
+    # answer in its place; the folder holds nothing else that could hide.
     function Add-ToUserPath {
         param([string]$Folder)
         $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
@@ -126,7 +128,7 @@ $installBlazer = {
             $raw = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
             $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
             if ($key.GetValueNames() -contains 'Path') { $kind = $key.GetValueKind('Path') }
-            $new = if ($raw.Trim(';')) { $raw.TrimEnd(';') + ';' + $Folder } else { $Folder }
+            $new = if ($raw.Trim(';')) { $Folder + ';' + $raw.TrimStart(';') } else { $Folder }
             $key.SetValue('Path', $new, $kind)
         } finally {
             $key.Close()
@@ -150,6 +152,22 @@ $installBlazer = {
         # In hexadecimal, which is how Windows names these failures (0xC0000135
         # is a missing DLL) and how people look them up.
         return @{ Code = $code; Why = ("0x{0:X8} {1}" -f $code, $said).Trim() }
+    }
+
+    # The `blazer` that a PATH opens, if it is not the one just installed.
+    function Find-OtherBlazer {
+        param([string]$List, [string]$Target)
+        foreach ($entry in ($List -split ';')) {
+            $folder = [Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"'))
+            if (-not $folder) { continue }
+            foreach ($extension in @('.com', '.exe', '.bat', '.cmd')) {
+                $file = $folder.TrimEnd('\') + '\blazer' + $extension
+                if (-not [IO.File]::Exists($file)) { continue }
+                if ($file -ieq $Target) { return $null }
+                return $file
+            }
+        }
+        return $null
     }
 
     # ---- which binary is this machine -------------------------------------
@@ -308,8 +326,12 @@ $installBlazer = {
 
     # Two different questions: whether new terminals will find it, which is the
     # registry, and whether this one does, which is this process.
-    $saved = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' +
-        [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    function Get-SavedPath {
+        # Machine first and user after: that is how Windows joins them.
+        [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' +
+            [Environment]::GetEnvironmentVariable('Path', 'User')
+    }
+    $saved = Get-SavedPath
     $inSaved = Test-PathList -List $saved -Folder $InstallDir
     $inSession = Test-PathList -List $env:Path -Folder $InstallDir
 
@@ -330,8 +352,19 @@ $installBlazer = {
                     'no se ha podido a\u00f1adir {0} al PATH: hay que a\u00f1adirlo a mano. ({1})' $InstallDir, ($_.Exception.Message)
             }
         }
-        if (-not $inSession) { $env:Path = $env:Path.TrimEnd(';') + ';' + $InstallDir }
+        if (-not $inSession) { $env:Path = $InstallDir + ';' + $env:Path.TrimStart(';') }
+    }
 
+    # "Type blazer" is only true if that opens this one. Somebody else's file is
+    # not deleted: it is named, and the person decides.
+    $other = Find-OtherBlazer -List (Get-SavedPath) -Target $target
+    if (-not $other -and -not $AsFile) { $other = Find-OtherBlazer -List $env:Path -Target $target }
+    if ($other) {
+        Write-Caution 'there is another Blazer before this one in your PATH, and typing "blazer" opens that one: {0}' `
+            'hay otro Blazer antes que este en el PATH, y al escribir "blazer" se abre ese: {0}' $other
+        Write-Say 'If you do not need it, delete that file. Meanwhile, this one opens with: & "{0}"' `
+            'Si no hace falta, borra ese fichero. Mientras tanto, este se abre con: & "{0}"' $target
+    } elseif (-not $env:BLAZER_NO_MODIFY_PATH) {
         # As a file this is a process of its own, and the terminal that launched
         # it keeps the PATH it already had.
         if ($AsFile -and -not $inSession) {

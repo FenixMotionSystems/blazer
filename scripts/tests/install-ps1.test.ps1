@@ -433,7 +433,7 @@ try {
         if ($result.Output -match 'PREF=Continue') { Ok 'no deja sus preferencias en la sesión' } else { NotOk "no deja sus preferencias en la sesión: $($result.Output)" }
 
         $path = Get-RawUserPath
-        if ($path.Value -eq "%USERPROFILE%\blazer-test-bin;$oneLine" -and $path.Kind -eq 'ExpandString') {
+        if ($path.Value -eq "$oneLine;%USERPROFILE%\blazer-test-bin;" -and $path.Kind -eq 'ExpandString') {
             Ok 'añade la carpeta al PATH sin tocar lo que ya había'
         } else {
             NotOk "añade la carpeta al PATH sin tocar lo que ya había: $($path.Kind) $($path.Value)"
@@ -445,6 +445,31 @@ try {
         } else {
             NotOk "repetirla no duplica la carpeta en el PATH: $($result.Output) $((Get-RawUserPath).Value)"
         }
+
+        # A Blazer from before, built with cargo: behind the new one it does not
+        # matter; in front it answers in its place, and the script has to say so.
+        $older = Join-Path $work 'older'
+        New-Item -ItemType Directory -Force -Path $older | Out-Null
+        Copy-Item -LiteralPath $exe -Destination (Join-Path $older 'blazer.exe')
+        Set-RawUserPath @{ Value = $older; Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString }
+        $sessionPath = $env:Path
+        $env:Path = "$older;$env:Path"
+        $result = Invoke-OneLiner -InstallDir $oneLine -After "Write-Output ('FOUND=' + (Get-Command blazer).Source)"
+        if ($result.Output -match 'FOUND=.*one line\\blazer\.exe' -and $result.Output -match 'Ready' -and $result.Output -notmatch 'another Blazer') {
+            Ok 'se pone delante de un Blazer anterior'
+        } else {
+            NotOk "se pone delante de un Blazer anterior: $($result.Output)"
+        }
+        Set-RawUserPath @{ Value = "$older;$oneLine"; Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString }
+        $result = Invoke-OneLiner -InstallDir $oneLine -After "Write-Output 'ALIVE'"
+        $env:Path = $sessionPath
+        $flat = $result.Output -replace '\s', ''
+        if ($flat -match 'anotherBlazer.*older\\blazer\.exe' -and $flat -notmatch 'Ready' -and (Test-Path -LiteralPath (Join-Path $older 'blazer.exe'))) {
+            Ok 'avisa si otro Blazer lo tapa, y no lo borra'
+        } else {
+            NotOk "avisa si otro Blazer lo tapa, y no lo borra: $($result.Output)"
+        }
+        Set-RawUserPath $path
         Stop-FakeServer
 
         Start-FakeServer -Root $wrong

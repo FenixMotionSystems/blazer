@@ -117,6 +117,23 @@ else
     not_ok "instala con la carpeta ya en PATH: $(cat "$work/err")"
 fi
 
+# Behind another Blazer: `blazer` would open the other one, and it has to say so.
+mkdir -p "$work/older"
+printf '#!/bin/sh\necho old\n' > "$work/older/blazer"
+chmod +x "$work/older/blazer"
+run_installer "$bin2" PATH="$work/older:$bin2:/usr/local/bin:/usr/bin:/bin"
+if grep -q "another Blazer before this one.*$work/older/blazer" "$work/err" && [ -e "$work/older/blazer" ]; then
+    ok "avisa si otro Blazer tapa al nuevo, y no lo borra"
+else
+    not_ok "avisa si otro Blazer tapa al nuevo: $(cat "$work/err")"
+fi
+run_installer "$bin2" PATH="$bin2:$work/older:/usr/local/bin:/usr/bin:/bin"
+if grep -q 'another Blazer' "$work/err"; then
+    not_ok "no avisa si el otro va detrás"
+else
+    ok "no avisa si el otro va detrás"
+fi
+
 # ---- a hash that does not match ------------------------------------------
 
 wrong="$work/wrong"

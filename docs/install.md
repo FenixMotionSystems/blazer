@@ -52,7 +52,9 @@ The script:
   to get it;
 - puts it in `~/.local/bin/blazer`, executable, by writing beside it and
   renaming — never over a file that is being executed;
-- tells you if `~/.local/bin` is not in your `PATH`, with the line to add.
+- tells you if `~/.local/bin` is not in your `PATH`, with the line to add, or if
+  another Blazer comes before it and would open instead. It never deletes that
+  one.
 
 It never runs `sudo` and writes nowhere else except a temporary directory.
 
@@ -75,7 +77,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 
 Same steps as the shell script, with two differences: it installs `blazer.exe`
 in `%LOCALAPPDATA%\Programs\Blazer`, and it adds that folder to your **user**
-`PATH` if it is not there, so `blazer` works as soon as it ends. Set
+`PATH`, in front, if it is not there, so `blazer` works as soon as it ends. Set
 `BLAZER_NO_MODIFY_PATH=1` first if you would rather do that part yourself. It
 never asks for administrator rights.
 
