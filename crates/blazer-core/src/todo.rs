@@ -1,3 +1,4 @@
+use blazer_common::tx;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -692,14 +693,17 @@ impl TodoStore {
     /// Hook a free list to `session_id`. A list held by a live session is
     /// refused: releasing it is the person's call (`/todo release`).
     pub fn take(&self, session_id: &str, list_id: &str) -> Result<TodoList, String> {
-        let mut list = self
-            .load(list_id)
-            .ok_or_else(|| format!("No hay ninguna lista {list_id} en este proyecto."))?;
+        let mut list = self.load(list_id).ok_or_else(|| {
+            tx!(
+                "There is no list {list_id} in this project.",
+                "No hay ninguna lista {list_id} en este proyecto."
+            )
+        })?;
         if let Some(owner) = &list.owner {
             if owner.session_id != session_id && owner.is_live() {
-                return Err(format!(
-                    "La lista {list_id} está enganchada a otra sesión activa ({}). \
-                     Solo la persona puede soltarla, con /todo release {list_id}.",
+                return Err(tx!(
+                    "List {list_id} is hooked to another live session ({}). Only the person can let it go, with /todo release {list_id}.",
+                    "La lista {list_id} está enganchada a otra sesión activa ({}). Solo la persona puede soltarla, con /todo release {list_id}.",
                     owner.session_id
                 ));
             }
@@ -713,9 +717,12 @@ impl TodoStore {
 
     /// Set a list free, whoever holds it. Kept on disk with its items.
     pub fn release(&self, list_id: &str) -> Result<TodoList, String> {
-        let mut list = self
-            .load(list_id)
-            .ok_or_else(|| format!("No hay ninguna lista {list_id} en este proyecto."))?;
+        let mut list = self.load(list_id).ok_or_else(|| {
+            tx!(
+                "There is no list {list_id} in this project.",
+                "No hay ninguna lista {list_id} en este proyecto."
+            )
+        })?;
         list.owner = None;
         list.save_to_path(&self.path_of(list_id))
             .map_err(|e| e.to_string())?;
@@ -724,8 +731,12 @@ impl TodoStore {
 
     /// Remove a list for good.
     pub fn delete(&self, list_id: &str) -> Result<(), String> {
-        std::fs::remove_file(self.path_of(list_id))
-            .map_err(|_| format!("No hay ninguna lista {list_id} en este proyecto."))
+        std::fs::remove_file(self.path_of(list_id)).map_err(|_| {
+            tx!(
+                "There is no list {list_id} in this project.",
+                "No hay ninguna lista {list_id} en este proyecto."
+            )
+        })
     }
 
     /// Write `list` back, only while it is still `session_id`'s: after a
@@ -739,9 +750,12 @@ impl TodoStore {
             .is_some_and(|o| o.session_id == session_id);
         if !still_mine {
             anyhow::bail!(
-                "La lista {} ya no está enganchada a esta sesión (la soltaron o la tomó otra). \
-                 Crea una nueva con todo_create o mira las libres con todo_lists.",
-                list.list_id
+                "{}",
+                tx!(
+                    "List {} is no longer hooked to this session (it was let go or taken by someone else). Create a new one with todo_create or see the free ones with todo_lists.",
+                    "La lista {} ya no está enganchada a esta sesión (la soltaron o la tomó otra). Crea una nueva con todo_create o mira las libres con todo_lists.",
+                    list.list_id
+                )
             );
         }
         let mut list = list.clone();
@@ -1017,5 +1031,15 @@ mod store_tests {
         assert_eq!(free.len(), 1);
         assert_eq!(free[0].read()[0].title, "de antes");
         assert!(!dir.path().join("todos.json").exists());
+    }
+
+    #[test]
+    fn a_missing_list_is_reported_in_the_persons_language() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = TodoStore::new(dir.path());
+        let error = store.release("L9").unwrap_err();
+        assert_eq!(error, "No hay ninguna lista L9 en este proyecto.");
+        let english = blazer_common::lang::with_spanish(false, || store.release("L9").unwrap_err());
+        assert_eq!(english, "There is no list L9 in this project.");
     }
 }

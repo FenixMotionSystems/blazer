@@ -95,6 +95,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use blazer_common::llm::{ChatInput, ChatMessage, ImageAttachment, LlmProvider, StreamEvent};
+use blazer_common::tx;
 
 use crate::compaction::{
     estimate_conversation_tokens, estimate_tokens, parse_compaction_output, CompactionConfig,
@@ -1742,10 +1743,9 @@ fn notify_subagent_completion(
             let _ = tx.send((
                 parent_sid.to_string(),
                 AgentMessage::SkillNotice {
-                    text: format!(
-                        "Este resultado todavía no ha llegado al agente porque no se pudo \
-                         guardar: {error}. Se seguirá intentando; si cierras Blazer antes de que \
-                         se pueda guardar, se perderá."
+                    text: tx!(
+                        "This result has not reached the agent yet because it could not be saved: {error}. It will keep being retried; if you close Blazer before it can be saved, it will be lost.",
+                        "Este resultado todavía no ha llegado al agente porque no se pudo guardar: {error}. Se seguirá intentando; si cierras Blazer antes de que se pueda guardar, se perderá."
                     ),
                 },
             ));
@@ -2549,9 +2549,9 @@ impl Agent {
             return;
         }
         let notice = AgentMessage::SkillNotice {
-            text: format!(
-                "No se puede guardar esta sesión: {error:#}. El agente sigue trabajando, pero lo \
-                 que ocurra a partir de ahora puede faltar en el historial."
+            text: tx!(
+                "This session cannot be saved: {error:#}. The agent keeps working, but what happens from now on may be missing from the history.",
+                "No se puede guardar esta sesión: {error:#}. El agente sigue trabajando, pero lo que ocurra a partir de ahora puede faltar en el historial."
             ),
         };
         self.session_write_warned = self.event_tx.try_send(notice).is_ok();
@@ -4830,7 +4830,8 @@ impl Agent {
                         self.history.len(),
                     );
                     let tokens_after = self.real_or_estimated_context_tokens();
-                    let dropped = format!(
+                    let dropped = tx!(
+                        "{} messages discarded, the most recent {} stay",
                         "{} mensajes descartados, quedan los {} más recientes",
                         discarded,
                         self.history
@@ -5494,7 +5495,8 @@ impl Agent {
             messages_after: self.history.len(),
             tokens_before,
             tokens_after,
-            dropped: format!(
+            dropped: tx!(
+                "{} messages replaced by a summary ({} tokens); {} old tool results in the kept tail condensed to one line ({} characters freed)",
                 "{} mensajes reemplazados por un resumen ({} tokens); {} resultados de herramientas antiguos de la cola conservada resumidos a una línea ({} caracteres liberados)",
                 compacted.len(),
                 summary.summary_tokens,

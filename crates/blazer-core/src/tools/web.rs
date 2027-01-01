@@ -1,3 +1,4 @@
+use blazer_common::tx;
 use serde_json::Value;
 
 use futures::future::BoxFuture;
@@ -2540,7 +2541,8 @@ pub async fn web_search(
                     );
                     mark_exhausted(candidate);
                     if let Some(notify) = notify {
-                        notify(format!(
+                        notify(tx!(
+                            "Web search: {} used up its free quota. Switching provider.",
                             "Búsqueda web: {} agotó su cupo gratuito. Cambiando de proveedor.",
                             candidate.id()
                         ));
@@ -2552,7 +2554,8 @@ pub async fn web_search(
                         "search failed; trying the next provider"
                     );
                     if let Some(notify) = notify {
-                        notify(format!(
+                        notify(tx!(
+                            "Web search: {} failed ({}). Trying the next provider.",
                             "Búsqueda web: {} falló ({}). Probando el siguiente proveedor.",
                             candidate.id(),
                             error

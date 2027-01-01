@@ -16,6 +16,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
+use blazer_common::tx;
 
 /// Refuse to copy more than this of untracked files for `clean`.
 const MAX_CLEAN_BACKUP_BYTES: u64 = 200 * 1024 * 1024;
@@ -164,7 +165,8 @@ pub(crate) async fn backup_before(
     ) {
         if let Ok(head) = git(cwd, &["rev-parse", "--verify", "HEAD"]).await {
             let r = save_ref(cwd, &format!("{stamp}-head"), &head).await?;
-            saved.push(format!(
+            saved.push(tx!(
+                "previous commit: {r} (recover: git reset --hard {r})",
                 "commit anterior: {r} (recuperar: git reset --hard {r})"
             ));
         }
@@ -178,7 +180,8 @@ pub(crate) async fn backup_before(
         let snap = git(cwd, &["stash", "create", "blazer: respaldo antes de git"]).await?;
         if !snap.is_empty() {
             let r = save_ref(cwd, &format!("{stamp}-cambios"), &snap).await?;
-            saved.push(format!(
+            saved.push(tx!(
+                "uncommitted changes: {r} (recover: git stash apply {r})",
                 "cambios sin commit: {r} (recuperar: git stash apply {r})"
             ));
         }
@@ -204,7 +207,8 @@ pub(crate) async fn backup_before(
                         &tip,
                     )
                     .await?;
-                    saved.push(format!(
+                    saved.push(tx!(
+                        "branch {branch}: {r} (recover: git branch {branch} {r})",
                         "rama {branch}: {r} (recuperar: git branch {branch} {r})"
                     ));
                 }
@@ -215,7 +219,8 @@ pub(crate) async fn backup_before(
             // upstream there is nothing known to save, and the push still runs.
             if let Ok(upstream) = git(cwd, &["rev-parse", "--verify", "@{upstream}"]).await {
                 let r = save_ref(cwd, &format!("{stamp}-remoto"), &upstream).await?;
-                saved.push(format!(
+                saved.push(tx!(
+                    "what the remote had: {r} (recover: git push --force <remote> {r}:<branch>)",
                     "lo que tenía el remoto: {r} (recuperar: git push --force <remoto> {r}:<rama>)"
                 ));
             }
@@ -241,19 +246,23 @@ pub(crate) async fn backup_before(
             };
             for (i, sha) in wanted.iter().enumerate() {
                 let r = save_ref(cwd, &format!("{stamp}-stash-{i}"), sha).await?;
-                saved.push(format!("stash: {r} (recuperar: git stash apply {r})"));
+                saved.push(tx!(
+                    "stash: {r} (recover: git stash apply {r})",
+                    "stash: {r} (recuperar: git stash apply {r})"
+                ));
             }
         }
         _ => {}
     }
 
     if saved.is_empty() {
-        return Ok(Some(
+        return Ok(Some(tx!(
+            "Blazer backup: there was nothing to save (no changes and no commits touched).",
             "Respaldo de Blazer: no había nada que guardar (sin cambios ni commits afectados)."
-                .to_string(),
-        ));
+        )));
     }
-    Ok(Some(format!(
+    Ok(Some(tx!(
+        "Blazer backup before this operation:\n- {}",
         "Respaldo de Blazer antes de esta operación:\n- {}",
         saved.join("\n- ")
     )))
@@ -320,12 +329,12 @@ async fn backup_untracked(
         }
     }
     if total > MAX_CLEAN_BACKUP_BYTES {
-        return Err(anyhow!(
-            "git clean borraría {:.0} MiB de archivos sin seguimiento que no se pueden respaldar (el límite es {} MiB). \
-             Límpialo por partes con una ruta concreta (`git clean -fd -- <carpeta>`) o haz commit antes.",
+        return Err(anyhow!(tx!(
+            "git clean would delete {:.0} MiB of untracked files that cannot be backed up (the limit is {} MiB). Clean it in parts with a concrete path (`git clean -fd -- <folder>`) or commit first.",
+            "git clean borraría {:.0} MiB de archivos sin seguimiento que no se pueden respaldar (el límite es {} MiB). Límpialo por partes con una ruta concreta (`git clean -fd -- <carpeta>`) o haz commit antes.",
             total as f64 / 1_048_576.0,
             MAX_CLEAN_BACKUP_BYTES / 1_048_576
-        ));
+        )));
     }
     let git_dir = PathBuf::from(git(cwd, &["rev-parse", "--absolute-git-dir"]).await?);
     let dest_root = git_dir.join("blazer").join("respaldos").join(stamp);
@@ -347,11 +356,12 @@ async fn backup_untracked(
                     std::fs::create_dir_all(parent)?;
                 }
                 std::fs::copy(src, &dst)
-                    .with_context(|| format!("copiando {} al respaldo", src.display()))?;
+                    .with_context(|| tx!("copying {} to the backup", "copiando {} al respaldo", src.display()))?;
             }
         }
     }
-    Ok(Some(format!(
+    Ok(Some(tx!(
+        "untracked files: copied to {} (ignored ones are not copied: they regenerate)",
         "archivos sin seguimiento: copiados en {} (los ignorados no se copian: se regeneran)",
         dest_root.display()
     )))

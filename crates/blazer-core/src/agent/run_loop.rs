@@ -3,6 +3,8 @@ use super::skill_reflection::{
 };
 use super::*;
 use crate::skill_proposals::SkillProposals;
+use blazer_common::lang::pick;
+use blazer_common::tx;
 
 /// What a turn stopped by the person ends with, in the host's voice.
 ///
@@ -131,11 +133,12 @@ fn refused_media_notice(dropped: &[(String, String)]) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(dropped.len());
     for (name, mime_type) in dropped {
         let word = if mime_type.starts_with("video/") {
-            "El vídeo"
+            pick("The video", "El vídeo")
         } else {
-            "El audio"
+            pick("The audio", "El audio")
         };
-        parts.push(format!(
+        parts.push(tx!(
+            "{word} \"{name}\" could not be sent to the model (format {mime_type}); I go on without it.",
             "{word} «{name}» no se pudo enviar al modelo (formato {mime_type}); sigo sin él."
         ));
     }
@@ -403,15 +406,26 @@ fn request_too_large_notice(
     let what_the_provider_said = if said.is_empty() {
         String::new()
     } else {
-        format!("\nEl proveedor dijo: «{said}»")
+        tx!(
+            "\nThe provider said: \"{said}\"",
+            "\nEl proveedor dijo: «{said}»"
+        )
     };
     let what_weighs = match heaviest {
         Some(heaviest) => {
             let which = match heaviest.tool {
-                Some(tool) => format!("un resultado de la herramienta '{tool}'"),
-                None => format!("un mensaje de rol '{}'", heaviest.role),
+                Some(tool) => tx!(
+                    "a result of the tool '{tool}'",
+                    "un resultado de la herramienta '{tool}'"
+                ),
+                None => tx!(
+                    "a message with role '{}'",
+                    "un mensaje de rol '{}'",
+                    heaviest.role
+                ),
             };
-            format!(
+            tx!(
+                " The heaviest message in the history is {which}: {} of the {} it carries.",
                 " El mensaje más pesado del historial es {which}: {} de los {} que lleva el historial.",
                 human(heaviest.bytes as u64),
                 human(history_bytes as u64),
@@ -420,24 +434,27 @@ fn request_too_large_notice(
         None => String::new(),
     };
     let what_was_done = match action {
-        TextWeightAction::CompactedAndRetried => {
-            "El peso está en el texto: el historial se compactó (resumen) y la petición se \
-             reintentó, y aun así no cabía."
-        }
-        TextWeightAction::NothingToCompact => {
-            "El historial de texto NO se ha compactado: no había nada que compactar."
-        }
+        TextWeightAction::CompactedAndRetried => pick(
+            "The weight is in the text: the history was compacted (summary) and the request was retried, and it still did not fit.",
+            "El peso está en el texto: el historial se compactó (resumen) y la petición se reintentó, y aun así no cabía.",
+        ),
+        TextWeightAction::NothingToCompact => pick(
+            "The text history was NOT compacted: there was nothing to compact.",
+            "El historial de texto NO se ha compactado: no había nada que compactar.",
+        ),
     };
-    let advice = "Para bajar el peso de verdad, lee en trozos (read_after, offset/limit, grep) en \
-                  vez de volcar la salida entera, o abre una sesión nueva: un chat que empieza \
-                  limpio no arrastra lo que ya pesa.";
-    let opening = format!(
-        "El proveedor rechazó la petición porque su cuerpo es demasiado grande (~{}); no es la \
-         ventana de contexto, son los bytes.{what_the_provider_said}",
+    let advice = pick(
+        "To really bring the weight down, read in pieces (read_after, offset/limit, grep) instead of dumping the whole output, or open a new session: a chat that starts clean does not drag along what already weighs.",
+        "Para bajar el peso de verdad, lee en trozos (read_after, offset/limit, grep) en vez de volcar la salida entera, o abre una sesión nueva: un chat que empieza limpio no arrastra lo que ya pesa.",
+    );
+    let opening = tx!(
+        "The provider refused the request because its body is too large (~{}); it is not the context window, it is the bytes.{what_the_provider_said}",
+        "El proveedor rechazó la petición porque su cuerpo es demasiado grande (~{}); no es la ventana de contexto, son los bytes.{what_the_provider_said}",
         human(body_bytes),
     );
     if images.kept.is_empty() && images.dropped.is_empty() {
-        return format!(
+        return tx!(
+            "{opening} The request carried no image.{what_weighs}\n{what_was_done} {advice}",
             "{opening} La petición no llevaba ninguna imagen.{what_weighs}\n{what_was_done} {advice}"
         );
     }
@@ -450,17 +467,22 @@ fn request_too_large_notice(
         .map(|(path, bytes)| format!("- {path} ({})", human(*bytes)))
         .collect();
     let mut carried = if lines.is_empty() {
-        "La petición no llevaba imágenes adjuntas".to_string()
+        pick(
+            "The request carried no attached images",
+            "La petición no llevaba imágenes adjuntas",
+        )
+        .to_string()
     } else {
-        format!(
-            "La petición llevaba {} imagen(es) adjunta(s), {} entre todas: bajar el presupuesto de \
-             imágenes no la habría salvado.",
+        tx!(
+            "The request carried {} attached image(s), {} in all: lowering the image budget would not have saved it.",
+            "La petición llevaba {} imagen(es) adjunta(s), {} entre todas: bajar el presupuesto de imágenes no la habría salvado.",
             images.kept_count,
             human(images.kept_bytes),
         )
     };
     if !images.dropped.is_empty() {
-        lines.push(format!(
+        lines.push(tx!(
+            "{} image(s) that did not fit became a note:",
             "Pasaron a nota {} imagen(es) que no cabían:",
             images.dropped.len()
         ));
@@ -961,9 +983,9 @@ impl Agent {
                 let ceiling = turn_ceiling
                     .filter(|limit| call_index >= *limit)
                     .map(|limit| {
-                        format!(
-                            "_[Turno detenido: el agente tiene un tope de {limit} pasos. \
-                             Súbelo en «Máx. pasos» o escríbele para que siga.]_"
+                        tx!(
+                            "_[Turn stopped: the agent has a ceiling of {limit} steps. Raise it in \"Max steps\" or write to it to keep going.]_",
+                            "_[Turno detenido: el agente tiene un tope de {limit} pasos. Súbelo en «Máx. pasos» o escríbele para que siga.]_"
                         )
                     })
                     .or_else(|| {
@@ -1341,9 +1363,9 @@ impl Agent {
                         let _ = self
                             .event_tx
                             .send(AgentMessage::SkillNotice {
-                                text: format!(
-                                    "La petición pesa ~{} y el proveedor ya rechazó una de ~{}: \
-                                     compacto el historial antes de mandarla.",
+                                text: tx!(
+                                    "The request weighs ~{} and the provider already refused one of ~{}: I compact the history before sending it.",
+                                    "La petición pesa ~{} y el proveedor ya rechazó una de ~{}: compacto el historial antes de mandarla.",
                                     blazer_common::image_limits::human_bytes(
                                         last_request_body_bytes
                                     ),
@@ -1389,7 +1411,8 @@ impl Agent {
                     let _ = self
                         .event_tx
                         .send(AgentMessage::SkillNotice {
-                            text: format!(
+                            text: tx!(
+                                "The provider asked to wait; I wait {} s before the next call…",
                                 "El proveedor pidió esperar; espero {} s antes de la siguiente llamada…",
                                 wait.as_secs().max(1)
                             ),
@@ -1855,7 +1878,8 @@ impl Agent {
                                 let _ = self
                                     .event_tx
                                     .send(AgentMessage::SkillNotice {
-                                        text: format!(
+                                        text: tx!(
+                                            "The provider accepted the request with {} of images ({} image(s)). I will remember that ceiling while this process runs; to pin it, put \"maxRequestImageBytes\": {} in the provider '{}' of providers.json.",
                                             "El proveedor aceptó la petición con {} de imágenes ({} imagen/es). Recordaré ese tope mientras dure el proceso; para fijarlo, pon \"maxRequestImageBytes\": {} en el proveedor '{}' de providers.json.",
                                             blazer_common::image_limits::human_bytes(
                                                 request_image_limits.max_bytes
@@ -2016,7 +2040,8 @@ impl Agent {
                                         let _ = self
                                             .event_tx
                                             .send(AgentMessage::SkillNotice {
-                                                text: format!(
+                                                text: tx!(
+                                                    "The request weighs too much for the provider (HTTP 413 for body, not for context). I lighten it to {} of images and {} image(s) and try again.",
                                                     "La petición pesa demasiado para el proveedor (HTTP 413 por cuerpo, no por contexto). La aligero a {} de imágenes y {} imagen(es) y reintento.",
                                                     blazer_common::image_limits::human_bytes(
                                                         request_image_limits.max_bytes
@@ -2042,10 +2067,9 @@ impl Agent {
                                     let _ = self
                                         .event_tx
                                         .send(AgentMessage::SkillNotice {
-                                            text: format!(
-                                                "La petición no cabe y el peso no está en las \
-                                                 imágenes ({} en total): compacto el historial \
-                                                 y reintento.",
+                                            text: tx!(
+                                                "The request does not fit and the weight is not in the images ({} in all): I compact the history and try again.",
+                                                "La petición no cabe y el peso no está en las imágenes ({} en total): compacto el historial y reintento.",
                                                 blazer_common::image_limits::human_bytes(
                                                     last_image_report.kept_bytes
                                                 ),
@@ -2210,7 +2234,8 @@ impl Agent {
                                 let _ = self
                                     .event_tx
                                     .send(AgentMessage::SkillNotice {
-                                        text: format!(
+                                        text: tx!(
+                                            "The provider asked to wait {} s; retry {} of {}…",
                                             "El proveedor pidió esperar {} s; reintento {} de {}…",
                                             wait.as_secs(),
                                             rate_limit_retries,
@@ -2536,17 +2561,19 @@ impl Agent {
                     degenerate_retries += 1;
                     if degenerate_retries > MAX_DEGENERATE_RETRIES {
                         let what = match degenerate_block {
-                            Some((_, copies)) => format!(
+                            Some((_, copies)) => tx!(
+                                "the same block {copies} times in a row, changing only the numbers",
                                 "el mismo bloque {copies} veces seguidas, cambiando solo los números"
                             ),
-                            None => format!(
+                            None => tx!(
+                                "the same line {} times in a row",
                                 "la misma línea {} veces seguidas",
                                 DEGENERATE_REPEAT_LINES
                             ),
                         };
-                        let msg = format!(
-                            "_[Turno detenido: el modelo repitió {what} y no salió de ahí en \
-                            {} intentos.]_",
+                        let msg = tx!(
+                            "_[Turn stopped: the model repeated {what} and did not get out of it in {} attempts.]_",
+                            "_[Turno detenido: el modelo repitió {what} y no salió de ahí en {} intentos.]_",
                             MAX_DEGENERATE_RETRIES
                         );
                         // The repetition itself is the evidence somebody reads
@@ -2591,14 +2618,13 @@ impl Agent {
                         .event_tx
                         .send(AgentMessage::SkillNotice {
                             text: match degenerate_block {
-                                Some((_, copies)) => format!(
-                                    "La respuesta del modelo repitió el mismo bloque {copies} veces \
-                                     seguidas, cambiando solo los números, y se ha descartado. \
-                                     Intentando de nuevo."
+                                Some((_, copies)) => tx!(
+                                    "The model's reply repeated the same block {copies} times in a row, changing only the numbers, and it was discarded. Trying again.",
+                                    "La respuesta del modelo repitió el mismo bloque {copies} veces seguidas, cambiando solo los números, y se ha descartado. Intentando de nuevo."
                                 ),
-                                None => format!(
-                                    "La respuesta del modelo repitió la misma línea {} veces \
-                                     seguidas y se ha descartado. Intentando de nuevo.",
+                                None => tx!(
+                                    "The model's reply repeated the same line {} times in a row and it was discarded. Trying again.",
+                                    "La respuesta del modelo repitió la misma línea {} veces seguidas y se ha descartado. Intentando de nuevo.",
                                     DEGENERATE_REPEAT_LINES
                                 ),
                             },
@@ -3777,7 +3803,7 @@ impl Agent {
                                     .send(AgentMessage::ToolProgress {
                                         tool_id: tool_id.clone(),
                                         percent: 0,
-                                        message: "Aprobado; ejecutando herramienta".into(),
+                                        message: tx!("Approved; running the tool", "Aprobado; ejecutando herramienta"),
                                         tool_name: Some(call.name.clone()),
                                     })
                                     .await;
@@ -3798,7 +3824,7 @@ impl Agent {
                                     .send(AgentMessage::ToolProgress {
                                         tool_id: tool_id.clone(),
                                         percent: 0,
-                                        message: "Aprobado; ejecutando herramienta".into(),
+                                        message: tx!("Approved; running the tool", "Aprobado; ejecutando herramienta"),
                                         tool_name: Some(call.name.clone()),
                                     })
                                     .await;
@@ -4107,7 +4133,7 @@ impl Agent {
                                         .send(AgentMessage::ToolProgress {
                                             tool_id: tool_id.clone(),
                                             percent: 0,
-                                            message: "Esperando respuesta del usuario".into(),
+                                            message: tx!("Waiting for the user's answer", "Esperando respuesta del usuario"),
                                             tool_name: Some(call.name.clone()),
                                         })
                                         .await;
@@ -4167,13 +4193,13 @@ impl Agent {
                                     .send(AgentMessage::ToolProgress {
                                         tool_id: tool_id.clone(),
                                         percent: 0,
-                                        message: "Esperando la aprobación del plan".into(),
+                                        message: tx!("Waiting for the plan to be approved", "Esperando la aprobación del plan"),
                                         tool_name: Some(call.name.clone()),
                                     })
                                     .await;
                                 let question = format!(
                                     "{}\n\n{}",
-                                    crate::tools::GATE_QUESTION,
+                                    crate::tools::gate_question(),
                                     request.summary
                                 );
                                 let options = vec![
@@ -21126,7 +21152,8 @@ mod tool_result_status_tests {
 mod too_large_notice_tests {
     use super::{
         PROVIDER_ERROR_EXCERPT_CHARS, TextWeightAction, provider_error_excerpt,
-        request_body_over_ceiling, request_text_is_the_weight, request_too_large_notice,
+        refused_media_notice, request_body_over_ceiling, request_text_is_the_weight,
+        request_too_large_notice,
     };
     use crate::tools::result_cap::Heaviest;
     use blazer_common::image_limits::TrimmedImages;
@@ -21212,6 +21239,58 @@ mod too_large_notice_tests {
         assert!(
             text.contains("\n- E:\\tmp\\fenix-v16\\deck-01-welcome-es.png"),
             "the sentence and its list are separated: {text}"
+        );
+    }
+
+    #[test]
+    fn the_notice_speaks_the_persons_language() {
+        let heaviest = Heaviest {
+            role: "tool",
+            tool: Some("bash"),
+            bytes: 107 * 1024 * 1024,
+        };
+        let english = blazer_common::lang::with_spanish(false, || {
+            request_too_large_notice(
+                107 * 1024 * 1024,
+                "HTTP 413: rejected",
+                Some(&heaviest),
+                108 * 1024 * 1024,
+                &at_the_floor(),
+                TextWeightAction::CompactedAndRetried,
+            )
+        });
+        assert!(
+            english.starts_with("The provider refused the request"),
+            "{english}"
+        );
+        assert!(
+            english.contains("The heaviest message in the history is a result of the tool 'bash'"),
+            "{english}"
+        );
+        assert!(
+            english.contains("the history was compacted (summary)"),
+            "{english}"
+        );
+        assert!(english.contains("open a new session"), "{english}");
+        assert!(
+            english.contains("The request carried 1 attached image(s)"),
+            "{english}"
+        );
+        assert!(!english.contains("La petición"), "{english}");
+    }
+
+    #[test]
+    fn a_refused_attachment_is_announced_in_the_persons_language() {
+        let dropped = vec![("nota.m4a".to_string(), "audio/mp4".to_string())];
+        let spanish = refused_media_notice(&dropped);
+        assert!(
+            spanish.contains("El audio «nota.m4a» no se pudo enviar"),
+            "{spanish}"
+        );
+        let english = blazer_common::lang::with_spanish(false, || refused_media_notice(&dropped));
+        assert_eq!(
+            english,
+            "The audio \"nota.m4a\" could not be sent to the model (format audio/mp4); I go on without it."
         );
     }
 

@@ -1,3 +1,5 @@
+use blazer_common::lang::pick;
+use blazer_common::tx;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -209,11 +211,10 @@ pub fn select_from(
     }
 
     match browsers {
-        [] => Err(anyhow::anyhow!(
-            "No se ha detectado ningún navegador que Blazer pueda manejar. Instala uno \
-             compatible (Chrome, Chromium, Edge, Brave, Firefox…) y vuelve a intentarlo. \
-             Guía de Blazer: https://github.com/FenixMotionSystems/blazer/blob/main/docs/guides/power-users/browser-drivers.md"
-        )),
+        [] => Err(anyhow::anyhow!(tx!(
+            "No browser that Blazer can drive was found. Install a compatible one (Chrome, Chromium, Edge, Brave, Firefox…) and try again. Blazer guide: https://github.com/FenixMotionSystems/blazer/blob/main/docs/guides/power-users/browser-drivers.md",
+            "No se ha detectado ningún navegador que Blazer pueda manejar. Instala uno compatible (Chrome, Chromium, Edge, Brave, Firefox…) y vuelve a intentarlo. Guía de Blazer: https://github.com/FenixMotionSystems/blazer/blob/main/docs/guides/power-users/browser-drivers.md"
+        ))),
         // One installed browser is used without asking, whatever
         // transport it needs; one whose driver is missing explains that
         // instead of pretending to start.
@@ -260,34 +261,41 @@ pub fn driver_name(id: &str) -> &'static str {
         "edge" => "msedgedriver",
         "safari" => "safaridriver",
         // Chrome, Chromium and Brave drive over CDP: no driver at all.
-        _ => "ningún driver adicional (CDP)",
+        _ => pick("no extra driver (CDP)", "ningún driver adicional (CDP)"),
     }
 }
 
 fn browser_install_hint(id: &str) -> &'static str {
     match id {
-        "firefox" | "firefox-esr" | "librewolf" => {
-            "Instala geckodriver con tu gestor de paquetes o desde la documentación oficial y añade el binario a PATH."
-        }
-        "edge" => {
-            "Instala msedgedriver desde la documentación oficial, usando una versión compatible con Edge, y añade el binario a PATH."
-        }
-        "safari" => {
-            "Activa Allow Remote Automation en Safari > Develop y usa el safaridriver incluido en macOS."
-        }
-        _ => "Instala Chrome, Chromium o Brave y deja su ejecutable disponible en PATH.",
+        "firefox" | "firefox-esr" | "librewolf" => pick(
+            "Install geckodriver with your package manager or from the official docs, and add the binary to PATH.",
+            "Instala geckodriver con tu gestor de paquetes o desde la documentación oficial y añade el binario a PATH.",
+        ),
+        "edge" => pick(
+            "Install msedgedriver from the official docs, in a version that matches Edge, and add the binary to PATH.",
+            "Instala msedgedriver desde la documentación oficial, usando una versión compatible con Edge, y añade el binario a PATH.",
+        ),
+        "safari" => pick(
+            "Turn on Allow Remote Automation in Safari > Develop and use the safaridriver that ships with macOS.",
+            "Activa Allow Remote Automation en Safari > Develop y usa el safaridriver incluido en macOS.",
+        ),
+        _ => pick(
+            "Install Chrome, Chromium or Brave and leave its executable available on PATH.",
+            "Instala Chrome, Chromium o Brave y deja su ejecutable disponible en PATH.",
+        ),
     }
 }
 
 pub fn missing_driver_message(browser: &DetectedBrowser) -> String {
-    format!(
+    tx!(
+        "Found {} at '{}', but {} is missing.\n\n{}\n\nBlazer guide: https://github.com/FenixMotionSystems/blazer/blob/main/docs/guides/power-users/browser-drivers.md\nOfficial documentation: {}\n\nNothing is installed on its own: check it yourself and open the browser again.",
         "Se ha detectado {} en '{}', pero falta {}.\n\n{}\n\nGuía de Blazer: https://github.com/FenixMotionSystems/blazer/blob/main/docs/guides/power-users/browser-drivers.md\nDocumentación oficial: {}\n\nLa instalación no se ejecuta automáticamente: confírmala tú y vuelve a abrir el navegador.",
         browser.display_name,
         browser
             .executable
             .as_ref()
             .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "una ubicación desconocida".into()),
+            .unwrap_or_else(|| pick("an unknown location", "una ubicación desconocida").to_string()),
         driver_name(browser.id),
         browser_install_hint(browser.id),
         browser_driver_url(browser.id),
@@ -435,6 +443,25 @@ mod tests {
         assert!(message.contains("geckodriver"));
         assert!(message.contains("docs/guides/power-users/browser-drivers.md"));
         assert!(message.contains("no se ejecuta automáticamente"));
+    }
+
+    #[test]
+    fn the_missing_driver_message_speaks_the_persons_language() {
+        let browser = DetectedBrowser {
+            id: "chrome",
+            display_name: "Chrome",
+            protocol: BrowserProtocol::Cdp,
+            executable: None,
+            driver: None,
+        };
+        let spanish = missing_driver_message(&browser);
+        assert!(spanish.contains("una ubicación desconocida"), "{spanish}");
+        let english = blazer_common::lang::with_spanish(false, || {
+            missing_driver_message(&browser)
+        });
+        assert!(english.starts_with("Found Chrome at 'an unknown location'"), "{english}");
+        assert!(english.contains("no extra driver (CDP)"), "{english}");
+        assert!(english.contains("Nothing is installed on its own"), "{english}");
     }
 
     /// The install hint is what a person reads when the browser will not run,
@@ -2149,10 +2176,10 @@ async fn render_here(urls: &[String]) -> anyhow::Result<Vec<RenderedPage>> {
     // It reads with a Chromium-family browser because that is the CDP path a
     // throwaway render was built on; a machine with only Firefox says so.
     let row = chromiums().next().ok_or_else(|| {
-        anyhow::anyhow!(
-            "No hay ningún navegador de la familia Chromium para renderizar la página. \
-             Instala Chromium o Chrome, o lee la página sin `render`."
-        )
+        anyhow::anyhow!(tx!(
+            "There is no Chromium-family browser to render the page. Install Chromium or Chrome, or read the page without `render`.",
+            "No hay ningún navegador de la familia Chromium para renderizar la página. Instala Chromium o Chrome, o lee la página sin `render`."
+        ))
     })?;
     let sess =
         session::BrowserSession::launch(

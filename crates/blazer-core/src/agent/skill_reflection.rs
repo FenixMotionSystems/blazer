@@ -4,6 +4,7 @@ use crate::tools::skills::{
 };
 use crate::PermissionMode;
 use blazer_common::llm::{ChatInput, ChatMessage, LlmProvider, StreamEvent};
+use blazer_common::tx;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -205,7 +206,10 @@ pub(super) fn skill_reflection_should_run(
 }
 
 pub(super) fn workspace_keep_notice(reason: &str) -> String {
-    format!("💾 Este workspace es efímero y se limpiará cuando esté inactivo, pero ahora contiene algo que vale la pena conservar: {reason}. ¿Quieres que lo mantenga? Dilo y lo persisto — y lo guardo como receta de workspace reutilizable.")
+    tx!(
+        "💾 This workspace is ephemeral and will be cleaned up once it is idle, but it now holds something worth keeping: {reason}. Do you want me to keep it? Say so and I will persist it — and save it as a reusable workspace recipe.",
+        "💾 Este workspace es efímero y se limpiará cuando esté inactivo, pero ahora contiene algo que vale la pena conservar: {reason}. ¿Quieres que lo mantenga? Dilo y lo persisto — y lo guardo como receta de workspace reutilizable."
+    )
 }
 
 pub(crate) struct SkillReflectionInput {
@@ -494,6 +498,19 @@ mod tests {
         let used = vec!["a".to_string()];
         let v = skill_used_verdict("garbage no tags", &used);
         assert_eq!(v.get("a"), Some(&true));
+    }
+
+    #[test]
+    fn the_workspace_keep_notice_speaks_the_persons_language() {
+        let notice = workspace_keep_notice("las pruebas nuevas");
+        assert!(
+            notice.contains("¿Quieres que lo mantenga?"),
+            "the Spanish text stays: {notice}"
+        );
+        let english =
+            blazer_common::lang::with_spanish(false, || workspace_keep_notice("the new tests"));
+        assert!(english.contains("Do you want me to keep it?"), "{english}");
+        assert!(english.contains("the new tests"), "{english}");
     }
 
     #[test]

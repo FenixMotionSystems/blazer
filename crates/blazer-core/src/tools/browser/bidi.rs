@@ -14,6 +14,8 @@
 
 use async_trait::async_trait;
 use base64::Engine as _;
+use blazer_common::lang::pick;
+use blazer_common::tx;
 use futures::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -74,10 +76,18 @@ impl BidiSession {
         headless: bool,
     ) -> anyhow::Result<BidiSession> {
         let driver_path = browser.driver.clone().ok_or_else(|| {
-            anyhow::anyhow!("No hay driver WebDriver para {}.", browser.display_name)
+            anyhow::anyhow!(tx!(
+                "There is no WebDriver driver for {}.",
+                "No hay driver WebDriver para {}.",
+                browser.display_name
+            ))
         })?;
         let browser_path = browser.executable.clone().ok_or_else(|| {
-            anyhow::anyhow!("No se encontró el ejecutable de {}.", browser.display_name)
+            anyhow::anyhow!(tx!(
+                "The executable for {} was not found.",
+                "No se encontró el ejecutable de {}.",
+                browser.display_name
+            ))
         })?;
 
         let port = free_port()?;
@@ -101,21 +111,23 @@ impl BidiSession {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         let driver = command.spawn().map_err(|error| {
-            anyhow::anyhow!(
+            anyhow::anyhow!(tx!(
+                "Could not start {} ({}): {error}",
                 "No se pudo arrancar {} ({}): {error}",
                 driver_path.display(),
                 browser.display_name
-            )
+            ))
         })?;
 
         let driver_url = format!("http://127.0.0.1:{port}");
         wait_for_driver(&driver_url).await.map_err(|error| {
             // The driver went away before answering: say which one, so a
             // person can run it themselves and read what it says.
-            anyhow::anyhow!(
+            anyhow::anyhow!(tx!(
+                "{} did not answer at {driver_url}: {error}. Run it yourself to see why.",
                 "{} no respondió en {driver_url}: {error}. Ejecútalo a mano para ver por qué.",
                 driver_path.display()
-            )
+            ))
         })?;
 
         let capabilities = json!({
@@ -154,10 +166,11 @@ impl BidiSession {
                 .get("value")
                 .and_then(|value| value.get("message"))
                 .and_then(Value::as_str)
-                .unwrap_or("sin detalle");
-            return Err(anyhow::anyhow!(
+                .unwrap_or(pick("no detail", "sin detalle"));
+            return Err(anyhow::anyhow!(tx!(
+                "The driver did not create the session ({status}): {detail}",
                 "El driver no creó la sesión ({status}): {detail}"
-            ));
+            )));
         }
         let session_id = body
             .pointer("/value/sessionId")
@@ -169,11 +182,11 @@ impl BidiSession {
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "El driver de {} no ofrece WebDriver BiDi (falta `webSocketUrl`). \
-                     Actualiza el driver a una versión con BiDi.",
+                anyhow::anyhow!(tx!(
+                    "The {} driver does not offer WebDriver BiDi (`webSocketUrl` is missing). Update the driver to a version with BiDi.",
+                    "El driver de {} no ofrece WebDriver BiDi (falta `webSocketUrl`). Actualiza el driver a una versión con BiDi.",
                     browser.display_name
-                )
+                ))
             })?;
 
         let (stream, _) = tokio_tungstenite::connect_async(&ws_url).await?;
@@ -213,7 +226,7 @@ impl BidiSession {
                                 frame
                                     .get("message")
                                     .and_then(Value::as_str)
-                                    .unwrap_or("sin detalle")
+                                    .unwrap_or(pick("no detail", "sin detalle"))
                             ))
                         } else {
                             Ok(frame.get("result").cloned().unwrap_or(Value::Null))
@@ -242,7 +255,10 @@ impl BidiSession {
             // The socket closed: nothing waiting can ever be answered.
             let mut waiting = reader_pending.lock().await;
             for (_, sender) in waiting.drain() {
-                let _ = sender.send(Err("la conexión WebDriver BiDi se cerró".to_string()));
+                let _ = sender.send(Err(tx!(
+                    "the WebDriver BiDi connection closed",
+                    "la conexión WebDriver BiDi se cerró"
+                )));
             }
         });
 
@@ -284,13 +300,17 @@ impl BidiSession {
         match tokio::time::timeout(COMMAND_TIMEOUT, receiver).await {
             Ok(Ok(Ok(result))) => Ok(result),
             Ok(Ok(Err(error))) => Err(anyhow::anyhow!("{method}: {error}")),
-            Ok(Err(_)) => Err(anyhow::anyhow!("{method}: la respuesta se perdió")),
+            Ok(Err(_)) => Err(anyhow::anyhow!(tx!(
+                "{method}: the response was lost",
+                "{method}: la respuesta se perdió"
+            ))),
             Err(_) => {
                 self.pending.lock().await.remove(&id);
-                Err(anyhow::anyhow!(
+                Err(anyhow::anyhow!(tx!(
+                    "{method}: the browser did not answer in {} s",
                     "{method}: el navegador no contestó en {} s",
                     COMMAND_TIMEOUT.as_secs()
-                ))
+                )))
             }
         }
     }
@@ -310,7 +330,12 @@ impl BidiSession {
             .and_then(|context| context.get("context"))
             .and_then(Value::as_str)
             .map(str::to_string)
-            .ok_or_else(|| anyhow::anyhow!("El driver no dio ningún contexto de navegación"))
+            .ok_or_else(|| {
+                anyhow::anyhow!(tx!(
+                    "The driver gave no browsing context",
+                    "El driver no dio ningún contexto de navegación"
+                ))
+            })
     }
 
     /// Run a script in the tab and return its value as plain JSON.
@@ -327,10 +352,11 @@ impl BidiSession {
             )
             .await?;
         if let Some(details) = result.get("exceptionDetails") {
-            return Err(anyhow::anyhow!(
+            return Err(anyhow::anyhow!(tx!(
+                "the script threw an exception: {}",
                 "el script lanzó una excepción: {}",
                 serde_json::to_string(details).unwrap_or_default()
-            ));
+            )));
         }
         Ok(remote_value_to_json(
             result.get("result").unwrap_or(&Value::Null),
@@ -473,7 +499,12 @@ impl Engine for BidiSession {
         let data = result
             .get("data")
             .and_then(Value::as_str)
-            .ok_or_else(|| anyhow::anyhow!("La captura BiDi llegó sin datos"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(tx!(
+                    "The BiDi capture arrived with no data",
+                    "La captura BiDi llegó sin datos"
+                ))
+            })?;
         Ok(base64::engine::general_purpose::STANDARD.decode(data)?)
     }
 
@@ -593,7 +624,12 @@ impl Engine for BidiSession {
                     }
                 }
                 Ok(_) => continue,
-                Err(_) => return Err(anyhow::anyhow!("La conexión BiDi se cerró")),
+                Err(_) => {
+                    return Err(anyhow::anyhow!(tx!(
+                        "The BiDi connection closed",
+                        "La conexión BiDi se cerró"
+                    )))
+                }
             }
         }
     }
@@ -641,10 +677,11 @@ async fn wait_for_driver(driver_url: &str) -> anyhow::Result<()> {
     let deadline = tokio::time::Instant::now() + DRIVER_READY_TIMEOUT;
     loop {
         if tokio::time::Instant::now() > deadline {
-            return Err(anyhow::anyhow!(
+            return Err(anyhow::anyhow!(tx!(
+                "did not answer in {} s",
                 "no contestó en {} s",
                 DRIVER_READY_TIMEOUT.as_secs()
-            ));
+            )));
         }
         match client.get(format!("{driver_url}/status")).send().await {
             Ok(response) if response.status().is_success() => return Ok(()),
