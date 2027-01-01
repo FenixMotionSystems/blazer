@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::tools::ToolType;
+use crate::tx;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionRules {
@@ -243,15 +244,17 @@ pub fn parse_rule(rule: &str) -> Option<(String, Option<String>)> {
 /// The rule in its normal spelling, or why it cannot be used.
 pub fn validate_rule(rule: &str) -> Result<String, String> {
     let (name, pattern) = parse_rule(rule).ok_or_else(|| {
-        format!(
+        tx!(
+            "\"{}\" is not a rule: write `tool` or `tool(pattern)`.",
             "«{}» no es una regla: escribe `herramienta` o `herramienta(patrón)`.",
             rule.trim()
         )
     })?;
     let tool = ToolType::from_name(&name)
-        .ok_or_else(|| format!("No hay ninguna herramienta llamada «{name}»."))?;
+        .ok_or_else(|| tx!("There is no tool called \"{name}\".", "No hay ninguna herramienta llamada «{name}»."))?;
     if pattern.is_some() && subject_kind(&tool) == SubjectKind::NoSubject {
-        return Err(format!(
+        return Err(tx!(
+            "`{}` takes no pattern: the rule goes by name alone.",
             "`{}` no admite patrón: la regla va solo con el nombre.",
             tool.name()
         ));
@@ -894,5 +897,22 @@ mod tests {
             dir.join(".blazer").join("permissions.json")
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_refused_rule_is_said_in_the_persons_language() {
+        let spanish = validate_rule("bash(").unwrap_err();
+        assert_eq!(
+            spanish,
+            "«bash(» no es una regla: escribe `herramienta` o `herramienta(patrón)`."
+        );
+        let english = crate::lang::with_spanish(false, || validate_rule("bash(")).unwrap_err();
+        assert_eq!(
+            english,
+            "\"bash(\" is not a rule: write `tool` or `tool(pattern)`."
+        );
+        let missing =
+            crate::lang::with_spanish(false, || validate_rule("no_such_tool")).unwrap_err();
+        assert_eq!(missing, "There is no tool called \"no_such_tool\".");
     }
 }

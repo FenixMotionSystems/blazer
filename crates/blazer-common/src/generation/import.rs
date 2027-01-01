@@ -15,6 +15,7 @@
 use super::catalog::ModelFamily;
 use super::schema::{ExtractedFalSchema, FalSchemaReader};
 use super::types::{GenerationKind, GenerationOperation, GenerationProvider};
+use crate::tx;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -404,7 +405,11 @@ pub async fn describe_fal_model_at(
 /// does not parse is refused instead of overwritten: it is the person's.
 pub fn save_family(path: &Path, family: &ModelFamily) -> Result<(), String> {
     if let Some(problem) = family.problem() {
-        return Err(format!("la familia «{}» no vale: {problem}", family.id));
+        return Err(tx!(
+            "the family \"{}\" is not valid: {problem}",
+            "la familia «{}» no vale: {problem}",
+            family.id
+        ));
     }
     let mut root: Value = match std::fs::read_to_string(path) {
         Ok(text) => {
@@ -426,7 +431,8 @@ pub fn save_family(path: &Path, family: &ModelFamily) -> Result<(), String> {
             } else if object.contains_key("models") {
                 "models"
             } else {
-                return Err(format!(
+                return Err(tx!(
+                    "{}: there is no list of families (neither \"families\" nor \"models\")",
                     "{}: no hay una lista de familias (ni «families» ni «models»)",
                     path.display()
                 ));
@@ -434,7 +440,8 @@ pub fn save_family(path: &Path, family: &ModelFamily) -> Result<(), String> {
             match object.get_mut(key) {
                 Some(Value::Array(items)) => upsert(items, family),
                 _ => {
-                    return Err(format!(
+                    return Err(tx!(
+                        "{}: \"{key}\" is not a list of families",
                         "{}: «{key}» no es una lista de familias",
                         path.display()
                     ))
@@ -442,7 +449,8 @@ pub fn save_family(path: &Path, family: &ModelFamily) -> Result<(), String> {
             }
         }
         _ => {
-            return Err(format!(
+            return Err(tx!(
+                "{}: a list of families was expected",
                 "{}: se esperaba una lista de familias",
                 path.display()
             ))
@@ -928,5 +936,19 @@ mod tests {
 
         assert!(error.contains("generation-models.json"), "{error}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ oops");
+    }
+
+    #[test]
+    fn the_refusals_of_a_catalog_file_are_said_in_the_persons_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("generation-models.json");
+        std::fs::write(&path, r#"{"what": "the person wrote"}"#).unwrap();
+
+        let english = crate::lang::with_spanish(false, || {
+            save_family(&path, &a_family("banana")).unwrap_err()
+        });
+        assert!(english.contains("no list of families"), "{english}");
+        let spanish = save_family(&path, &a_family("banana")).unwrap_err();
+        assert!(spanish.contains("no hay una lista de familias"), "{spanish}");
     }
 }

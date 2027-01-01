@@ -15,6 +15,7 @@
 //! raw fal endpoint id or an `openrouter:` model id.
 
 use super::types::{GenerationKind, GenerationOperation, GenerationProvider};
+use crate::tx;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -56,20 +57,21 @@ impl ModelFamily {
     /// is skipped; the rest of the catalog keeps working.
     pub fn problem(&self) -> Option<String> {
         if self.id.trim().is_empty() {
-            return Some("sin id".to_string());
+            return Some(tx!("no id", "sin id"));
         }
         if self.display_name.trim().is_empty() {
-            return Some("sin nombre visible".to_string());
+            return Some(tx!("no display name", "sin nombre visible"));
         }
         if self.endpoints.is_empty() {
-            return Some("sin endpoints".to_string());
+            return Some(tx!("no endpoints", "sin endpoints"));
         }
         for (operation, endpoint) in &self.endpoints {
             let looks_like_fal = endpoint.contains('/')
                 && !endpoint.trim().is_empty()
                 && !endpoint.chars().any(char::is_whitespace);
             if !looks_like_fal {
-                return Some(format!(
+                return Some(tx!(
+                    "the endpoint of \"{}\" does not look like a fal id: \"{endpoint}\"",
                     "el endpoint de «{}» no parece un id de fal: «{endpoint}»",
                     operation.label()
                 ));
@@ -404,7 +406,7 @@ impl GenerationCatalog {
     pub fn resolve(&self, query: &str, op: GenerationOperation) -> Result<ResolvedModel, String> {
         let q = query.trim();
         if q.is_empty() {
-            return Err("falta el modelo".into());
+            return Err(tx!("the model is missing", "falta el modelo"));
         }
         if let Some(model) = q.strip_prefix("openrouter:") {
             return Ok(ResolvedModel {
@@ -418,7 +420,8 @@ impl GenerationCatalog {
         let bare = q.strip_prefix("fal:").unwrap_or(q);
         if let Some(family) = self.find_for(bare, op.kind()).or_else(|| self.find(bare)) {
             if family.kind != op.kind() {
-                return Err(format!(
+                return Err(tx!(
+                    "{} is a {} model, not a {}",
                     "{} es un modelo de {}, no de {}",
                     family.display_name,
                     family.kind.label().to_lowercase(),
@@ -433,7 +436,8 @@ impl GenerationCatalog {
                     price: family.price.clone(),
                     price_by_quality: family.price_by_quality.clone(),
                 }),
-                None => Err(format!(
+                None => Err(tx!(
+                    "{} does not know \"{}\"; it knows: {}",
                     "{} no sabe «{}»; sabe: {}",
                     family.display_name,
                     op.label(),
@@ -455,7 +459,8 @@ impl GenerationCatalog {
                 price_by_quality: BTreeMap::new(),
             });
         }
-        Err(format!(
+        Err(tx!(
+            "I do not know the model \"{q}\". Known: {}. A fal endpoint (with \"/\") or \"openrouter:<model>\" works too",
             "no conozco el modelo «{q}». Conocidos: {}. También vale un endpoint de fal (con «/») o «openrouter:<modelo>»",
             self.families.iter().map(|f| f.id.as_str()).collect::<Vec<_>>().join(", ")
         ))
@@ -707,5 +712,34 @@ mod tests {
         assert_eq!(or.provider, GenerationProvider::OpenRouter);
         assert_eq!(or.target, "google/veo-3.1");
         assert!(catalog.resolve("nonsense", CreateImage).is_err());
+    }
+
+    #[test]
+    fn a_refusal_of_the_catalog_is_said_in_the_persons_language() {
+        let catalog = GenerationCatalog::baked();
+        let english = crate::lang::with_spanish(false, || {
+            (
+                catalog.resolve("", CreateImage).unwrap_err(),
+                catalog.resolve("veo", TextToVideo).unwrap_err(),
+                catalog.resolve("nonsense", CreateImage).unwrap_err(),
+            )
+        });
+        assert_eq!(english.0, "the model is missing");
+        assert!(
+            english.1.contains("does not know \"Text to video\""),
+            "{}",
+            english.1
+        );
+        assert!(
+            english.2.contains("I do not know the model \"nonsense\""),
+            "{}",
+            english.2
+        );
+        assert!(
+            catalog
+                .resolve("nonsense", CreateImage)
+                .unwrap_err()
+                .contains("no conozco el modelo «nonsense»")
+        );
     }
 }

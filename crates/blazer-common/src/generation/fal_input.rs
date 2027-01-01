@@ -11,6 +11,7 @@
 use super::request::{GenerationRequest, TranslationNotes};
 use super::schema::ExtractedFalSchema;
 use super::types::GenerationSlot;
+use crate::tx;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
@@ -442,7 +443,11 @@ pub fn build_fal_input(
         })
         .collect();
     if !missing.is_empty() {
-        return Err(format!("falta para este modelo: {}", missing.join(", ")));
+        return Err(tx!(
+            "missing for this model: {}",
+            "falta para este modelo: {}",
+            missing.join(", ")
+        ));
     }
 
     Ok(FalInput {
@@ -653,6 +658,25 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("Imagen a editar"), "{error}");
+    }
+
+    #[test]
+    fn what_is_missing_for_a_model_is_said_in_the_persons_language() {
+        let english = crate::lang::with_spanish(false, || {
+            build_fal_input(
+                &schema("meta/muse-image-2/edit"),
+                &request(
+                    GenerationOperation::EditImage,
+                    &[],
+                    GenerationOptions::default(),
+                ),
+            )
+            .unwrap_err()
+        });
+        assert!(
+            english.starts_with("missing for this model: ") && english.contains("Image to edit"),
+            "{english}"
+        );
     }
 
     #[test]

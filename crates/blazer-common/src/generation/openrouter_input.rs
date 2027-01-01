@@ -8,6 +8,7 @@
 
 use super::request::{GenerationRequest, TranslationNotes};
 use super::types::{GenerationKind, GenerationOperation, GenerationSlot};
+use crate::tx;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -93,15 +94,16 @@ pub fn build_openrouter_input(
 ) -> Result<OpenRouterInput, String> {
     let kind = request.kind();
     if request.operation == GenerationOperation::EditVideo {
-        return Err(
-            "OpenRouter no ofrece editar un vídeo existente; usa un modelo de fal para eso".into(),
-        );
+        return Err(tx!(
+            "OpenRouter does not offer editing an existing video; use a fal model for that",
+            "OpenRouter no ofrece editar un vídeo existente; usa un modelo de fal para eso"
+        ));
     }
     if request.operation == GenerationOperation::ContinueVideo {
-        return Err(
+        return Err(tx!(
+            "OpenRouter does not offer continuing an existing video; use a fal model for that",
             "OpenRouter no ofrece continuar un vídeo existente; usa un modelo de fal para eso"
-                .into(),
-        );
+        ));
     }
     let mut body = Map::new();
     let mut notes = TranslationNotes::default();
@@ -124,7 +126,11 @@ pub fn build_openrouter_input(
         GenerationKind::Image => {
             let src = request.input(GenerationSlot::Src);
             if request.operation == GenerationOperation::EditImage && src.is_empty() {
-                return Err(format!("falta para editar: {}", GenerationSlot::Src.name()));
+                return Err(tx!(
+                    "missing to edit: {}",
+                    "falta para editar: {}",
+                    GenerationSlot::Src.name()
+                ));
             }
             let references: Vec<Value> = src
                 .iter()
@@ -425,5 +431,38 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("OpenRouter"), "{error}");
+    }
+
+    #[test]
+    fn a_refusal_of_openrouter_is_said_in_the_persons_language() {
+        let english = crate::lang::with_spanish(false, || {
+            build_openrouter_input(
+                "google/veo-3.1",
+                &request(
+                    GenerationOperation::ContinueVideo,
+                    &[],
+                    GenerationOptions::default(),
+                ),
+                None,
+            )
+            .unwrap_err()
+        });
+        assert!(
+            english.starts_with("OpenRouter does not offer continuing"),
+            "{english}"
+        );
+        let missing = crate::lang::with_spanish(false, || {
+            build_openrouter_input(
+                "openai/gpt-image-2",
+                &request(
+                    GenerationOperation::EditImage,
+                    &[],
+                    GenerationOptions::default(),
+                ),
+                None,
+            )
+            .unwrap_err()
+        });
+        assert_eq!(missing, "missing to edit: Image to edit");
     }
 }
