@@ -17,10 +17,12 @@ pub fn try_copy_to_clipboard(text: &str) -> bool {
         }
         return false;
     }
+
     #[cfg(target_os = "macos")]
     {
         return feed_program("pbcopy", &[], text);
     }
+
     #[cfg(target_os = "linux")]
     {
         const TOOLS: &[(&str, &[&str])] = &[
@@ -35,13 +37,14 @@ pub fn try_copy_to_clipboard(text: &str) -> bool {
         }
         return false;
     }
+
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     false
 }
 
 /// Runs a clipboard program with `text` on its stdin and reports whether it
 /// accepted it.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn feed_program(program: &str, args: &[&str], text: &str) -> bool {
     use std::io::Write;
     let mut command = std::process::Command::new(program);
