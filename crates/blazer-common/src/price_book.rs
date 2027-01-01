@@ -10,6 +10,7 @@
 //! dollars per million tokens, like models.dev.
 
 use crate::cost::ModelCost;
+use crate::tx;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -142,7 +143,8 @@ pub struct PriceChange {
 impl PriceChange {
     /// «PrimaLabs / MiMo-V2.6-Pro: $0.43/$0.87 → $3.50/$7.00 por millón»
     pub fn describe(&self) -> String {
-        format!(
+        tx!(
+            "{} / {}: ${:.2}/${:.2} → ${:.2}/${:.2} per million (input/output)",
             "{} / {}: ${:.2}/${:.2} → ${:.2}/${:.2} por millón (entrada/salida)",
             self.provider,
             self.model,
@@ -542,5 +544,27 @@ mod tests {
         assert!(matches!(next_day, PriceRefresh::Failed(_)));
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(PriceBook::load(&path).is_empty());
+    }
+
+    #[test]
+    fn a_price_change_is_described_in_the_persons_language() {
+        let change = PriceChange {
+            provider: "PrimaLabs".into(),
+            model: "MiMo-V2.6-Pro".into(),
+            old: COST,
+            new: dearer(),
+        };
+        let spanish = change.describe();
+        assert!(spanish.starts_with("PrimaLabs / MiMo-V2.6-Pro: $"), "{spanish}");
+        assert!(spanish.ends_with("por millón (entrada/salida)"), "{spanish}");
+        let english = crate::lang::with_spanish(false, || change.describe());
+        assert!(
+            english.starts_with("PrimaLabs / MiMo-V2.6-Pro: $"),
+            "{english}"
+        );
+        assert!(
+            english.ends_with("per million (input/output)"),
+            "{english}"
+        );
     }
 }

@@ -17,6 +17,7 @@ use super::pricing::{
 use super::schema::endpoint_schema;
 use super::tiers::GenerationTiersConfig;
 use super::types::{GenerationKind, GenerationOperation, GenerationProvider, GenerationSlot};
+use crate::tx;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
@@ -709,22 +710,25 @@ impl GenerationProposal {
         let mut out = Vec::new();
         if let Some(effort) = &self.effort {
             if !values.efforts.is_empty() && !values.efforts.contains(effort) {
-                out.push(format!(
-                    "{} does not offer «{effort}»: it will be adjusted",
+                out.push(tx!(
+                    "{} does not offer \"{effort}\": it will be adjusted",
+                    "{} no ofrece «{effort}»: se ajustará",
                     resolved.display_name
                 ));
             }
             if values.efforts.is_empty() {
-                out.push(format!(
-                    "{} has no quality or resolution setting: «{effort}» is ignored",
+                out.push(tx!(
+                    "{} has no quality or resolution setting: \"{effort}\" is ignored",
+                    "{} no tiene ajuste de calidad ni de resolución: «{effort}» se ignora",
                     resolved.display_name
                 ));
             }
         }
         if let Some(aspect) = &self.aspect_ratio {
             if !values.aspect_ratios.is_empty() && !values.aspect_ratios.contains(aspect) {
-                out.push(format!(
+                out.push(tx!(
                     "{} does not offer {aspect}: it will be adjusted",
+                    "{} no ofrece {aspect}: se ajustará",
                     resolved.display_name
                 ));
             }
@@ -1000,8 +1004,28 @@ mod tests {
         let muse = proposal.resolve(&tiers(), &catalog()).unwrap();
         let warnings = proposal.warnings(&muse);
         assert!(
-            warnings.iter().any(|w| w.contains("ignored")),
-            "{warnings:?}"
+            warnings.iter().any(|w| w.contains("high")),
+            "the warning names the setting nobody will use: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn the_warnings_of_the_card_are_said_in_the_persons_language() {
+        let mut proposal =
+            GenerationProposal::from_args(GenerationKind::Image, &image_call()).unwrap();
+        proposal.effort = Some("high".into());
+        let muse = proposal.resolve(&tiers(), &catalog()).unwrap();
+        let spanish = proposal.warnings(&muse);
+        assert!(
+            spanish
+                .iter()
+                .any(|w| w.contains("no tiene ajuste de calidad ni de resolución")),
+            "{spanish:?}"
+        );
+        let english = crate::lang::with_spanish(false, || proposal.warnings(&muse));
+        assert!(
+            english.iter().any(|w| w.contains("is ignored")),
+            "{english:?}"
         );
     }
 

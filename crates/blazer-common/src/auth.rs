@@ -5,6 +5,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::lang::pick;
+use crate::tx;
+
 /// Reserved `AuthStore` provider id under which the Exa web-search API key is stored.
 /// Not an inference provider — a tool credential that happens to reuse the same store.
 pub const EXA_PROVIDER_ID: &str = "exa";
@@ -476,23 +479,23 @@ async fn login_request(
         .timeout(std::time::Duration::from_secs(15))
         .send()
         .await
-        .map_err(|e| format!("no se pudo conectar a {url}: {e}"))?;
+        .map_err(|e| tx!("could not connect to {url}: {e}", "no se pudo conectar a {url}: {e}"))?;
     let status = resp.status();
     let body: serde_json::Value = resp
         .json()
         .await
-        .map_err(|e| format!("respuesta no-JSON del server: {e}"))?;
+        .map_err(|e| tx!("the server gave a non-JSON answer: {e}", "respuesta no-JSON del server: {e}"))?;
     if !status.is_success() {
         let err = body
             .get("error")
             .and_then(|e| e.as_str())
-            .unwrap_or("credenciales inválidas");
+            .unwrap_or(pick("invalid credentials", "credenciales inválidas"));
         return Err(err.to_string());
     }
     body.get("token")
         .and_then(|t| t.as_str())
         .map(str::to_string)
-        .ok_or_else(|| "el server no devolvió un token".to_string())
+        .ok_or_else(|| tx!("the server returned no token", "el server no devolvió un token"))
 }
 
 async fn create_api_key(base: &str, jwt: &str, label: &str) -> std::result::Result<String, String> {

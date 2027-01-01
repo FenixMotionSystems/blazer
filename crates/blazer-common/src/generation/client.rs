@@ -5,6 +5,8 @@
 //! already in hand) and the cost the provider reported, if it did. The caller
 //! downloads, names and stores the files; nothing here touches the disk.
 
+use crate::lang::pick;
+use crate::tx;
 use base64::Engine as _;
 use serde_json::Value;
 use std::time::Duration;
@@ -108,7 +110,11 @@ fn provider_error(provider: &str, status: reqwest::StatusCode, body: &str) -> St
             })
         })
         .unwrap_or_else(|| body.chars().take(300).collect());
-    let mut message = format!("{provider} respondió {}: {detail}", status.as_u16());
+    let mut message = tx!(
+        "{provider} answered {}: {detail}",
+        "{provider} respondió {}: {detail}",
+        status.as_u16()
+    );
     // A rejected key is not a missing one (lote 247, live 2026-12-18): the
     // person was told the key was «absent» when fal had already answered that
     // the one Blazer sent does not work. Say which it is, and where each
@@ -146,7 +152,12 @@ async fn json_or_error(provider: &str, response: reqwest::Response) -> Result<Va
     if !status.is_success() {
         return Err(provider_error(provider, status, &body));
     }
-    serde_json::from_str(&body).map_err(|e| format!("{provider} devolvió algo que no es JSON: {e}"))
+    serde_json::from_str(&body).map_err(|e| {
+        tx!(
+            "{provider} returned something that is not JSON: {e}",
+            "{provider} devolvió algo que no es JSON: {e}"
+        )
+    })
 }
 
 /// Wait `every`, or return early with an error if the job is cancelled.
@@ -228,7 +239,7 @@ impl FalClient {
             .json(body)
             .send()
             .await
-            .map_err(|e| format!("fal: no se pudo enviar: {e}"))?;
+            .map_err(|e| tx!("fal: could not send: {e}", "fal: no se pudo enviar: {e}"))?;
         // The figure can ride any of the three answers; keep the first seen.
         let mut units_seen = billable_units(submit_response.headers());
         let submitted = json_or_error("fal", submit_response).await?;
@@ -241,7 +252,8 @@ impl FalClient {
         let request_id = field("request_id");
         let (Some(status_url), Some(response_url)) = (field("status_url"), field("response_url"))
         else {
-            return Err(format!(
+            return Err(tx!(
+                "fal did not say where to check the job: {submitted}",
                 "fal no devolvió dónde consultar el trabajo: {submitted}"
             ));
         };
@@ -257,7 +269,11 @@ impl FalClient {
                         .send()
                         .await;
                 }
-                return Err("cancelado: la generación se ha detenido".into());
+                return Err(pick(
+                    "cancelled: the generation has stopped",
+                    "cancelado: la generación se ha detenido",
+                )
+                .to_string());
             }
             let status_response = self
                 .http
@@ -265,7 +281,7 @@ impl FalClient {
                 .header("Authorization", self.auth())
                 .send()
                 .await
-                .map_err(|e| format!("fal: no se pudo consultar el estado: {e}"))?;
+                .map_err(|e| tx!("fal: could not check the status: {e}", "fal: no se pudo consultar el estado: {e}"))?;
             units_seen = billable_units(status_response.headers()).or(units_seen);
             let status = json_or_error("fal", status_response).await?;
             match status.get("status").and_then(Value::as_str).unwrap_or("") {
@@ -274,7 +290,12 @@ impl FalClient {
                     position: status.get("queue_position").and_then(Value::as_u64),
                 }),
                 "IN_PROGRESS" => on_progress(GenerationProgress::Running),
-                other => return Err(format!("fal: estado inesperado «{other}»: {status}")),
+                other => {
+                    return Err(tx!(
+                        "fal: unexpected status \"{other}\": {status}",
+                        "fal: estado inesperado «{other}»: {status}"
+                    ))
+                }
             }
             if pause(self.poll_every, cancel).await.is_err() {
                 continue; // the top of the loop cancels at fal and returns
@@ -287,13 +308,14 @@ impl FalClient {
             .header("Authorization", self.auth())
             .send()
             .await
-            .map_err(|e| format!("fal: no se pudo leer el resultado: {e}"))?;
+            .map_err(|e| tx!("fal: could not read the result: {e}", "fal: no se pudo leer el resultado: {e}"))?;
         // Read the header before the body consumes the response.
         let units = billable_units(response.headers()).or(units_seen);
         let result = json_or_error("fal", response).await?;
         let files = fal_files(&result);
         if files.is_empty() {
-            return Err(format!(
+            return Err(tx!(
+                "fal finished with no files in the result: {result}",
                 "fal terminó sin archivos en el resultado: {result}"
             ));
         }
@@ -347,7 +369,7 @@ impl OpenRouterClient {
                 .json(body)
                 .send()
                 .await
-                .map_err(|e| format!("OpenRouter: no se pudo enviar: {e}"))?,
+                .map_err(|e| tx!("OpenRouter: could not send: {e}", "OpenRouter: no se pudo enviar: {e}"))?,
         )
         .await?;
         let mut files = Vec::new();
@@ -364,7 +386,7 @@ impl OpenRouterClient {
             if let Some(b64) = item.get("b64_json").and_then(Value::as_str) {
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(b64)
-                    .map_err(|e| format!("OpenRouter devolvió una imagen ilegible: {e}"))?;
+                    .map_err(|e| tx!("OpenRouter returned an image that cannot be read: {e}", "OpenRouter devolvió una imagen ilegible: {e}"))?;
                 files.push(GeneratedFile::Bytes { bytes, media_type });
             } else if let Some(url) = item.get("url").and_then(Value::as_str) {
                 files.push(GeneratedFile::Url {
@@ -375,7 +397,10 @@ impl OpenRouterClient {
             }
         }
         if files.is_empty() {
-            return Err(format!("OpenRouter terminó sin imágenes: {result}"));
+            return Err(tx!(
+                "OpenRouter finished with no images: {result}",
+                "OpenRouter terminó sin imágenes: {result}"
+            ));
         }
         Ok(GenerationOutcome {
             files,
@@ -400,7 +425,7 @@ impl OpenRouterClient {
                 .json(body)
                 .send()
                 .await
-                .map_err(|e| format!("OpenRouter: no se pudo enviar: {e}"))?,
+                .map_err(|e| tx!("OpenRouter: could not send: {e}", "OpenRouter: no se pudo enviar: {e}"))?,
         )
         .await?;
         let id = submitted
@@ -412,11 +437,15 @@ impl OpenRouterClient {
             .and_then(Value::as_str)
             .map(str::to_string)
             .or_else(|| id.as_ref().map(|id| format!("{}/videos/{id}", self.base)))
-            .ok_or_else(|| format!("OpenRouter no devolvió el trabajo: {submitted}"))?;
+            .ok_or_else(|| tx!("OpenRouter did not say where the job is: {submitted}", "OpenRouter no devolvió el trabajo: {submitted}"))?;
 
         loop {
             if cancel.is_cancelled() {
-                return Err("cancelado: se deja de esperar el vídeo".into());
+                return Err(pick(
+                    "cancelled: we stop waiting for the video",
+                    "cancelado: se deja de esperar el vídeo",
+                )
+                .to_string());
             }
             let status = json_or_error(
                 "OpenRouter",
@@ -425,7 +454,7 @@ impl OpenRouterClient {
                     .header("Authorization", self.auth())
                     .send()
                     .await
-                    .map_err(|e| format!("OpenRouter: no se pudo consultar el estado: {e}"))?,
+                    .map_err(|e| tx!("OpenRouter: could not check the status: {e}", "OpenRouter: no se pudo consultar el estado: {e}"))?,
             )
             .await?;
             match status.get("status").and_then(Value::as_str).unwrap_or("") {
@@ -443,7 +472,10 @@ impl OpenRouterClient {
                         })
                         .collect();
                     if files.is_empty() {
-                        return Err(format!("OpenRouter terminó sin vídeo: {status}"));
+                        return Err(tx!(
+                            "OpenRouter finished with no video: {status}",
+                            "OpenRouter terminó sin vídeo: {status}"
+                        ));
                     }
                     return Ok(GenerationOutcome {
                         files,
@@ -463,7 +495,8 @@ impl OpenRouterClient {
                                 .unwrap_or_else(|| e.to_string())
                         })
                         .unwrap_or_else(|| other.to_string());
-                    return Err(format!(
+                    return Err(tx!(
+                        "OpenRouter: the video was not generated ({other}): {why}",
                         "OpenRouter: el vídeo no se generó ({other}): {why}"
                     ));
                 }
@@ -488,7 +521,7 @@ impl OpenRouterClient {
         .await?;
         let items = listing.get("data").cloned().unwrap_or(listing);
         serde_json::from_value(items)
-            .map_err(|e| format!("OpenRouter: listado de modelos ilegible: {e}"))
+            .map_err(|e| tx!("OpenRouter: model listing cannot be read: {e}", "OpenRouter: listado de modelos ilegible: {e}"))
     }
 
     pub fn key_header(&self) -> String {
@@ -506,17 +539,21 @@ pub async fn download(url: &str, auth: Option<&str>) -> Result<Vec<u8>, String> 
     let response = request
         .send()
         .await
-        .map_err(|e| format!("no se pudo descargar {url}: {e}"))?;
+        .map_err(|e| tx!("could not download {url}: {e}", "no se pudo descargar {url}: {e}"))?;
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
-        return Err(provider_error("la descarga", status, &body));
+        return Err(provider_error(
+            pick("the download", "la descarga"),
+            status,
+            &body,
+        ));
     }
     response
         .bytes()
         .await
         .map(|b| b.to_vec())
-        .map_err(|e| format!("la descarga de {url} se cortó: {e}"))
+        .map_err(|e| tx!("the download of {url} was cut short: {e}", "la descarga de {url} se cortó: {e}"))
 }
 
 #[cfg(test)]
@@ -550,6 +587,21 @@ mod tests {
             r#"{"detail":"queue full"}"#,
         );
         assert_eq!(message, "fal respondió 500: queue full");
+    }
+
+    #[test]
+    fn the_answer_of_a_provider_is_said_in_the_persons_language() {
+        let english = crate::lang::with_spanish(false, || {
+            provider_error(
+                "fal",
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"detail":"queue full"}"#,
+            )
+        });
+        assert_eq!(english, "fal answered 500: queue full");
+        let rejected =
+            crate::lang::with_spanish(false, || provider_error("fal", reqwest::StatusCode::UNAUTHORIZED, ""));
+        assert!(rejected.starts_with("fal answered 401: "), "{rejected}");
     }
 
     /// A tiny HTTP server: answers each request with the next canned reply

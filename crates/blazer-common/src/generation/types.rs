@@ -1,3 +1,4 @@
+use crate::lang::pick;
 use serde::{Deserialize, Serialize};
 
 /// Kind of media to generate.
@@ -18,8 +19,8 @@ impl GenerationKind {
 
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Image => "Imagen",
-            Self::Video => "Vídeo",
+            Self::Image => pick("Image", "Imagen"),
+            Self::Video => pick("Video", "Vídeo"),
         }
     }
 
@@ -32,8 +33,8 @@ impl GenerationKind {
 
     pub fn format_label(&self) -> &'static str {
         match self {
-            Self::Image => "Formato",
-            Self::Video => "Duración",
+            Self::Image => pick("Format", "Formato"),
+            Self::Video => pick("Duration", "Duración"),
         }
     }
 }
@@ -87,13 +88,13 @@ impl GenerationOperation {
 
     pub fn label(&self) -> &'static str {
         match self {
-            Self::CreateImage => "Crear",
-            Self::EditImage => "Editar imagen",
-            Self::TextToVideo => "Texto a vídeo",
-            Self::ImageToVideo => "Imagen a vídeo",
-            Self::ReferenceToVideo => "Con referencias",
-            Self::EditVideo => "Editar vídeo",
-            Self::ContinueVideo => "Continuar vídeo",
+            Self::CreateImage => pick("Create", "Crear"),
+            Self::EditImage => pick("Edit image", "Editar imagen"),
+            Self::TextToVideo => pick("Text to video", "Texto a vídeo"),
+            Self::ImageToVideo => pick("Image to video", "Imagen a vídeo"),
+            Self::ReferenceToVideo => pick("With references", "Con referencias"),
+            Self::EditVideo => pick("Edit video", "Editar vídeo"),
+            Self::ContinueVideo => pick("Continue video", "Continuar vídeo"),
         }
     }
 
@@ -155,31 +156,31 @@ impl GenerationSlot {
 
     pub fn name(&self) -> &'static str {
         match self {
-            Self::Start => "Primer fotograma",
-            Self::End => "Último fotograma",
-            Self::Src => "Imagen a editar",
-            Self::RefImg => "Referencias",
-            Self::RefVid => "Vídeos de referencia",
-            Self::RefAud => "Audio de referencia",
-            Self::Lipsync => "Audio para los labios",
-            Self::Elements => "Elementos (@Element1…)",
-            Self::Continue => "Vídeo a continuar",
-            Self::Video => "Vídeo a editar",
+            Self::Start => pick("First frame", "Primer fotograma"),
+            Self::End => pick("Last frame", "Último fotograma"),
+            Self::Src => pick("Image to edit", "Imagen a editar"),
+            Self::RefImg => pick("References", "Referencias"),
+            Self::RefVid => pick("Reference videos", "Vídeos de referencia"),
+            Self::RefAud => pick("Reference audio", "Audio de referencia"),
+            Self::Lipsync => pick("Audio to lip-sync", "Audio para los labios"),
+            Self::Elements => pick("Elements (@Element1…)", "Elementos (@Element1…)"),
+            Self::Continue => pick("Video to continue", "Vídeo a continuar"),
+            Self::Video => pick("Video to edit", "Vídeo a editar"),
         }
     }
 
     pub fn what(&self) -> &'static str {
         match self {
-            Self::Start => "imagen",
-            Self::End => "imagen, opcional",
-            Self::Src => "imagen",
-            Self::RefImg => "imágenes",
-            Self::RefVid => "vídeo",
-            Self::RefAud => "audio",
-            Self::Lipsync => "audio, opcional",
-            Self::Elements => "personaje u objeto",
-            Self::Continue => "vídeo",
-            Self::Video => "vídeo",
+            Self::Start => pick("image", "imagen"),
+            Self::End => pick("image, optional", "imagen, opcional"),
+            Self::Src => pick("image", "imagen"),
+            Self::RefImg => pick("images", "imágenes"),
+            Self::RefVid => pick("video", "vídeo"),
+            Self::RefAud => pick("audio", "audio"),
+            Self::Lipsync => pick("audio, optional", "audio, opcional"),
+            Self::Elements => pick("character or object", "personaje u objeto"),
+            Self::Continue => pick("video", "vídeo"),
+            Self::Video => pick("video", "vídeo"),
         }
     }
 
@@ -241,13 +242,13 @@ impl GenerationOptionKey {
 
     pub fn name(&self) -> &'static str {
         match self {
-            Self::Duration => "Duración",
-            Self::Resolution => "Resolución",
-            Self::Format => "Formato",
-            Self::NativeAudio => "Audio nativo",
-            Self::NegativePrompt => "Prompt negativo",
-            Self::Seed => "Semilla",
-            Self::Effort => "Esfuerzo",
+            Self::Duration => pick("Duration", "Duración"),
+            Self::Resolution => pick("Resolution", "Resolución"),
+            Self::Format => pick("Format", "Formato"),
+            Self::NativeAudio => pick("Native audio", "Audio nativo"),
+            Self::NegativePrompt => pick("Negative prompt", "Prompt negativo"),
+            Self::Seed => pick("Seed", "Semilla"),
+            Self::Effort => pick("Effort", "Esfuerzo"),
         }
     }
 
@@ -334,5 +335,24 @@ mod tests {
         assert!(!GenerationProvider::OpenRouter.can_cancel());
         assert!(!GenerationProvider::Local.can_cancel());
         assert!(!GenerationProvider::Custom("acme".into()).can_cancel());
+    }
+
+    #[test]
+    fn the_labels_are_said_in_the_persons_language() {
+        assert_eq!(GenerationKind::Video.label(), "Vídeo");
+        assert_eq!(GenerationSlot::End.name(), "Último fotograma");
+        let english = crate::lang::with_spanish(false, || {
+            (
+                GenerationKind::Video.label(),
+                GenerationKind::Video.format_label(),
+                GenerationOperation::EditImage.label(),
+                GenerationSlot::End.name(),
+                GenerationOptionKey::Duration.name(),
+            )
+        });
+        assert_eq!(
+            english,
+            ("Video", "Duration", "Edit image", "Last frame", "Duration")
+        );
     }
 }

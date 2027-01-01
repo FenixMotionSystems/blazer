@@ -2,6 +2,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::lang::pick;
+use crate::tx;
+
 /// A sync folder (slug) on the server.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct SyncFolder {
@@ -98,17 +101,17 @@ pub async fn list_folders(base_url: &str, token: &str) -> Result<Vec<SyncFolder>
         .timeout(Duration::from_secs(20))
         .send()
         .await
-        .map_err(|e| format!("no se pudo conectar a {url}: {e}"))?;
+        .map_err(|e| tx!("could not connect to {url}: {e}", "no se pudo conectar a {url}: {e}"))?;
     let status = resp.status();
     let body: serde_json::Value = resp
         .json()
         .await
-        .map_err(|e| format!("respuesta no-JSON del server: {e}"))?;
+        .map_err(|e| tx!("the server gave a non-JSON answer: {e}", "respuesta no-JSON del server: {e}"))?;
     if !status.is_success() {
         let err = body
             .get("error")
             .and_then(|e| e.as_str())
-            .unwrap_or("error desconocido");
+            .unwrap_or(pick("unknown error", "error desconocido"));
         return Err(err.to_string());
     }
     let raw = serde_json::to_string(&body).map_err(|e| e.to_string())?;
@@ -129,17 +132,17 @@ pub async fn list_sessions(
         .timeout(Duration::from_secs(20))
         .send()
         .await
-        .map_err(|e| format!("no se pudo conectar a {url}: {e}"))?;
+        .map_err(|e| tx!("could not connect to {url}: {e}", "no se pudo conectar a {url}: {e}"))?;
     let status = resp.status();
     let body: serde_json::Value = resp
         .json()
         .await
-        .map_err(|e| format!("respuesta no-JSON del server: {e}"))?;
+        .map_err(|e| tx!("the server gave a non-JSON answer: {e}", "respuesta no-JSON del server: {e}"))?;
     if !status.is_success() {
         let err = body
             .get("error")
             .and_then(|e| e.as_str())
-            .unwrap_or("error desconocido");
+            .unwrap_or(pick("unknown error", "error desconocido"));
         return Err(err.to_string());
     }
     let raw = serde_json::to_string(&body).map_err(|e| e.to_string())?;
@@ -163,17 +166,17 @@ pub async fn push(
         .body(bundle)
         .send()
         .await
-        .map_err(|e| format!("no se pudo conectar a {url}: {e}"))?;
+        .map_err(|e| tx!("could not connect to {url}: {e}", "no se pudo conectar a {url}: {e}"))?;
     let status = resp.status();
     let body: serde_json::Value = resp
         .json()
         .await
-        .map_err(|e| format!("respuesta no-JSON del server: {e}"))?;
+        .map_err(|e| tx!("the server gave a non-JSON answer: {e}", "respuesta no-JSON del server: {e}"))?;
     if !status.is_success() {
         let err = body
             .get("error")
             .and_then(|e| e.as_str())
-            .unwrap_or("error desconocido");
+            .unwrap_or(pick("unknown error", "error desconocido"));
         return Err(err.to_string());
     }
     Ok(body
@@ -202,7 +205,7 @@ pub async fn pull(
         .timeout(Duration::from_secs(120))
         .send()
         .await
-        .map_err(|e| format!("no se pudo conectar a {url}: {e}"))?;
+        .map_err(|e| tx!("could not connect to {url}: {e}", "no se pudo conectar a {url}: {e}"))?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
@@ -215,7 +218,7 @@ pub async fn pull(
     resp.bytes()
         .await
         .map(|b| b.to_vec())
-        .map_err(|e| format!("error leyendo el bundle: {e}"))
+        .map_err(|e| tx!("error reading the bundle: {e}", "error leyendo el bundle: {e}"))
 }
 
 #[cfg(test)]

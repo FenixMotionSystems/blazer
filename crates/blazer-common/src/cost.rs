@@ -210,6 +210,14 @@ pub const UPPER_BOUND_REASON: &str =
 pub const APPROXIMATE_REASON: &str =
     "Estimación aproximada: no se guarda el reparto de caché, y en este modelo escribir la caché cuesta más que leer entrada nueva.";
 
+/// [`UPPER_BOUND_REASON`] in English.
+pub const UPPER_BOUND_REASON_EN: &str =
+    "Upper bound: how many tokens came from cache is not kept, and those are billed cheaper.";
+
+/// [`APPROXIMATE_REASON`] in English.
+pub const APPROXIMATE_REASON_EN: &str =
+    "Approximate: the cache split is not kept, and on this model writing the cache costs more than reading fresh input.";
+
 /// A priced turn or session.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CostEstimate {
@@ -270,8 +278,13 @@ impl CostEstimate {
     pub fn caveat(&self) -> Option<&'static str> {
         match self.precision {
             CostPrecision::Exact => None,
-            CostPrecision::UpperBound => Some(UPPER_BOUND_REASON),
-            CostPrecision::Approximate => Some(APPROXIMATE_REASON),
+            CostPrecision::UpperBound => {
+                Some(crate::lang::pick(UPPER_BOUND_REASON_EN, UPPER_BOUND_REASON))
+            }
+            CostPrecision::Approximate => Some(crate::lang::pick(
+                APPROXIMATE_REASON_EN,
+                APPROXIMATE_REASON,
+            )),
         }
     }
 
@@ -1404,5 +1417,24 @@ mod tests {
         // Round-trips without inventing nulls for the absent halves.
         let text = serde_json::to_string(&minimal).expect("serialize");
         assert!(!text.contains("cache_read"), "got {text}");
+    }
+
+    #[test]
+    fn the_caveat_is_said_in_the_persons_language() {
+        let est = SONNET.estimate(&TokenUsage::from_totals(1_000_000, 100_000));
+        assert_eq!(est.caveat(), Some(APPROXIMATE_REASON));
+        assert_eq!(
+            crate::lang::with_spanish(false, || est.caveat()),
+            Some(APPROXIMATE_REASON_EN)
+        );
+        let read_only = ModelCost {
+            cache_write: None,
+            ..SONNET
+        };
+        let bound = read_only.estimate(&TokenUsage::from_totals(1_000_000, 100_000));
+        assert_eq!(
+            crate::lang::with_spanish(false, || bound.caveat()),
+            Some(UPPER_BOUND_REASON_EN)
+        );
     }
 }
