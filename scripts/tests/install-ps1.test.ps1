@@ -176,7 +176,12 @@ function Invoke-Installer {
     $env:BLAZER_INSTALL_DIR = $InstallDir
     $env:BLAZER_VERSION = $Version
     $env:BLAZER_GITHUB_TOKEN = $Token
-    $output = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $installer 2>&1
+    # A refused install writes on stderr, and with `Stop` PowerShell 5.1 turns
+    # the first line of it into an exception that ends this test. Here stderr is
+    # only text to read, one plain string per line.
+    $ErrorActionPreference = 'Continue'
+    $output = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $installer 2>&1 |
+        ForEach-Object { "$_" }
     $code = $LASTEXITCODE
     $env:BLAZER_API_BASE = ''
     $env:BLAZER_RELEASE_BASE = ''
@@ -206,7 +211,9 @@ try {
         NotOk 'lo instalado son los bytes de la release'
     }
     if ($result.Output -match 'Installed:') { Ok 'dice dónde lo dejó' } else { NotOk 'dice dónde lo dejó' }
-    if ($result.Output -match 'not in your PATH') { Ok 'avisa de que la carpeta no está en PATH' } else { NotOk 'avisa de que la carpeta no está en PATH' }
+    # Without the spaces: a warning is cut at the width of the console, and with
+    # a long folder the cut falls inside the sentence.
+    if (($result.Output -replace '\s', '') -match 'notinyourPATH') { Ok 'avisa de que la carpeta no está en PATH' } else { NotOk 'avisa de que la carpeta no está en PATH' }
 
     # ---- running it again, over the binary that is already there ---------
 
