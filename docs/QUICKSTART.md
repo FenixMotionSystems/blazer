@@ -15,7 +15,8 @@ cargo build --release -p blazer-server
 ./target/release/blazer-server                  # → http://localhost:8080
 ```
 
-Optional terminal UI:
+Optional terminal UI (on Linux, install first
+[the libraries it builds with](install.md#building-the-terminal-ui-on-linux)):
 
 ```bash
 cargo build --release -p blazer-client          # binary: `blazer`

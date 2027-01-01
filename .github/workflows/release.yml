@@ -30,7 +30,7 @@ name: Release (draft)
 # `runs-on` no place to share it:
 #
 #     private repo            -> self-hosted
-#     public repo             -> GitHub-hosted (ubuntu-22.04, windows-2022)
+#     public repo             -> GitHub-hosted (Debian 12 on ubuntu-24.04, windows-2022)
 #
 # If it ever guesses wrong, set the repository variable
 # BLAZER_RELEASE_RUNNERS to `github` or `self-hosted` and it stops guessing.
@@ -156,19 +156,39 @@ jobs:
           - platform: linux
             asset: blazer-linux-x86_64
             binary: target/release/blazer
-            # The laptop's bwrap is Ubuntu 24.04 (glibc 2.39), so a binary built
-            # there only runs on distributions at least that new. GitHub's
-            # ubuntu-22.04 gives glibc 2.35 and is the portable one — which is
-            # why a public repository gets a better Linux binary than we do.
+            # Our own runner is Ubuntu 24.04, so a binary built there asks for
+            # glibc 2.39. On GitHub it is built inside Debian 12: its PipeWire
+            # is new enough for the screen-capture crate (Ubuntu 22.04's is
+            # not, and does not compile) and the binary only asks for 2.35, so
+            # it does run on Ubuntu 22.04.
             runs_on_self: '["self-hosted","linux-pc"]'
-            runs_on_github: '["ubuntu-22.04"]'
+            runs_on_github: '["ubuntu-24.04"]'
+            container_on_github: 'debian:12'
           - platform: windows
             asset: blazer-windows-x86_64.exe
             binary: target/release/blazer.exe
             runs_on_self: '["self-hosted","windows-pc"]'
             runs_on_github: '["windows-2022"]'
     runs-on: ${{ fromJSON((vars.BLAZER_RELEASE_RUNNERS == 'github' || (vars.BLAZER_RELEASE_RUNNERS == '' && github.event.repository.private == false)) && matrix.runs_on_github || matrix.runs_on_self) }}
+    # Empty means no container: Windows, and our own runners.
+    container: ${{ (vars.BLAZER_RELEASE_RUNNERS == 'github' || (vars.BLAZER_RELEASE_RUNNERS == '' && github.event.repository.private == false)) && matrix.container_on_github || '' }}
     steps:
+      # Before the checkout, because without git it downloads a plain copy and
+      # the binary could not say which commit it is. The same list is in
+      # docs/install.md, for whoever builds from source.
+      - name: Compiler and system libraries
+        if: matrix.platform == 'linux' && runner.environment == 'github-hosted'
+        shell: bash
+        run: |
+          set -eu
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git \
+            build-essential pkg-config libclang-dev libasound2-dev libwayland-dev \
+            libpipewire-0.3-dev libgbm-dev libegl-dev
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -186,15 +206,6 @@ jobs:
       # the whole release workflow appear in red without ever running. The shell
       # of each platform is written here instead, next to the `if` that picks it,
       # like the two packaging steps below already do.
-      # The dictation captures the microphone in the process (`cpal`, lote
-      # 143), and on Linux that needs ALSA's headers. GitHub's Ubuntu image does
-      # not carry them; the self-hosted laptop already has them, and asking apt
-      # there would be asking somebody else's machine for sudo.
-      - name: ALSA headers, for the microphone
-        if: matrix.platform == 'linux' && runner.environment == 'github-hosted'
-        shell: bash
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev
-
       - name: Build the TUI (release profile)
         if: matrix.platform == 'linux'
         shell: bash
@@ -212,7 +223,8 @@ jobs:
         shell: bash
         run: |
           set -eu
-          '${{ matrix.binary }}' --version
+          '${{ matrix.binary }}' --version | tee version.txt
+          grep -q commit version.txt || { echo '::error::the binary does not know its commit'; exit 1; }
           '${{ matrix.binary }}' report
 
       - name: The binary starts
@@ -352,6 +364,16 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
+
+      - name: The Linux binary starts on the oldest system it is for
+        if: runner.environment == 'github-hosted'
+        run: |
+          chmod +x dist/linux/blazer-linux-x86_64
+          docker run --rm -v "$PWD/dist/linux:/b:ro" ubuntu:22.04 sh -ec '
+            apt-get update -q >/dev/null
+            apt-get install -yq --no-install-recommends libasound2 libgbm1 libwayland-client0 libxcb1 >/dev/null
+            /b/blazer-linux-x86_64 --version
+            /b/blazer-linux-x86_64 report'
 
       - name: One SHA256SUMS and the notes
         env:

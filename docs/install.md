@@ -103,16 +103,32 @@ a test in `crates/blazer-client/src/update.rs`.
 
 ### About the Linux binary
 
-The Linux binary is built on GitHub's Ubuntu 22.04, so it needs glibc 2.35 or
-newer and the ALSA library (`libasound2`, which desktops already have). On an
-older distribution build from source instead:
-`cargo build --release -p blazer-client`.
+It needs glibc 2.35 or newer: Ubuntu 22.04, Debian 12 and anything later. It also
+needs four libraries that a desktop already has and a bare server may not. If
+the terminal says *error while loading shared libraries*, on Debian and Ubuntu:
 
-Building on Linux needs ALSA's development headers, because the dictation
-captures the microphone in this process (`cpal`): `apt install libasound2-dev`,
-`dnf install alsa-lib-devel` or `pacman -S alsa-lib`. Without them,
-`cargo build --no-default-features -p blazer-client` still builds a TUI with
-everything except the microphone, and its footer says the capture is missing.
+```bash
+sudo apt install libasound2 libgbm1 libwayland-client0 libxcb1
+```
+
+(In Ubuntu 24.04 and Debian 13 the first one is called `libasound2t64`.)
+
+### Building the terminal UI on Linux
+
+`cargo build --release -p blazer-client` needs the headers of the microphone and
+screen-capture libraries. On Debian 12, Ubuntu 24.04 or newer:
+
+```bash
+sudo apt install build-essential pkg-config libclang-dev libasound2-dev \
+  libwayland-dev libpipewire-0.3-dev libgbm-dev libegl-dev
+```
+
+Other distributions have the same libraries under their own names. Ubuntu 22.04
+runs the binary but cannot build it: its PipeWire is too old.
+
+Without ALSA's headers, `cargo build --no-default-features -p blazer-client`
+still builds everything except the microphone, and its footer says so. The
+server needs none of this.
 
 ### What it looks for at runtime
 
