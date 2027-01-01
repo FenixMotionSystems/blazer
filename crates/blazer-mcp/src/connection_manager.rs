@@ -33,10 +33,12 @@ pub enum McpServerStatus {
     Disconnected {
         last_error: Option<String>,
     },
+    /// Dropped; retrying on its own is scheduled for `retry_at`.
     Failed {
         error: String,
         retry_at: Instant,
     },
+    /// Down for good; nothing retries until somebody restarts it.
     Dead {
         error: String,
     },
