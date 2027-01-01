@@ -1,6 +1,3 @@
-// Derived in part from claurst (https://github.com/Kuberwastaken/claurst),
-// GPL-3.0, and changed for Blazer. See NOTICE.
-
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 

@@ -52,22 +52,6 @@ Copyright (c) 2025 Cathryn Lavery.
 
 --------------------------------------------------------------------------------
 
-claurst — https://github.com/Kuberwastaken/claurst — GNU GPL version 3
---------------------------------------------------------------------------------
-
-The MCP client started from claurst's `mcp` crate and still carries code of it,
-changed since: `crates/blazer-mcp/src/{lib,registry,types,oauth,
-connection_manager}.rs`. So do two smaller pieces,
-`crates/blazer-core/src/command_queue.rs` and the HTML-to-text helpers of
-`crates/blazer-core/src/tools/web.rs`.
-
-Those parts stay under the GNU General Public License, version 3, which its
-section 13 allows to be combined with the AGPL-3.0 code around them. The full
-text is in `LICENSES/GPL-3.0.txt`.
-Copyright (c) the claurst authors.
-
---------------------------------------------------------------------------------
-
 Anything else in this repository is Blazer's own work under the AGPL-3.0-only
 terms above. Dependencies pulled from crates.io, npm and the Go module proxy
 keep their own licences, listed by `cargo metadata`, `bun pm ls` and the

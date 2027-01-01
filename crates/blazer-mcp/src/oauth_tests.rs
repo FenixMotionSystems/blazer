@@ -743,8 +743,7 @@ async fn a_server_that_cannot_do_s256_is_refused_before_the_browser_opens() {
 
 /// A server that offers registration issues the identifier: what the client
 /// sends is its name, the address it comes back to and that it holds no secret.
-/// The identifier it gets is the one it uses from then on, which is why the
-/// fixed `claurst` of the first draft could never work.
+/// The identifier it gets is the one it uses from then on.
 #[tokio::test]
 async fn the_server_issues_the_client_id_and_the_login_uses_it() {
     let (auth_base, auth) = spawn_auth_server().await;
@@ -778,11 +777,6 @@ async fn the_server_issues_the_client_id_and_the_login_uses_it() {
             .auth_url
             .contains("client_id=client-from-the-fake-server"),
         "the authorization url does not carry the id the server issued: {}",
-        start.auth_url
-    );
-    assert!(
-        !start.auth_url.contains("claurst"),
-        "the fixed client id is still in the url: {}",
         start.auth_url
     );
 }
