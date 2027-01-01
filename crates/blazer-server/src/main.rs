@@ -587,6 +587,10 @@ struct RemoteToolExecuteRequest {
     /// pass on, fetch-to-file into the run's pages/ with evidence numbering).
     #[serde(default)]
     research_run: Option<String>,
+    /// The caller runs on another machine and cannot open what a tool saves
+    /// here: send it along (`blazer_core::tools::carried_files`).
+    #[serde(default)]
+    send_files: bool,
 }
 
 #[derive(serde::Serialize)]

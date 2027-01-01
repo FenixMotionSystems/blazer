@@ -1524,10 +1524,44 @@ async fn mcp_call_to_a_connector_of_ours(
     }
 }
 
+/// What a call answers, and the files it left when the caller asked for them.
+#[derive(serde::Serialize)]
+struct AnswerWithFiles {
+    #[serde(flatten)]
+    answer: RemoteToolExecuteResponse,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    files: Vec<blazer_core::tools::carried_files::CarriedFile>,
+}
+
 pub(crate) async fn remote_tool_execute_handler(
     State(state): State<Arc<AppState>>,
     Json(request): Json<RemoteToolExecuteRequest>,
 ) -> impl IntoResponse {
+    // A folder of this call's own, so what comes back is what this call saved
+    // and nothing of anybody else's.
+    let folder = (request.send_files && request.session_id.is_none()).then(|| {
+        blazer_common::machine_guard::scratch_dir("tmp")
+            .join("carried")
+            .join(uuid::Uuid::new_v4().to_string())
+    });
+    let (status, axum::Json(answer)) =
+        remote_tool_execute(state, request, folder.as_deref()).await;
+    let files = match folder {
+        Some(folder) if folder.is_dir() => tokio::task::spawn_blocking(move || {
+            blazer_core::tools::carried_files::take_from(&folder)
+        })
+        .await
+        .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    (status, axum::Json(AnswerWithFiles { answer, files }))
+}
+
+async fn remote_tool_execute(
+    state: Arc<AppState>,
+    request: RemoteToolExecuteRequest,
+    folder: Option<&std::path::Path>,
+) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
     let Some(tool_type) = ToolType::from_name(&request.tool_name) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -1698,6 +1732,8 @@ pub(crate) async fn remote_tool_execute_handler(
         if let Some(session_id) = &request.session_id {
             let root = crate::sessions_dir_for_surface(&state.config, Some(ClientSurface::Web));
             executor.set_web_fetch_dir(Some(crate::research::web_cache_dir(&root, session_id)));
+        } else if let Some(folder) = folder {
+            executor.set_web_fetch_dir(Some(folder.to_path_buf()));
         }
     }
 
@@ -2449,6 +2485,7 @@ done
                 project: None,
                 session_id: None,
                 research_run: None,
+                send_files: false,
             }),
         )
         .await

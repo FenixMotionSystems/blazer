@@ -3910,6 +3910,7 @@ mod tests {
             project: None,
             session_id: Some(session.to_string()),
             research_run: None,
+            send_files: false,
         };
         use axum::response::IntoResponse;
         let response = crate::ocr_handlers::remote_tool_execute_handler(

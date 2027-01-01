@@ -1004,7 +1004,7 @@ mod tests {
         let muse = proposal.resolve(&tiers(), &catalog()).unwrap();
         let warnings = proposal.warnings(&muse);
         assert!(
-            warnings.iter().any(|w| w.contains("high")),
+            warnings.iter().any(|w| w.contains("se ignora")),
             "the warning names the setting nobody will use: {warnings:?}"
         );
     }

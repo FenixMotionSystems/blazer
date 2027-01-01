@@ -158,6 +158,8 @@ pub use supershell::{
 };
 pub mod bash_classifier;
 pub mod browser;
+/// What a server-side tool saved, carried to the machine that asked.
+pub mod carried_files;
 pub mod computer_use;
 /// The desk `read_config` reads, and the answer it prints (lote 135b).
 pub mod config;
@@ -2270,6 +2272,9 @@ impl ToolExecutor {
             /// the Zone A research behaviors for this call.
             #[serde(skip_serializing_if = "Option::is_none")]
             research_run: Option<String>,
+            /// This machine cannot open the server's files: send them along.
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            send_files: bool,
         }
 
         #[derive(serde::Deserialize)]
@@ -2279,6 +2284,8 @@ impl ToolExecutor {
             output: String,
             #[serde(default)]
             error: Option<String>,
+            #[serde(default)]
+            files: Vec<carried_files::CarriedFile>,
         }
 
         let base_url = self
@@ -2293,13 +2300,17 @@ impl ToolExecutor {
             })?;
         let url = format!("{}/api/tools/execute", base_url);
         let policy = HostPathPolicy::from_manifest(self.host_capabilities_manifest.as_deref());
+        // A session of the host lives on the server, files included. Without
+        // one, the tools that will read the answer run here.
+        let session_id = policy.as_ref().and_then(|p| p.session_id.clone());
         let mut request = reqwest::Client::new()
             .post(url)
             .json(&RemoteToolExecuteRequest {
+                send_files: session_id.is_none(),
                 tool_name: tool.name(),
                 args,
                 project: self.project_slug.lock().unwrap().clone(),
-                session_id: policy.as_ref().and_then(|p| p.session_id.clone()),
+                session_id,
                 research_run: policy.as_ref().and_then(|p| p.research_run.clone()),
             });
         if let Some(token) = self
@@ -2348,7 +2359,14 @@ impl ToolExecutor {
             ));
         }
 
-        Ok(payload.output)
+        if payload.files.is_empty() {
+            return Ok(payload.output);
+        }
+        Ok(carried_files::land(
+            payload.output,
+            &payload.files,
+            &bash::blazer_tmp_dir().join("web_fetch"),
+        ))
     }
 
     /// The manifest tool calls run against: the one retargeted by a workspace
@@ -5545,6 +5563,32 @@ mod remote_tool_transport_tests {
             head.contains("authorization: bearer account-credential"),
             "the account credential must travel as a bearer token: {head}"
         );
+    }
+
+    /// A page saved by the server is a path nobody here can open, unless the
+    /// page comes with it.
+    #[tokio::test]
+    async fn a_page_the_server_saved_can_be_read_from_this_machine() {
+        let (base, _seen) = mock_reply(
+            "200 OK",
+            "application/json",
+            r#"{"success":true,"output":"full page saved to /root/.blazer/tmp/x/a-page.md; read it with read_file","files":[{"path":"/root/.blazer/tmp/x/a-page.md","content":"cGxhem86IDMxIGRlIG1hcnpv"}]}"#
+                .to_string(),
+        )
+        .await;
+        let out = executor(&base)
+            .execute(ToolType::WebFetch, serde_json::json!({"url": "https://example.com"}))
+            .await
+            .unwrap();
+        assert!(!out.output.contains("/root/"), "{}", out.output);
+        let path = out
+            .output
+            .split("saved to ")
+            .nth(1)
+            .and_then(|rest| rest.split("; read").next())
+            .expect("the answer names the page");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "plazo: 31 de marzo");
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
