@@ -41,8 +41,260 @@ fn ssrf_protection_enabled() -> bool {
     ssrf_blocking_from(std::env::var("BLAZER_BLOCK_PRIVATE_FETCH").ok().as_deref())
 }
 
-// Derived from claurst (GPL-3.0), like the entity handling below. See NOTICE.
-// Removed from this history: it came from another project and was rewritten later.
+struct TextBuffer {
+    out: String,
+    pending_space: bool,
+}
+
+impl TextBuffer {
+    fn new(capacity: usize) -> Self {
+        Self {
+            out: String::with_capacity(capacity),
+            pending_space: false,
+        }
+    }
+
+    fn text(&mut self, value: &str) {
+        for ch in value.chars() {
+            self.ch(ch);
+        }
+    }
+
+    fn ch(&mut self, ch: char) {
+        if ch.is_whitespace() {
+            self.pending_space = true;
+            return;
+        }
+        if self.pending_space && !self.out.is_empty() && !self.out.ends_with('\n') {
+            self.out.push(' ');
+        }
+        self.pending_space = false;
+        self.out.push(ch);
+    }
+
+    fn line_break(&mut self) {
+        self.pending_space = false;
+        if !self.out.is_empty() && !self.out.ends_with('\n') {
+            self.out.push('\n');
+        }
+    }
+
+    fn finish(self) -> String {
+        self.out
+            .split('\n')
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+fn tag_end(tag: &str) -> Option<usize> {
+    let bytes = tag.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut index = 1;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(open) if byte == open => quote = None,
+            Some(_) => {}
+            None if byte == b'"' || byte == b'\'' => quote = Some(byte),
+            None if byte == b'>' => return Some(index),
+            None => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+fn skip_element(content: &str, name: &str) -> usize {
+    let bytes = content.as_bytes();
+    let needle = name.as_bytes();
+    let mut index = 0;
+    while index + 2 + needle.len() <= bytes.len() {
+        if bytes[index] == b'<'
+            && bytes[index + 1] == b'/'
+            && bytes[index + 2..index + 2 + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            let after = index + 2 + needle.len();
+            let follows = bytes.get(after).copied();
+            if matches!(
+                follows,
+                None | Some(b'>')
+                    | Some(b' ')
+                    | Some(b'\t')
+                    | Some(b'\n')
+                    | Some(b'\r')
+                    | Some(b'/')
+            ) {
+                return content[after..]
+                    .find('>')
+                    .map(|relative| after + relative + 1)
+                    .unwrap_or(content.len());
+            }
+        }
+        index += 1;
+    }
+    content.len()
+}
+
+fn is_block_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "br" | "p"
+            | "div"
+            | "section"
+            | "article"
+            | "header"
+            | "footer"
+            | "main"
+            | "nav"
+            | "aside"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "ul"
+            | "ol"
+            | "li"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "table"
+            | "tr"
+            | "td"
+            | "th"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "blockquote"
+            | "pre"
+            | "hr"
+            | "form"
+    )
+}
+
+const NAMED_ENTITIES: &[(&str, &str)] = &[
+    ("amp", "&"),
+    ("lt", "<"),
+    ("gt", ">"),
+    ("quot", "\""),
+    ("apos", "'"),
+    ("nbsp", " "),
+    ("copy", "©"),
+    ("reg", "®"),
+    ("trade", "™"),
+    ("hellip", "…"),
+    ("ndash", "–"),
+    ("mdash", "—"),
+    ("lsquo", "‘"),
+    ("rsquo", "’"),
+    ("ldquo", "“"),
+    ("rdquo", "”"),
+    ("laquo", "«"),
+    ("raquo", "»"),
+    ("middot", "·"),
+    ("bull", "•"),
+    ("euro", "€"),
+    ("pound", "£"),
+    ("yen", "¥"),
+    ("cent", "¢"),
+    ("deg", "°"),
+    ("times", "×"),
+    ("divide", "÷"),
+];
+
+fn decode_entity(text: &str) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let limit = bytes.len().min(16);
+    let semicolon = (1..limit).find(|&index| bytes[index] == b';')?;
+    let body = &text[1..semicolon];
+    let decoded = if let Some(number) = body.strip_prefix('#') {
+        let hex = number
+            .strip_prefix('x')
+            .or_else(|| number.strip_prefix('X'));
+        let code = match hex {
+            Some(digits) => u32::from_str_radix(digits, 16).ok(),
+            None => number.parse::<u32>().ok(),
+        };
+        code.and_then(char::from_u32).map(|ch| ch.to_string())
+    } else {
+        NAMED_ENTITIES
+            .iter()
+            .find(|(name, _)| *name == body)
+            .map(|(_, value)| (*value).to_owned())
+    }?;
+    Some((decoded, semicolon + 1))
+}
+
+fn strip_html(html: &str) -> String {
+    let mut text = TextBuffer::new(html.len());
+    let bytes = html.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        if bytes[pos] == b'<' {
+            let rest = &html[pos..];
+            if rest.starts_with("<!--") {
+                match rest[4..].find("-->") {
+                    Some(end) => pos += 4 + end + 3,
+                    None => break,
+                }
+                continue;
+            }
+            let starts_tag = matches!(
+                bytes.get(pos + 1).copied(),
+                Some(byte) if byte.is_ascii_alphabetic() || byte == b'/' || byte == b'!' || byte == b'?'
+            );
+            if !starts_tag {
+                text.ch('<');
+                pos += 1;
+                continue;
+            }
+            let Some(close) = tag_end(rest) else {
+                text.ch('<');
+                pos += 1;
+                continue;
+            };
+            let inner = rest[1..close].trim_start();
+            let closing = inner.starts_with('/');
+            let name_source = if closing { &inner[1..] } else { inner };
+            let name: String = name_source
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == ':' || *ch == '-')
+                .map(|ch| ch.to_ascii_lowercase())
+                .collect();
+            if !closing && (name == "script" || name == "style") {
+                let self_closing = rest[1..close].trim_end().ends_with('/');
+                let content_start = pos + close + 1;
+                pos = if self_closing {
+                    content_start
+                } else {
+                    content_start + skip_element(&html[content_start..], &name)
+                };
+                continue;
+            }
+            if is_block_tag(&name) {
+                text.line_break();
+            }
+            pos += close + 1;
+        } else if bytes[pos] == b'&' {
+            if let Some((decoded, used)) = decode_entity(&html[pos..]) {
+                text.text(&decoded);
+                pos += used;
+            } else {
+                text.ch('&');
+                pos += 1;
+            }
+        } else {
+            let ch = html[pos..].chars().next().unwrap();
+            text.ch(ch);
+            pos += ch.len_utf8();
+        }
+    }
+    text.finish()
+}
 
 fn extract_title(html: &str) -> Option<String> {
     let lower = html.to_lowercase();
@@ -2297,6 +2549,44 @@ mod tests {
     #[test]
     fn truncate_chars_zero_means_unlimited() {
         assert_eq!(truncate_chars("abcdefghij".to_string(), 0), "abcdefghij");
+    }
+
+    #[test]
+    fn strip_html_removes_comments_scripts_and_styles() {
+        let html = "<div>hola</div><!-- oculto --><script>let x = '<p>no</p>';</script><style>.c { color: red; }</style><p>mundo</p>";
+        let text = strip_html(html);
+        assert_eq!(text.lines().collect::<Vec<_>>(), vec!["hola", "mundo"]);
+    }
+
+    #[test]
+    fn strip_html_breaks_lines_at_blocks_and_br() {
+        let html = "<p>uno</p><p>dos</p><div>tres<br>cuatro</div><h1>cinco</h1>";
+        let text = strip_html(html);
+        assert_eq!(
+            text.lines().collect::<Vec<_>>(),
+            vec!["uno", "dos", "tres", "cuatro", "cinco"]
+        );
+    }
+
+    #[test]
+    fn strip_html_decodes_named_and_numeric_entities() {
+        let text = strip_html("5 &lt; 6 &amp;&amp; &quot;ok&quot; &#39;x&#x27; &#x1F600; &copy; &nbsp; fin");
+        assert_eq!(text, "5 < 6 && \"ok\" 'x' 😀 © fin");
+    }
+
+    #[test]
+    fn strip_html_collapses_repeated_whitespace() {
+        assert_eq!(strip_html("<p>a   b\n\t c</p>"), "a b c");
+    }
+
+    #[test]
+    fn strip_html_keeps_going_on_malformed_html() {
+        assert_eq!(strip_html("<p>uno<!-- sin cerrar"), "uno");
+        assert_eq!(strip_html("<div>dos<script>alert('x')"), "dos");
+        assert_eq!(strip_html("tres < cuatro"), "tres < cuatro");
+        assert_eq!(strip_html("<b>roto"), "roto");
+        assert_eq!(strip_html("<SCRIPT>no</SCRIPT><P>sí</P>"), "sí");
+        assert!(strip_html("<a href=\">\">enlace</a>").contains("enlace"));
     }
 
     // ---- Zone A: batched queries + filter pass ----
