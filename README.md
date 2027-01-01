@@ -59,11 +59,14 @@ The terminal UI ships as a prebuilt binary, checksum verified, no `sudo`:
 curl -fsSL https://raw.githubusercontent.com/FenixMotionSystems/blazer/main/install.sh | sh
 ```
 
+On Windows, in PowerShell:
+
 ```powershell
-powershell -ExecutionPolicy Bypass -File install.ps1
+irm https://raw.githubusercontent.com/FenixMotionSystems/blazer/main/install.ps1 | iex
 ```
 
-`blazer update` keeps it current, and uninstalling is deleting one file.
+`blazer update` keeps it current, and uninstalling is deleting one file
+(on Windows, a folder and its `PATH` entry).
 Installing, updating, uninstalling and the Docker server are all in
 **[docs/install.md](docs/install.md)**. This is an early version: the installer
 takes the newest beta while there is no finished one, and says so when there is

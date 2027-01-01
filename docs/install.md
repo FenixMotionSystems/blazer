@@ -58,15 +58,23 @@ no Mac runner. Until there is, build from source on a Mac.
 
 ### Windows
 
-From a clone, in PowerShell:
+In PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/FenixMotionSystems/blazer/main/install.ps1 | iex
+```
+
+Or from a clone:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-Same steps as the shell script, with one difference: it installs
-`blazer.exe` in `%LOCALAPPDATA%\Programs\Blazer` and checks the **user** and
-**machine** `PATH` before complaining. It never asks for administrator rights.
+Same steps as the shell script, with two differences: it installs `blazer.exe`
+in `%LOCALAPPDATA%\Programs\Blazer`, and it adds that folder to your **user**
+`PATH` if it is not there, so `blazer` works as soon as it ends. Set
+`BLAZER_NO_MODIFY_PATH=1` first if you would rather do that part yourself. It
+never asks for administrator rights.
 
 ### Options
 
@@ -77,6 +85,7 @@ Both scripts read the same environment variables. Nothing here is required.
 | `BLAZER_VERSION` | the latest release | tag to install, e.g. `v0.1.0` |
 | `BLAZER_REPO` | `FenixMotionSystems/blazer` | where the releases live (a fork or a mirror). `blazer update` reads this same name |
 | `BLAZER_INSTALL_DIR` | `~/.local/bin` (`%LOCALAPPDATA%\Programs\Blazer` on Windows) | where the binary goes |
+| `BLAZER_NO_MODIFY_PATH` | unset | Windows only: with any value, the script leaves `PATH` alone and only warns |
 | `BLAZER_API_BASE` | `https://api.github.com` | release metadata; only for mirrors and the tests |
 | `BLAZER_RELEASE_BASE` | `https://github.com/<repo>/releases/download` | where the assets are; only for mirrors and the tests |
 | `BLAZER_GITHUB_TOKEN` | unset | a GitHub token, only for a private repository: without one GitHub answers 404 and the script cannot tell that from "no release yet" |
@@ -199,7 +208,9 @@ rm ~/.local/bin/blazer
 Remove-Item "$env:LOCALAPPDATA\Programs\Blazer" -Recurse
 ```
 
-Nothing else is installed: no service, no registry entry, no shell hook.
+On Windows, take that folder out of your `PATH` too: *Edit environment variables
+for your account*, in the Start menu. Nothing else is installed: no service, no
+shell hook.
 
 What is **left behind**, on purpose, because it is your work and not the
 program:
@@ -280,5 +291,5 @@ full production setup: volumes, provider configuration, secrets and backup.
 | a 404 from the releases API (`I could not read the releases…` in `install.sh`, `todavía no tiene releases publicadas` in `blazer update`) | nothing is published: the release is still a draft |
 | `sha256 mismatch … Nothing was installed` | the download is not the published file. Try again; do not force it |
 | `the release vX has no blazer-<os>-<arch>` | that platform was not built for that release (macOS today) |
-| `blazer: command not found` after installing | the install folder is not in `PATH`; the script printed the line to add |
+| `blazer: command not found` after installing | the install folder is not in `PATH`; on Linux the script printed the line to add, on Windows open a new terminal |
 | `failed to run custom build command` on an old distribution | glibc too old for the prebuilt binary; build from source |

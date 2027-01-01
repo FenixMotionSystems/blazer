@@ -7,16 +7,16 @@ so nobody goes looking for a `bwrap` package that cannot help.
 
 ## Install
 
-From a clone, in PowerShell:
+In PowerShell:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File install.ps1
+irm https://raw.githubusercontent.com/FenixMotionSystems/blazer/main/install.ps1 | iex
 ```
 
-It installs `blazer.exe` in `%LOCALAPPDATA%\Programs\Blazer`, checks the **user**
-and **machine** `PATH` before complaining, and never asks for administrator
+It installs `blazer.exe` in `%LOCALAPPDATA%\Programs\Blazer`, adds that folder to
+your **user** `PATH` if it is not there, and never asks for administrator
 rights. The variables it reads (`BLAZER_VERSION`, `BLAZER_INSTALL_DIR`,
-`BLAZER_REPO`, `BLAZER_API_BASE`, `BLAZER_RELEASE_BASE`, `BLAZER_GITHUB_TOKEN`)
+`BLAZER_NO_MODIFY_PATH`, `BLAZER_REPO`, `BLAZER_API_BASE`, `BLAZER_RELEASE_BASE`, `BLAZER_GITHUB_TOKEN`)
 are the ones in [`install.md`](install.md#options); every other variable Blazer
 reads is in [`environment.md`](environment.md).
 

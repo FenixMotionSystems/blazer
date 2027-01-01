@@ -212,6 +212,7 @@ These point a request somewhere else. A normal install leaves every one unset.
 |---|---|---|---|
 | `BLAZER_VERSION` | the latest published release | the tag `install.sh` / `install.ps1` installs | `install.sh`, `install.ps1` |
 | `BLAZER_INSTALL_DIR` | `~/.local/bin`, `%LOCALAPPDATA%\Programs\Blazer` on Windows | where the scripts put the binary | `install.sh`, `install.ps1` |
+| `BLAZER_NO_MODIFY_PATH` | unset | with any value, `install.ps1` does not add its folder to the user's `PATH` | `install.ps1` |
 | `BLAZER_REPO` | `FenixMotionSystems/blazer` | the repository the releases are read from: the installers and `blazer update` alike | `install.sh`, `install.ps1`, `blazer-client/src/update.rs` |
 | `BLAZER_API_BASE` | `https://api.github.com` | the release metadata base, for a mirror | `install.sh`, `install.ps1` |
 | `BLAZER_RELEASE_BASE` | `https://github.com/<repo>/releases/download` | the asset base, for a mirror | `install.sh`, `install.ps1` |

@@ -5,8 +5,12 @@ Exercises install.ps1 against a fake release server on localhost.
 Nothing here touches GitHub or the real network: the metadata, the binary and
 its SHA256SUMS are files this script writes into a temporary folder, and a
 HttpListener (in a runspace of this same process) serves them exactly where
-install.ps1 expects them. The cases that matter are the happy path and the
-three ways an install must be refused (wrong hash, no hash, no binary).
+install.ps1 expects them. The cases that matter are the happy path, the three
+ways an install must be refused (wrong hash, no hash, no binary), and the same
+script piped into `iex`, which is how almost everybody will run it.
+
+One case writes the user's PATH, because that is what it checks. The value that
+was there is put back at the end, whatever happens.
 
 Windows only, because install.ps1 installs a Windows binary. Anywhere else it
 says SKIP and exits 0.
@@ -111,6 +115,8 @@ $serve = {
                 if (Test-Path -LiteralPath $file) {
                     $data = [IO.File]::ReadAllBytes($file)
                     $response.ContentType = 'application/octet-stream'
+                    # What raw.githubusercontent.com answers for a script.
+                    if ($name -like '*.ps1') { $response.ContentType = 'text/plain; charset=utf-8' }
                     $response.ContentLength64 = $data.Length
                     $response.OutputStream.Write($data, 0, $data.Length)
                 } else {
@@ -176,6 +182,7 @@ function Invoke-Installer {
     $env:BLAZER_INSTALL_DIR = $InstallDir
     $env:BLAZER_VERSION = $Version
     $env:BLAZER_GITHUB_TOKEN = $Token
+    $env:BLAZER_NO_MODIFY_PATH = '1'
     # A refused install writes on stderr, and with `Stop` PowerShell 5.1 turns
     # the first line of it into an exception that ends this test. Here stderr is
     # only text to read, one plain string per line.
@@ -188,7 +195,48 @@ function Invoke-Installer {
     $env:BLAZER_INSTALL_DIR = ''
     $env:BLAZER_VERSION = ''
     $env:BLAZER_GITHUB_TOKEN = ''
+    $env:BLAZER_NO_MODIFY_PATH = ''
     return @{ Code = $code; Output = (($output | Out-String)) }
+}
+
+# The one-line install, in a session of its own. `$After` runs in that same
+# session once the installer is done: if the installer closed it, nothing of
+# `$After` is ever printed.
+function Invoke-OneLiner {
+    param([string]$InstallDir, [string]$After, [switch]$Catch)
+    $env:BLAZER_API_BASE = "http://localhost:$script:port"
+    $env:BLAZER_RELEASE_BASE = "http://localhost:$script:port/download"
+    $env:BLAZER_INSTALL_DIR = $InstallDir
+    $line = "irm http://localhost:$script:port/download/main/install.ps1 | iex"
+    if ($Catch) { $line = "try { $line } catch { Write-Output `$_.Exception.Message }" }
+    $ErrorActionPreference = 'Continue'
+    $output = & powershell -NoProfile -NonInteractive -Command "$line; $After" 2>&1 |
+        ForEach-Object { "$_" }
+    $code = $LASTEXITCODE
+    $env:BLAZER_API_BASE = ''
+    $env:BLAZER_RELEASE_BASE = ''
+    $env:BLAZER_INSTALL_DIR = ''
+    return @{ Code = $code; Output = (($output | Out-String)) }
+}
+
+function Get-RawUserPath {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+    try {
+        if ($key.GetValueNames() -notcontains 'Path') { return $null }
+        return @{
+            Value = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            Kind  = $key.GetValueKind('Path')
+        }
+    } finally { $key.Close() }
+}
+
+function Set-RawUserPath {
+    param($Saved)
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+    try {
+        if ($null -eq $Saved) { $key.DeleteValue('Path', $false) }
+        else { $key.SetValue('Path', $Saved.Value, $Saved.Kind) }
+    } finally { $key.Close() }
 }
 
 try {
@@ -324,6 +372,62 @@ try {
         NotOk "sin versión terminada instala la beta: $($result.Output)"
     }
     Stop-FakeServer
+
+    # ---- irm ... | iex ----------------------------------------------------
+
+    Copy-Item -LiteralPath $installer -Destination (Join-Path $release 'install.ps1')
+    Copy-Item -LiteralPath $installer -Destination (Join-Path $wrong 'install.ps1')
+    $oneLine = Join-Path $work 'one line'
+    $savedPath = Get-RawUserPath
+    try {
+        # An entry with a variable in it: it has to survive as a variable.
+        Set-RawUserPath @{ Value = '%USERPROFILE%\blazer-test-bin;'; Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString }
+
+        Start-FakeServer -Root $release
+        $after = "Write-Output ('FOUND=' + (Get-Command blazer).Source); Write-Output ('PREF=' + `$ErrorActionPreference)"
+        $result = Invoke-OneLiner -InstallDir $oneLine -After $after
+        if ($result.Code -eq 0) { Ok 'irm | iex instala y sale con 0' } else { NotOk "irm | iex (salió $($result.Code)): $($result.Output)" }
+        if ($result.Output -match 'FOUND=.*one line\\blazer\.exe') {
+            Ok 'la ventana sigue abierta y ya encuentra blazer'
+        } else {
+            NotOk "la ventana sigue abierta y ya encuentra blazer: $($result.Output)"
+        }
+        if ($result.Output -match 'PREF=Continue') { Ok 'no deja sus preferencias en la sesión' } else { NotOk "no deja sus preferencias en la sesión: $($result.Output)" }
+
+        $path = Get-RawUserPath
+        if ($path.Value -eq "%USERPROFILE%\blazer-test-bin;$oneLine" -and $path.Kind -eq 'ExpandString') {
+            Ok 'añade la carpeta al PATH sin tocar lo que ya había'
+        } else {
+            NotOk "añade la carpeta al PATH sin tocar lo que ya había: $($path.Kind) $($path.Value)"
+        }
+
+        $result = Invoke-OneLiner -InstallDir $oneLine -After "Write-Output 'ALIVE'"
+        if ($result.Output -match 'ALIVE' -and (Get-RawUserPath).Value -eq $path.Value) {
+            Ok 'repetirla no duplica la carpeta en el PATH'
+        } else {
+            NotOk "repetirla no duplica la carpeta en el PATH: $($result.Output) $((Get-RawUserPath).Value)"
+        }
+        Stop-FakeServer
+
+        Start-FakeServer -Root $wrong
+        $badLine = Join-Path $work 'bad-line'
+        $result = Invoke-OneLiner -InstallDir $badLine -After "Write-Output 'ALIVE'" -Catch
+        if ($result.Output -match 'sha256 mismatch' -and $result.Output -match 'ALIVE') {
+            Ok 'si falla, lo dice y no cierra la ventana'
+        } else {
+            NotOk "si falla, lo dice y no cierra la ventana: $($result.Output)"
+        }
+        $result = Invoke-OneLiner -InstallDir $badLine -After "Write-Output 'NEXT'"
+        if ($result.Code -ne 0) { Ok 'y en un guion acaba con error' } else { NotOk 'y en un guion acaba con error' }
+        if (-not (Test-Path -LiteralPath $badLine) -and (Get-RawUserPath).Value -eq $path.Value) {
+            Ok 'una instalación fallida no toca ni el disco ni el PATH'
+        } else {
+            NotOk 'una instalación fallida no toca ni el disco ni el PATH'
+        }
+        Stop-FakeServer
+    } finally {
+        Set-RawUserPath $savedPath
+    }
 } finally {
     Stop-FakeServer
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
