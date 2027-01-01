@@ -1,10 +1,9 @@
 //! A per-session queue of commands and messages with priorities and arrival order.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CommandPriority {
     /// Stops the current turn before anything else is read.
     Interrupt = 3,
@@ -14,21 +13,6 @@ pub enum CommandPriority {
     Normal = 1,
     /// Background work.
     Low = 0,
-}
-
-impl PartialOrd for CommandPriority {
-    // The numeric value is the rank: Interrupt is highest.
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        let rank = |priority: CommandPriority| priority as u8;
-        Some(rank(*self).cmp(&rank(*other)))
-    }
-}
-
-impl Ord for CommandPriority {
-    fn cmp(&self, other: &Self) -> Ordering {
-        let rank = |priority: CommandPriority| priority as u8;
-        rank(*self).cmp(&rank(*other))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,7 +63,7 @@ fn is_user_message(command: &QueuedCommand) -> bool {
 /// inside each priority and nothing has to carry a sequence number.
 #[derive(Debug, Clone)]
 pub struct CommandQueue {
-    lanes: Arc<Mutex<BTreeMap<u8, VecDeque<QueuedCommand>>>>,
+    lanes: Arc<Mutex<BTreeMap<CommandPriority, VecDeque<QueuedCommand>>>>,
 }
 
 impl CommandQueue {
@@ -89,13 +73,13 @@ impl CommandQueue {
         }
     }
 
-    fn lanes(&self) -> MutexGuard<'_, BTreeMap<u8, VecDeque<QueuedCommand>>> {
+    fn lanes(&self) -> MutexGuard<'_, BTreeMap<CommandPriority, VecDeque<QueuedCommand>>> {
         self.lanes.lock().expect("command queue poisoned")
     }
 
     pub fn push(&self, command: QueuedCommand, priority: CommandPriority) {
         self.lanes()
-            .entry(priority as u8)
+            .entry(priority)
             .or_default()
             .push_back(command);
     }
