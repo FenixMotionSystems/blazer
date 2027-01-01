@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
+use blazer_common::tx;
 use serde_json::{json, Value};
 
 use crate::agents_proto::{Request, Response, SendDelivery, TraceRecord};
@@ -124,7 +125,7 @@ where
                 let _ = outbox.send(json!({
                     "jsonrpc": "2.0",
                     "id": Value::Null,
-                    "error": {"code": -32700, "message": format!("JSON inválido: {error}")}
+                    "error": {"code": -32700, "message": tx!("invalid JSON: {error}", "JSON inválido: {error}")}
                 }));
                 continue;
             }
@@ -320,7 +321,7 @@ pub async fn handle_message_with(
             }
         }
         "resources/list" | "prompts/list" => Ok(json!({"resources": [], "prompts": []})),
-        other => Err(format!("método MCP desconocido: {other}")),
+        other => Err(tx!("unknown MCP method: {other}", "método MCP desconocido: {other}")),
     };
     Some(match result {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
@@ -343,7 +344,7 @@ async fn call_tool(
     let name = params
         .get("name")
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("tools/call necesita `name`"))?;
+        .ok_or_else(|| anyhow::anyhow!("{}", tx!("tools/call needs `name`", "tools/call necesita `name`")))?;
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
     match name {
         "agent_start" => {
@@ -412,7 +413,7 @@ async fn call_tool(
                     Ok(answer.to_string())
                 }
                 Response::Error { message, .. } => Err(anyhow::anyhow!(message)),
-                other => Err(anyhow::anyhow!("respuesta inesperada: {other:?}")),
+                other => Err(anyhow::anyhow!("{}", tx!("unexpected answer: {other:?}", "respuesta inesperada: {other:?}"))),
             }
         }
         "agent_models" => {
@@ -436,7 +437,7 @@ async fn call_tool(
                 spend_today_unpriced,
             )),
             Response::Error { message, .. } => Err(anyhow::anyhow!(message)),
-            other => Err(anyhow::anyhow!("respuesta inesperada: {other:?}")),
+            other => Err(anyhow::anyhow!("{}", tx!("unexpected answer: {other:?}", "respuesta inesperada: {other:?}"))),
         },
         "agent_read" => {
             let name = required(&args, "name")?;
@@ -459,7 +460,7 @@ async fn call_tool(
                     .to_string())
                 }
                 Response::Error { message, .. } => Err(anyhow::anyhow!(message)),
-                other => Err(anyhow::anyhow!("respuesta inesperada: {other:?}")),
+                other => Err(anyhow::anyhow!("{}", tx!("unexpected answer: {other:?}", "respuesta inesperada: {other:?}"))),
             }
         }
         "agent_wait" => {
@@ -524,7 +525,7 @@ async fn call_tool(
                     Ok(timed_out_answer(waiting_for(paths, &waited).await).to_string())
                 }
                 Response::Error { message, .. } => Err(anyhow::anyhow!(message)),
-                other => Err(anyhow::anyhow!("respuesta inesperada: {other:?}")),
+                other => Err(anyhow::anyhow!("{}", tx!("unexpected answer: {other:?}", "respuesta inesperada: {other:?}"))),
             }
         }
         "agent_reply" => {
@@ -547,7 +548,7 @@ async fn call_tool(
             match host::request(paths, &request).await? {
                 Response::Sent { delivery } => Ok(sent_answer(delivery)),
                 Response::Error { message, .. } => Err(anyhow::anyhow!(message)),
-                other => Err(anyhow::anyhow!("respuesta inesperada: {other:?}")),
+                other => Err(anyhow::anyhow!("{}", tx!("unexpected answer: {other:?}", "respuesta inesperada: {other:?}"))),
             }
         }
         "agent_stop" => {
@@ -564,10 +565,10 @@ async fn call_tool(
             match host::request(paths, &request).await? {
                 Response::Renamed { name } => Ok(json!({ "name": name }).to_string()),
                 Response::Error { message, .. } => Err(anyhow::anyhow!(message)),
-                other => Err(anyhow::anyhow!("respuesta inesperada: {other:?}")),
+                other => Err(anyhow::anyhow!("{}", tx!("unexpected answer: {other:?}", "respuesta inesperada: {other:?}"))),
             }
         }
-        other => Err(anyhow::anyhow!("herramienta desconocida: {other}")),
+        other => Err(anyhow::anyhow!("{}", tx!("unknown tool: {other}", "herramienta desconocida: {other}"))),
     }
 }
 
@@ -575,7 +576,7 @@ async fn ack(paths: &RuntimePaths, request: Request) -> Result<String> {
     match host::request(paths, &request).await? {
         Response::Ack | Response::Ok => Ok("ok".into()),
         Response::Error { message, .. } => Err(anyhow::anyhow!(message)),
-        other => Err(anyhow::anyhow!("respuesta inesperada: {other:?}")),
+        other => Err(anyhow::anyhow!("{}", tx!("unexpected answer: {other:?}", "respuesta inesperada: {other:?}"))),
     }
 }
 
@@ -605,7 +606,7 @@ fn required(args: &Value, key: &str) -> Result<String> {
     args.get(key)
         .and_then(Value::as_str)
         .map(str::to_string)
-        .ok_or_else(|| anyhow::anyhow!("falta el argumento «{key}»"))
+        .ok_or_else(|| anyhow::anyhow!("{}", tx!("missing argument \"{key}\"", "falta el argumento «{key}»")))
 }
 
 fn optional(args: &Value, key: &str) -> Option<String> {
@@ -736,7 +737,10 @@ fn tool_definitions() -> Vec<Value> {
 /// doing. Shown as progress in `/tasks` and with a timed-out wait.
 async fn waiting_for(paths: &RuntimePaths, names: &[String]) -> String {
     let Ok(Response::Agents { agents, .. }) = host::request(paths, &Request::List).await else {
-        return "esperando a que pare un agente".into();
+        return tx!(
+            "waiting for an agent to stop",
+            "esperando a que pare un agente"
+        );
     };
     let lines: Vec<String> = agents
         .iter()
@@ -753,7 +757,10 @@ async fn waiting_for(paths: &RuntimePaths, names: &[String]) -> String {
         })
         .collect();
     if lines.is_empty() {
-        "esperando a que pare un agente".into()
+        tx!(
+            "waiting for an agent to stop",
+            "esperando a que pare un agente"
+        )
     } else {
         lines.join(" · ")
     }
@@ -1520,5 +1527,18 @@ mod tests {
         // background a tool call; it must END at the stop.
         assert!(instructions.contains("blazer agents watch <name> --once --jsonl"));
         assert!(!instructions.contains("| head"), "a piped watch never wakes anyone");
+    }
+}
+
+#[cfg(test)]
+mod language_tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_argument_goes_out_in_english_when_asked() {
+        let error = blazer_common::lang::with_spanish(false, || {
+            required(&json!({}), "name").unwrap_err()
+        });
+        assert_eq!(error.to_string(), "missing argument \"name\"");
     }
 }

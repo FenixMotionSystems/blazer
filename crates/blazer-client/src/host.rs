@@ -29,7 +29,9 @@ use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use blazer_common::cost::{estimate_turn_cost, TokenUsage};
+use blazer_common::lang::pick;
 use blazer_common::llm::{self, LlmProvider, ProviderConfig, ProviderKind};
+use blazer_common::tx;
 use blazer_core::hooks::{AgentHook, HookPreToolUseResult, HookToolContext};
 use blazer_core::{AgentBuilder, AgentMessage, HostMessage, PermissionMode};
 
@@ -318,7 +320,8 @@ impl RuntimePaths {
         );
         blazer_common::auth::write_secret_file(&self.token_path(), token.as_bytes()).with_context(
             || {
-                format!(
+                tx!(
+                    "could not write the agents host credential to {}",
                     "no pude escribir la credencial del anfitrión en {}",
                     self.token_path().display()
                 )
@@ -333,14 +336,22 @@ impl RuntimePaths {
     pub fn read_token(&self) -> Result<String> {
         let path = self.token_path();
         let text = std::fs::read_to_string(&path).with_context(|| {
-            format!(
+            tx!(
+                "the agents host has left no credential in {} (is it running?)",
                 "el anfitrión de agentes no ha dejado credencial en {} (¿está arrancado?)",
                 path.display()
             )
         })?;
         let token = text.trim().to_string();
         if token.is_empty() {
-            anyhow::bail!("la credencial {} está vacía", path.display());
+            anyhow::bail!(
+                "{}",
+                tx!(
+                    "the credential {} is empty",
+                    "la credencial {} está vacía",
+                    path.display()
+                )
+            );
         }
         Ok(token)
     }
@@ -358,13 +369,23 @@ pub const HOST_TOKEN_FILE: &str = "token";
 /// helper) is what actually decides who may give an order.
 /// [`docs/environment.md`](../docs/environment.md) has the whole rule.
 pub(crate) fn restrict_to_this_user(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir)
-        .with_context(|| format!("no pude crear la carpeta {}", dir.display()))?;
+    std::fs::create_dir_all(dir).with_context(|| {
+        tx!(
+            "could not create the folder {}",
+            "no pude crear la carpeta {}",
+            dir.display()
+        )
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("no pude cerrar la carpeta {}", dir.display()))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).with_context(|| {
+            tx!(
+                "could not close the folder {}",
+                "no pude cerrar la carpeta {}",
+                dir.display()
+            )
+        })?;
     }
     Ok(())
 }
@@ -496,9 +517,13 @@ fn normalize_effort(value: &str) -> Result<Option<String>> {
         return Ok(Some(lowered));
     }
     Err(anyhow!(
-        "esfuerzo inválido «{}»: usa {} (o «auto» para no mandar nada)",
-        value.trim(),
-        AGENT_EFFORT_LEVELS.join(", ")
+        "{}",
+        tx!(
+            "invalid effort \"{}\": use {} (or \"auto\" to send nothing)",
+            "esfuerzo inválido «{}»: usa {} (o «auto» para no mandar nada)",
+            value.trim(),
+            AGENT_EFFORT_LEVELS.join(", ")
+        )
     ))
 }
 
@@ -567,8 +592,12 @@ impl LaunchSpec {
             .find(|tool| !AGENT_OPENABLE_TOOLS.contains(&tool.as_str()))
         {
             return Err(anyhow!(
-                "herramienta desconocida «{unknown}»: solo se puede encender {}",
-                AGENT_OPENABLE_TOOLS.join(", ")
+                "{}",
+                tx!(
+                    "unknown tool \"{unknown}\": only {} can be enabled",
+                    "herramienta desconocida «{unknown}»: solo se puede encender {}",
+                    AGENT_OPENABLE_TOOLS.join(", ")
+                )
             ));
         }
         // `direct` or `server`, normalized here so the rest of the host never
@@ -583,7 +612,11 @@ impl LaunchSpec {
                 let lowered = value.to_lowercase();
                 if lowered != "direct" && lowered != "server" {
                     return Err(anyhow!(
-                        "conexión inválida «{value}»: usa «direct» o «server»"
+                        "{}",
+                        tx!(
+                            "invalid connection \"{value}\": use \"direct\" or \"server\"",
+                            "conexión inválida «{value}»: usa «direct» o «server»"
+                        )
                     ));
                 }
                 Some(lowered)
@@ -601,12 +634,23 @@ impl LaunchSpec {
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
         if !valid {
             return Err(anyhow!(
-                "origen inválido «{origin}»: hasta 32 caracteres, solo minúsculas, dígitos y guiones"
+                "{}",
+                tx!(
+                    "invalid origin \"{origin}\": up to 32 characters, lowercase letters, digits and dashes only",
+                    "origen inválido «{origin}»: hasta 32 caracteres, solo minúsculas, dígitos y guiones"
+                )
             ));
         }
         let cwd = PathBuf::from(cwd);
         if !cwd.is_dir() {
-            return Err(anyhow!("la carpeta «{}» no existe", cwd.display()));
+            return Err(anyhow!(
+                "{}",
+                tx!(
+                    "the folder \"{}\" does not exist",
+                    "la carpeta «{}» no existe",
+                    cwd.display()
+                )
+            ));
         }
         // A worktree name is one folder name, nothing else: it becomes a
         // directory under Blazer's base folder, so a separator would escape it.
@@ -617,7 +661,11 @@ impl LaunchSpec {
             .map(|value| {
                 if value == "." || value == ".." || value.contains(['/', '\\']) {
                     Err(anyhow!(
-                        "nombre de worktree inválido «{value}»: un solo nombre de carpeta"
+                        "{}",
+                        tx!(
+                            "invalid worktree name \"{value}\": one folder name only",
+                            "nombre de worktree inválido «{value}»: un solo nombre de carpeta"
+                        )
                     ))
                 } else {
                     Ok(value.to_string())
@@ -685,9 +733,13 @@ pub fn checked_permission_mode_name(name: &str) -> Result<String> {
         || AGENT_PERMISSION_MODE_SYNONYMS.contains(&lowered.as_str());
     if !known {
         return Err(anyhow!(
-            "modo desconocido «{}»: usa {}",
-            name.trim(),
-            AGENT_PERMISSION_MODES.join(", ")
+            "{}",
+            tx!(
+                "unknown mode \"{}\": use {}",
+                "modo desconocido «{}»: usa {}",
+                name.trim(),
+                AGENT_PERMISSION_MODES.join(", ")
+            )
         ));
     }
     Ok(lowered)
@@ -948,8 +1000,13 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
         // silently running there is not what "use the server" asked for.
         let server_url = server_url.ok_or_else(|| {
             anyhow!(
-                "la conexión «server» necesita `server_url` en [connection] de client.toml: \
-                 nadie ha dicho a qué servidor conectarse"
+                "{}",
+                tx!(
+                    "the \"server\" connection needs `server_url` in [connection] of client.toml: \
+                     nobody has said which server to connect to",
+                    "la conexión «server» necesita `server_url` en [connection] de client.toml: \
+                     nadie ha dicho a qué servidor conectarse"
+                )
             )
         })?;
         // The relay sits behind the accounts layer, so the credential is the
@@ -1049,11 +1106,19 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
             .as_ref()
             .and_then(|c| c.base_url.clone())
             .ok_or_else(|| anyhow!(
-                "no encuentro el proveedor «{provider_id}» ni una base_url en client.toml"
+                "{}",
+                tx!(
+                    "cannot find the provider \"{provider_id}\" or a base_url in client.toml",
+                    "no encuentro el proveedor «{provider_id}» ni una base_url en client.toml"
+                )
             ))?;
         let model = if model.trim().is_empty() {
             return Err(anyhow!(
-                "el proveedor «{provider_id}» no declara modelo: pasa --model"
+                "{}",
+                tx!(
+                    "the provider \"{provider_id}\" declares no model: pass --model",
+                    "el proveedor «{provider_id}» no declara modelo: pasa --model"
+                )
             ));
         } else {
             model
@@ -1123,7 +1188,14 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
             .unwrap_or_else(|| model.clone())
     };
     if model.trim().is_empty() {
-        return Err(anyhow!("el proveedor «{}» no declara modelo", entry.id));
+        return Err(anyhow!(
+            "{}",
+            tx!(
+                "the provider \"{}\" declares no model",
+                "el proveedor «{}» no declara modelo",
+                entry.id
+            )
+        ));
     }
 
     let namespace = connection
@@ -1372,13 +1444,18 @@ fn unknown_profile(name: &str, cwd: &Path) -> anyhow::Error {
         .map(|profile| profile.name)
         .collect();
     let listing = if names.is_empty() {
-        "ninguno".to_string()
+        pick("none", "ninguno").to_string()
     } else {
         names.join(", ")
     };
     anyhow!(
-        "no existe el perfil «{name}». Perfiles: {listing}. O pasa provider + model; agent_models \
-         los lista"
+        "{}",
+        tx!(
+            "there is no profile \"{name}\". Profiles: {listing}. Or pass provider + model; agent_models \
+             lists them",
+            "no existe el perfil «{name}». Perfiles: {listing}. O pasa provider + model; agent_models \
+             los lista"
+        )
     )
 }
 
@@ -2043,7 +2120,13 @@ impl Refusal {
     }
 
     fn not_found(name: &str) -> Self {
-        Self::new("not_found", format!("no hay un agente llamado «{name}»"))
+        Self::new(
+            "not_found",
+            tx!(
+                "there is no agent called \"{name}\"",
+                "no hay un agente llamado «{name}»"
+            ),
+        )
     }
 }
 
@@ -2459,7 +2542,12 @@ impl Host {
             }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(25)) => {}
-                _ = cancel.cancelled() => return Err(anyhow!("en cola del proveedor: parado")),
+                _ = cancel.cancelled() => {
+                    return Err(anyhow!(
+                        "{}",
+                        tx!("in the provider's queue: stopped", "en cola del proveedor: parado")
+                    ))
+                }
             }
         }
     }
@@ -2542,8 +2630,12 @@ impl Host {
                     origin: record.origin.clone(),
                     started_at: record.started_at.clone(),
                     updated_at: record.updated_at.clone(),
-                    current: (status == "crashed")
-                        .then(|| "el anfitrión anterior murió sin cerrarlo".to_string()),
+                    current: (status == "crashed").then(|| {
+                        tx!(
+                            "the previous agents host died without closing it",
+                            "el anfitrión anterior murió sin cerrarlo"
+                        )
+                    }),
                     cost_usd: record.cost_usd,
                     input_tokens: record.input_tokens,
                     output_tokens: record.output_tokens,
@@ -2619,9 +2711,10 @@ impl Host {
             self.emit_stop(
                 &name,
                 StopKind::Crashed {
-                    message: "el anfitrión murió sin cerrar este agente; se puede retomar con \
-                              `send`."
-                        .into(),
+                    message: tx!(
+                        "the agents host died without closing this agent; it can be resumed with `send`.",
+                        "el anfitrión murió sin cerrar este agente; se puede retomar con `send`."
+                    ),
                 },
             );
             if !was_live {
@@ -2730,7 +2823,7 @@ impl Host {
         resolved: ResolvedProvider,
     ) -> Result<(String, String, bool)> {
         if spec.prompt.trim().is_empty() {
-            return Err(anyhow!("el prompt está vacío"));
+            return Err(anyhow!("{}", tx!("the prompt is empty", "el prompt está vacío")));
         }
         // Encargo 272: a worktree of its own, asked for by name. Created
         // OUTSIDE the repository, under Blazer's base folder, on a branch of
@@ -2749,7 +2842,13 @@ impl Host {
                     .get(agent)
                     .is_some_and(|slot| status_is_live(&slot.summary.status))
                 {
-                    return Err(anyhow!("ya hay un agente llamado «{agent}»"));
+                    return Err(anyhow!(
+                        "{}",
+                        tx!(
+                            "there is already an agent called \"{agent}\"",
+                            "ya hay un agente llamado «{agent}»"
+                        )
+                    ));
                 }
             }
             let base = blazer_core::blazer_dir().join("worktrees");
@@ -2763,7 +2862,13 @@ impl Host {
                     });
                 }
                 Err(error) => {
-                    return Err(anyhow!("no se pudo crear el worktree «{name}»: {error}"));
+                    return Err(anyhow!(
+                        "{}",
+                        tx!(
+                            "could not create the worktree \"{name}\": {error}",
+                            "no se pudo crear el worktree «{name}»: {error}"
+                        )
+                    ));
                 }
             }
         }
@@ -2794,7 +2899,13 @@ impl Host {
                     .get(&name)
                     .is_some_and(|slot| status_is_live(&slot.summary.status))
                 {
-                    return Err(anyhow!("ya hay un agente llamado «{name}»"));
+                    return Err(anyhow!(
+                        "{}",
+                        tx!(
+                            "there is already an agent called \"{name}\"",
+                            "ya hay un agente llamado «{name}»"
+                        )
+                    ));
                 }
                 // A finished agent's name is free again, but its record stays:
                 // the new agent takes `-2`, `-3`… instead of being turned away
@@ -2850,9 +2961,9 @@ impl Host {
             started_at: now.clone(),
             updated_at: now,
             current: if queued {
-                Some("en cola".into())
+                Some(pick("queued", "en cola").to_string())
             } else {
-                Some("arrancando".into())
+                Some(pick("starting", "arrancando").to_string())
             },
             cost_usd: None,
             input_tokens: 0,
@@ -3394,7 +3505,10 @@ impl Host {
         let Some(pending) = slot.pending.take() else {
             return Err(Refusal::new(
                 "already_answered",
-                format!("«{name}» no tiene ninguna petición pendiente"),
+                tx!(
+                    "\"{name}\" has no pending request",
+                    "«{name}» no tiene ninguna petición pendiente"
+                ),
             ));
         };
         if pending.info.id != id {
@@ -3402,7 +3516,10 @@ impl Host {
             slot.pending = Some(pending);
             return Err(Refusal::new(
                 "already_answered",
-                format!("la petición pendiente de «{name}» es «{wanted}», no «{id}»"),
+                tx!(
+                    "the pending request of \"{name}\" is \"{wanted}\", not \"{id}\"",
+                    "la petición pendiente de «{name}» es «{wanted}», no «{id}»"
+                ),
             ));
         }
         let decision = match decision {
@@ -3420,11 +3537,16 @@ impl Host {
             }
             "deny" => ReplyDecision::Deny { reason },
             "answer" => ReplyDecision::Answer(
-                answer.ok_or_else(|| Refusal::plain("`--answer` necesita un texto"))?,
+                answer.ok_or_else(|| {
+                    Refusal::plain(pick("`--answer` needs some text", "`--answer` necesita un texto"))
+                })?,
             ),
             other => {
                 slot.pending = Some(pending);
-                return Err(Refusal::plain(format!("decisión desconocida «{other}»")));
+                return Err(Refusal::plain(tx!(
+                    "unknown decision \"{other}\"",
+                    "decisión desconocida «{other}»"
+                )));
             }
         };
         if let Some(tx) = pending.reply {
@@ -3502,7 +3624,8 @@ impl Host {
                 .get(name)
                 .ok_or_else(|| Refusal::not_found(name))?;
             if slot.summary.status == "queued" {
-                return Err(Refusal::plain(format!(
+                return Err(Refusal::plain(tx!(
+                    "\"{name}\" is queued; wait for it to start",
                     "«{name}» está en cola; espera a que arranque"
                 )));
             }
@@ -3656,16 +3779,27 @@ impl Host {
             let slot = state
                 .agents
                 .get_mut(name)
-                .ok_or_else(|| anyhow!("no hay un agente llamado «{name}»"))?;
+                .ok_or_else(|| {
+                    anyhow!(
+                        "{}",
+                        tx!(
+                            "there is no agent called \"{name}\"",
+                            "no hay un agente llamado «{name}»"
+                        )
+                    )
+                })?;
             if !matches!(
                 slot.summary.status.as_str(),
                 "finished" | "stopped" | "crashed" | "error" | "budget" | "context_full"
             ) {
-                return Err(anyhow!("«{name}» sigue trabajando"));
+                return Err(anyhow!(
+                    "{}",
+                    tx!("\"{name}\" is still working", "«{name}» sigue trabajando")
+                ));
             }
             slot.cancel = CancellationToken::new();
             slot.summary.status = "running".into();
-            slot.summary.current = Some("reanudando".into());
+            slot.summary.current = Some(pick("resuming", "reanudando").to_string());
             slot.summary.updated_at = blazer_core::now_ts();
             slot.summary.queued = false;
             slot.response.clear();
@@ -3754,7 +3888,10 @@ impl Host {
         let cleaned = blazer_core::subagent_name::requested_name(new_name).ok_or_else(|| {
             Refusal::new(
                 "invalid_name",
-                format!("«{new_name}» no deja ningún nombre utilizable"),
+                tx!(
+                    "\"{new_name}\" leaves no usable name",
+                    "«{new_name}» no deja ningún nombre utilizable"
+                ),
             )
         })?;
         {
@@ -3765,7 +3902,8 @@ impl Host {
                 if state.published_named(name).is_some() {
                     return Err(Refusal::new(
                         "not_renameable",
-                        format!(
+                        tx!(
+                            "\"{name}\" is a session of another surface: rename it there",
                             "«{name}» es una sesión de otra superficie: se renombra allí"
                         ),
                     ));
@@ -3775,7 +3913,10 @@ impl Host {
             if cleaned != name && state.name_taken(&cleaned) {
                 return Err(Refusal::new(
                     "name_taken",
-                    format!("ya hay un agente llamado «{cleaned}»"),
+                    tx!(
+                        "there is already an agent called \"{cleaned}\"",
+                        "ya hay un agente llamado «{cleaned}»"
+                    ),
                 ));
             }
             let Some(mut slot) = state.agents.remove(name) else {
@@ -4003,28 +4144,41 @@ impl Host {
             self.lock().command_results.remove(&cmd_id);
             return Err(Refusal::new(
                 "unavailable",
-                format!("la conexión con el publicador de «{name}» ya no está abierta"),
+                tx!(
+                    "the connection to the publisher of \"{name}\" is no longer open",
+                    "la conexión con el publicador de «{name}» ya no está abierta"
+                ),
             ));
         }
         match tokio::time::timeout(COMMAND_TIMEOUT, rx).await {
             Ok(Ok((true, _, _))) => Ok(answer),
             Ok(Ok((false, code, message))) => Err(Refusal {
                 code,
-                message: message
-                    .unwrap_or_else(|| format!("el publicador de «{name}» rechazó la orden")),
+                message: message.unwrap_or_else(|| {
+                    tx!(
+                        "the publisher of \"{name}\" refused the order",
+                        "el publicador de «{name}» rechazó la orden"
+                    )
+                }),
             }),
             Ok(Err(_)) => {
                 self.lock().command_results.remove(&cmd_id);
                 Err(Refusal::new(
                     "unavailable",
-                    format!("la conexión con el publicador de «{name}» se cerró"),
+                    tx!(
+                        "the connection to the publisher of \"{name}\" closed",
+                        "la conexión con el publicador de «{name}» se cerró"
+                    ),
                 ))
             }
             Err(_) => {
                 self.lock().command_results.remove(&cmd_id);
                 Err(Refusal::new(
                     "timeout",
-                    format!("el publicador de «{name}» no contestó"),
+                    tx!(
+                        "the publisher of \"{name}\" did not answer",
+                        "el publicador de «{name}» no contestó"
+                    ),
                 ))
             }
         }
@@ -4085,7 +4239,8 @@ impl Host {
                     self.finish_slot(
                         name,
                         StopKind::Error {
-                            message: format!(
+                            message: tx!(
+                                "could not resolve the provider to resume: {error:#}",
                                 "no se pudo resolver el proveedor para retomar: {error:#}"
                             ),
                         },
@@ -4125,7 +4280,7 @@ impl Host {
             if let Some(slot) = state.agents.get_mut(name) {
                 slot.summary.queued = false;
                 slot.summary.status = "running".into();
-                slot.summary.current = Some("arrancando".into());
+                slot.summary.current = Some(pick("starting", "arrancando").to_string());
                 slot.summary.updated_at = blazer_core::now_ts();
             }
             drop(state);
@@ -4156,7 +4311,8 @@ impl Host {
             self.finish_slot(
                 name,
                 StopKind::Error {
-                    message: format!(
+                    message: tx!(
+                        "could not create the sessions folder {}: {error}",
                         "no se pudo crear la carpeta de sesiones {}: {error}",
                         sessions_dir.display()
                     ),
@@ -4193,7 +4349,7 @@ impl Host {
                 Some(slot) => {
                     slot.host_tx = Some(host_tx.clone());
                     slot.inbox = Some(inbox.clone());
-                    slot.summary.current = Some("pensando".into());
+                    slot.summary.current = Some(pick("thinking", "pensando").to_string());
                     slot.summary.updated_at = blazer_core::now_ts();
                     slot.capped.clone()
                 }
@@ -4298,7 +4454,11 @@ impl Host {
         }
         builder = builder
             .permission_mode(permission_mode_for(&spec.mode))
-            .model_name(spec.model.clone().unwrap_or_else(|| "desconocido".into()))
+            .model_name(
+                spec.model
+                    .clone()
+                    .unwrap_or_else(|| pick("unknown", "desconocido").into()),
+            )
             .provider_id_opt(spec_provider_id(&spec, name, &self))
             // The `[agents.*]` profiles this installation configured, so the
             // coordinator can hand work to a child on another provider. The
@@ -4328,7 +4488,10 @@ impl Host {
                 self.finish_slot(
                     name,
                     StopKind::Error {
-                        message: format!("no se pudo construir el agente: {error:#}"),
+                        message: tx!(
+                            "could not build the agent: {error:#}",
+                            "no se pudo construir el agente: {error:#}"
+                        ),
                     },
                 );
                 return;
@@ -4421,7 +4584,11 @@ impl Host {
                         self.finish_slot(
                             name,
                             StopKind::Crashed {
-                                message: "el proceso del agente terminó sin cerrar".into(),
+                                message: pick(
+                                    "the agent process ended without closing",
+                                    "el proceso del agente terminó sin cerrar",
+                                )
+                                .into(),
                             },
                         );
                         self.deliver_what_waited(name);
@@ -4437,7 +4604,11 @@ impl Host {
                 self.finish_slot(
                     name,
                     StopKind::Crashed {
-                        message: "el proceso del agente terminó sin cerrar".into(),
+                        message: pick(
+                            "the agent process ended without closing",
+                            "el proceso del agente terminó sin cerrar",
+                        )
+                        .into(),
                     },
                 );
                 self.deliver_what_waited(name);
@@ -4522,9 +4693,11 @@ impl Host {
                     match state.agents.get_mut(name) {
                         Some(slot) => {
                             slot.response.push_str(&text);
-                            let current = slot.summary.current.as_deref() == Some("respondiendo");
+                            let current = slot.summary.current.as_deref()
+                                == Some(pick("answering", "respondiendo"));
                             if !current {
-                                slot.summary.current = Some("respondiendo".into());
+                                slot.summary.current =
+                                    Some(pick("answering", "respondiendo").to_string());
                                 slot.summary.updated_at = blazer_core::now_ts();
                             }
                             !current
@@ -4559,7 +4732,7 @@ impl Host {
                     if let Some(slot) = state.agents.get_mut(name) {
                         slot.tool_args.insert(tool_id.clone(), args.clone());
                         note_touched_paths(slot, &tool_name, &args);
-                        slot.summary.current = Some(format!("herramienta {tool_name}"));
+                        slot.summary.current = Some(tx!("tool {tool_name}", "herramienta {tool_name}"));
                         slot.summary.updated_at = blazer_core::now_ts();
                     }
                     state.announce(name);
@@ -4942,7 +5115,11 @@ impl Host {
                             StopKind::Budget {
                                 cost_usd: cost,
                                 max_cost: Some(max),
-                                reason: "se alcanzó el tope de gasto".into(),
+                                reason: pick(
+                                    "the spending limit was reached",
+                                    "se alcanzó el tope de gasto",
+                                )
+                                .to_string(),
                             },
                         );
                     }
@@ -4960,7 +5137,10 @@ impl Host {
                             StopKind::Budget {
                                 cost_usd: cost,
                                 max_cost: None,
-                                reason: format!("se alcanzó el tope de {limit} pasos"),
+                                reason: tx!(
+                                    "the limit of {limit} steps was reached",
+                                    "se alcanzó el tope de {limit} pasos"
+                                ),
                             },
                         );
                     }
@@ -5056,7 +5236,7 @@ impl Host {
             slot.summary.current = info.question.clone().or_else(|| {
                 info.tool
                     .as_ref()
-                    .map(|tool| format!("esperando permiso para {tool}"))
+                    .map(|tool| tx!("waiting for permission for {tool}", "esperando permiso para {tool}"))
             });
             slot.summary.updated_at = blazer_core::now_ts();
             slot.pending = Some(PendingRequest {
@@ -5072,7 +5252,7 @@ impl Host {
         if let Some(slot) = state.agents.get_mut(name) {
             slot.permissions.push(note);
             slot.summary.pending = None;
-            slot.summary.current = Some("siguiendo".into());
+            slot.summary.current = Some(pick("continuing", "siguiendo").to_string());
             slot.summary.status = "running".into();
             slot.summary.updated_at = blazer_core::now_ts();
             self.persist_slot(slot);
@@ -5085,7 +5265,7 @@ impl Host {
         if let Some(slot) = state.agents.get_mut(name) {
             slot.questions.push(note);
             slot.summary.pending = None;
-            slot.summary.current = Some("siguiendo".into());
+            slot.summary.current = Some(pick("continuing", "siguiendo").to_string());
             slot.summary.status = "running".into();
             slot.summary.updated_at = blazer_core::now_ts();
             self.persist_slot(slot);
@@ -5196,13 +5376,20 @@ impl Host {
                 Some(StopKind::Budget {
                     cost_usd: cost,
                     max_cost: Some(max),
-                    reason: "se alcanzó el tope de gasto".into(),
+                    reason: pick(
+                        "the spending limit was reached",
+                        "se alcanzó el tope de gasto",
+                    )
+                    .to_string(),
                 })
             } else if let Some(limit) = slot.spec.max_steps.filter(|limit| slot.steps >= *limit) {
                 Some(StopKind::Budget {
                     cost_usd: cost,
                     max_cost: None,
-                    reason: format!("se alcanzó el tope de {limit} pasos"),
+                    reason: tx!(
+                        "the limit of {limit} steps was reached",
+                        "se alcanzó el tope de {limit} pasos"
+                    ),
                 })
             } else {
                 None
@@ -5495,8 +5682,13 @@ fn stop_status(kind: &StopKind) -> &'static str {
 /// bare 401 come back from the relay.
 fn no_server_session() -> anyhow::Error {
     anyhow!(
-        "no hay sesión iniciada con el servidor: abre la TUI y conéctala (`/server on` y `/login`), \
-         o exporta BLAZER_API_TOKEN con un token válido"
+        "{}",
+        tx!(
+            "not signed in to the server: open the TUI and connect it (`/server on` and `/login`), \
+             or export BLAZER_API_TOKEN with a valid token",
+            "no hay sesión iniciada con el servidor: abre la TUI y conéctala (`/server on` y `/login`), \
+             o exporta BLAZER_API_TOKEN con un token válido"
+        )
     )
 }
 
@@ -5504,17 +5696,38 @@ fn server_state_error(error: &server_agent::FetchError, server_url: &str) -> any
     use server_agent::FetchError;
     match error {
         FetchError::Unauthorized => anyhow!(
-            "el servidor {server_url} ha rechazado la credencial guardada: renueva la sesión en la \
-             TUI (`/login`) o exporta BLAZER_API_TOKEN"
+            "{}",
+            tx!(
+                "the server {server_url} refused the saved credential: renew the session in the \
+                 TUI (`/login`) or export BLAZER_API_TOKEN",
+                "el servidor {server_url} ha rechazado la credencial guardada: renueva la sesión en la \
+                 TUI (`/login`) o exporta BLAZER_API_TOKEN"
+            )
         ),
         FetchError::Status(status) => anyhow!(
-            "el servidor {server_url} contestó {status} al preguntarle por sus proveedores"
+            "{}",
+            tx!(
+                "the server {server_url} answered {status} when asked for its providers",
+                "el servidor {server_url} contestó {status} al preguntarle por sus proveedores"
+            )
         ),
         FetchError::Api(message) => {
-            anyhow!("el servidor {server_url} devolvió un error: {message}")
+            anyhow!(
+                "{}",
+                tx!(
+                    "the server {server_url} returned an error: {message}",
+                    "el servidor {server_url} devolvió un error: {message}"
+                )
+            )
         }
         FetchError::Transport(message) => {
-            anyhow!("no se pudo hablar con el servidor {server_url}: {message}")
+            anyhow!(
+                "{}",
+                tx!(
+                    "could not talk to the server {server_url}: {message}",
+                    "no se pudo hablar con el servidor {server_url}: {message}"
+                )
+            )
         }
     }
 }
@@ -5528,15 +5741,23 @@ fn server_pair_error(error: server_agent::PairError) -> anyhow::Error {
             provider_id,
             available,
         } => anyhow!(
-            "el servidor no tiene el proveedor «{provider_id}». Disponibles: {}",
-            if available.is_empty() {
-                "ninguno".to_string()
-            } else {
-                available.join(", ")
-            }
+            "{}",
+            tx!(
+                "the server has no provider \"{provider_id}\". Available: {}",
+                "el servidor no tiene el proveedor «{provider_id}». Disponibles: {}",
+                if available.is_empty() {
+                    pick("none", "ninguno").to_string()
+                } else {
+                    available.join(", ")
+                }
+            )
         ),
         PairError::NoModel { provider_id } => anyhow!(
-            "el proveedor «{provider_id}» del servidor no declara ningún modelo: pasa --model"
+            "{}",
+            tx!(
+                "the server's provider \"{provider_id}\" declares no model: pass --model",
+                "el proveedor «{provider_id}» del servidor no declara ningún modelo: pasa --model"
+            )
         ),
         PairError::NoPair => anyhow!(
             "no se nombró proveedor ni modelo y el servidor no elige por ti: pasa --provider y --model \
@@ -5642,11 +5863,16 @@ fn transcript_lines(sessions_dir: &Path, session_id: &str, agent: &str) -> Vec<T
 
 fn notice_line(message: &AgentMessage) -> Option<String> {
     match message {
-        AgentMessage::Compacting => Some("compactando…".into()),
+        AgentMessage::Compacting => Some(pick("compacting…", "compactando…").to_string()),
         AgentMessage::Compacted {
             messages_compacted, ..
-        } => Some(format!("sesión compactada ({messages_compacted} mensajes)")),
-        AgentMessage::ToolCallPending { name } => Some(format!("preparando {name}")),
+        } => Some(tx!(
+            "session compacted ({messages_compacted} messages)",
+            "sesión compactada ({messages_compacted} mensajes)"
+        )),
+        AgentMessage::ToolCallPending { name } => {
+            Some(tx!("preparing {name}", "preparando {name}"))
+        }
         // The loop is asking again by itself: without this line an agent that
         // goes quiet for another first-byte allowance reads as hung (18-11).
         AgentMessage::ProviderStallRetry {
@@ -5654,17 +5880,22 @@ fn notice_line(message: &AgentMessage) -> Option<String> {
             attempt,
             of,
         } => Some(match waited_secs {
-            Some(secs) => format!(
+            Some(secs) => tx!(
+                "the provider did not answer within {}; retry {attempt} of {of}",
                 "el proveedor no respondió en {}; reintento {attempt} de {of}",
                 blazer_common::stream_guard::describe_duration(std::time::Duration::from_secs(
                     *secs
                 ))
             ),
-            None => format!("el proveedor no respondió; reintento {attempt} de {of}"),
+            None => tx!(
+                "the provider did not answer; retry {attempt} of {of}",
+                "el proveedor no respondió; reintento {attempt} de {of}"
+            ),
         }),
-        AgentMessage::ProviderWait { waited_secs } => {
-            Some(format!("esperando al proveedor: {waited_secs} s"))
-        }
+        AgentMessage::ProviderWait { waited_secs } => Some(tx!(
+            "waiting for the provider: {waited_secs} s",
+            "esperando al proveedor: {waited_secs} s"
+        )),
         AgentMessage::UsageWindows(_) => None,
         _ => None,
     }
@@ -5972,7 +6203,8 @@ impl Listener {
             let path = PathBuf::from(address);
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).with_context(|| {
-                    format!(
+                    tx!(
+                        "could not create the socket folder at {}",
                         "no pude crear la carpeta del socket en {}",
                         parent.display()
                     )
@@ -5984,7 +6216,8 @@ impl Listener {
                 let _ = std::fs::remove_file(&path);
             }
             let inner = tokio::net::UnixListener::bind(&path).with_context(|| {
-                format!(
+                tx!(
+                    "could not listen on {} ({} bytes; a Unix socket does not go past ~108)",
                     "no se pudo escuchar en {} ({} bytes; un socket Unix no pasa de ~108)",
                     path.display(),
                     path.as_os_str().len()
@@ -5999,7 +6232,7 @@ impl Listener {
             let first = ServerOptions::new()
                 .first_pipe_instance(false)
                 .create(&name)
-                .with_context(|| format!("no se pudo crear la tubería {name}"))?;
+                .with_context(|| tx!("could not create the pipe {name}", "no se pudo crear la tubería {name}"))?;
             Ok(Self {
                 name,
                 next: tokio::sync::Mutex::new(first),
@@ -6117,7 +6350,10 @@ pub(crate) async fn read_request_line(stream: &mut dyn AsyncStream) -> Result<Op
         }
         bytes.push(one[0]);
         if bytes.len() > 8 * 1024 * 1024 {
-            return Err(anyhow!("petición demasiado grande"));
+            return Err(anyhow!(
+                "{}",
+                tx!("request too large", "petición demasiado grande")
+            ));
         }
     }
 }
@@ -6205,7 +6441,14 @@ struct HostWentAway;
 
 impl std::fmt::Display for HostWentAway {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "el anfitrión cerró la conexión")
+        write!(
+            f,
+            "{}",
+            pick(
+                "the agents host closed the connection",
+                "el anfitrión cerró la conexión"
+            )
+        )
     }
 }
 
@@ -6265,12 +6508,13 @@ pub async fn claim_host(paths: &RuntimePaths) -> Result<Option<HostClaim>> {
             .write(true)
             .truncate(false)
             .open(&path)
-            .with_context(|| format!("no pude abrir {}", path.display()))?;
+            .with_context(|| tx!("could not open {}", "no pude abrir {}", path.display()))?;
         let free = match file.try_lock() {
             Ok(()) => true,
             Err(std::fs::TryLockError::WouldBlock) => false,
             Err(std::fs::TryLockError::Error(error)) => {
-                return Err(error).with_context(|| format!("no pude cerrar {}", path.display()))
+                return Err(error)
+                    .with_context(|| tx!("could not close {}", "no pude cerrar {}", path.display()))
             }
         };
         // Asked with the lock in hand too: a host from before the lock existed
@@ -6283,8 +6527,12 @@ pub async fn claim_host(paths: &RuntimePaths) -> Result<Option<HostClaim>> {
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(anyhow!(
-                "otro anfitrión de agentes tiene {} y no contesta",
-                paths.dir.display()
+                "{}",
+                tx!(
+                    "another agents host holds {} and does not answer",
+                    "otro anfitrión de agentes tiene {} y no contesta",
+                    paths.dir.display()
+                )
             ));
         }
         drop(file);
@@ -6328,7 +6576,8 @@ async fn wait_for_host(paths: &RuntimePaths, within: Duration) -> bool {
 /// appeared under it, and the daemon's own last words. «no pude arrancar el
 /// anfitrión» alone left the person with nothing to act on.
 fn host_start_error(paths: &RuntimePaths) -> String {
-    let mut message = format!(
+    let mut message = tx!(
+        "could not start the agents host in {} (socket {})",
         "no pude arrancar el anfitrión de agentes en {} (socket {})",
         paths.dir.display(),
         paths.socket_path().display()
@@ -6767,7 +7016,15 @@ async fn handle_connection(
         value
             .get("request")
             .cloned()
-            .ok_or_else(|| anyhow!("la orden no trae su petición"))?,
+            .ok_or_else(|| {
+                anyhow!(
+                    "{}",
+                    tx!(
+                        "the order carries no request",
+                        "la orden no trae su petición"
+                    )
+                )
+            })?,
     )?;
     match request.clone() {
         Request::Start { cwd, .. } => {
@@ -6852,7 +7109,10 @@ async fn handle_connection(
                     &mut *stream,
                     &Response::Error {
                         code: Some("not_found".into()),
-                        message: format!("no hay un agente llamado «{name}»"),
+                        message: tx!(
+                            "there is no agent called \"{name}\"",
+                            "no hay un agente llamado «{name}»"
+                        ),
                     },
                 )
                 .await?
@@ -7066,10 +7326,9 @@ async fn handle_connection(
                 if interrupt {
                     error_response(Refusal::new(
                         "not_interruptible",
-                        format!(
-                            "«{name}» es una sesión abierta en una terminal, no un agente del \
-                             anfitrión: el mensaje entra en su cola y lo interrumpe quien la \
-                             tiene delante"
+                        tx!(
+                            "\"{name}\" is a session open in a terminal, not an agents host agent: the message goes into its queue and whoever has it in front interrupts it",
+                            "«{name}» es una sesión abierta en una terminal, no un agente del anfitrión: el mensaje entra en su cola y lo interrumpe quien la tiene delante"
                         ),
                     ))
                 } else {
@@ -7121,7 +7380,10 @@ async fn handle_connection(
                 // is what is looking at them.
                 error_response(Refusal::new(
                     "not_focusable",
-                    format!("«{name}» lo lanzó el anfitrión y no tiene pantalla que traer al frente"),
+                    tx!(
+                        "\"{name}\" was started by the agents host and has no screen to bring to the front",
+                        "«{name}» lo lanzó el anfitrión y no tiene pantalla que traer al frente"
+                    ),
                 ))
             } else {
                 error_response(Refusal::not_found(&name))
@@ -7152,7 +7414,10 @@ async fn handle_connection(
                 // it here would be a different agent under the same name.
                 error_response(Refusal::new(
                     "not_supported",
-                    format!("«{name}» lo lanzó el anfitrión: su modelo se fija al arrancarlo"),
+                    tx!(
+                        "\"{name}\" was started by the agents host: its model is fixed when it is started",
+                        "«{name}» lo lanzó el anfitrión: su modelo se fija al arrancarlo"
+                    ),
                 ))
             } else {
                 error_response(Refusal::not_found(&name))
@@ -15026,5 +15291,21 @@ mod host_claim_tests {
         drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
         assert!(socket.exists());
         assert!(claim_host(&paths).await.unwrap().is_some());
+    }
+}
+
+#[cfg(test)]
+mod language_tests {
+    use super::*;
+
+    #[test]
+    fn a_mode_refusal_goes_out_in_english_when_asked() {
+        let error = blazer_common::lang::with_spanish(false, || {
+            checked_permission_mode_name("nope").unwrap_err()
+        });
+        assert_eq!(
+            error.to_string(),
+            "unknown mode \"nope\": use ask, edit, auto, yolo, plan"
+        );
     }
 }
