@@ -171,23 +171,24 @@ fn verify_download(file: &str, bytes: &[u8], manifest: &str) -> Result<()> {
 
 /// Compare two versions the way a human would read them.
 ///
-/// Tags may or may not carry a leading `v`, and anything after the numbers
-/// (`-rc1`, `+build`) is ignored for ordering — a pre-release of a higher
-/// number still counts as higher, which is wrong by strict semver and right
-/// for "should I offer this to the user".
+/// Tags may or may not carry a leading `v`, and `+build` never counts. With
+/// equal numbers the suffix decides, as semver does: `beta.2` is newer than
+/// `beta.1`, and the finished version is newer than both.
 pub fn compare_versions(left: &str, right: &str) -> Ordering {
-    let parse = |raw: &str| -> Vec<u64> {
-        raw.trim()
-            .trim_start_matches(['v', 'V'])
-            .split(['-', '+'])
-            .next()
-            .unwrap_or("")
-            .split('.')
-            .map(|part| part.parse::<u64>().unwrap_or(0))
-            .collect()
+    let parse = |raw: &str| -> (Vec<u64>, String) {
+        let raw = raw.trim().trim_start_matches(['v', 'V']);
+        let raw = raw.split('+').next().unwrap_or("");
+        let (numbers, suffix) = raw.split_once('-').unwrap_or((raw, ""));
+        (
+            numbers
+                .split('.')
+                .map(|part| part.parse::<u64>().unwrap_or(0))
+                .collect(),
+            suffix.to_string(),
+        )
     };
-    let left = parse(left);
-    let right = parse(right);
+    let (left, left_suffix) = parse(left);
+    let (right, right_suffix) = parse(right);
     let width = left.len().max(right.len());
     for index in 0..width {
         let a = left.get(index).copied().unwrap_or(0);
@@ -197,12 +198,49 @@ pub fn compare_versions(left: &str, right: &str) -> Ordering {
             other => return other,
         }
     }
-    Ordering::Equal
+    compare_suffixes(&left_suffix, &right_suffix)
+}
+
+/// `beta.2` against `beta.10` against nothing at all, which wins: no suffix is
+/// the finished version.
+fn compare_suffixes(left: &str, right: &str) -> Ordering {
+    match (left.is_empty(), right.is_empty()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        (false, false) => {}
+    }
+    let mut left = left.split('.');
+    let mut right = right.split('.');
+    loop {
+        let order = match (left.next(), right.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(a), Some(b)) => match (a.parse::<u64>(), b.parse::<u64>()) {
+                (Ok(a), Ok(b)) => a.cmp(&b),
+                (Ok(_), Err(_)) => Ordering::Less,
+                (Err(_), Ok(_)) => Ordering::Greater,
+                (Err(_), Err(_)) => a.cmp(b),
+            },
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+}
+
+/// Whether this build is a beta, and so wants to hear about betas.
+fn is_prerelease(version: &str) -> bool {
+    version.split('+').next().unwrap_or("").contains('-')
 }
 
 /// Read the latest release and say whether it beats `current`.
+///
+/// A finished version is only offered finished versions. A beta is offered the
+/// newest of everything published, betas included, so it is never stranded.
 pub async fn check(current: &str) -> UpdateStatus {
-    match fetch_latest().await {
+    match fetch_latest(is_prerelease(current)).await {
         Ok(Some(release)) => {
             if compare_versions(&release.version, current) == Ordering::Greater {
                 UpdateStatus::Available(release)
@@ -221,8 +259,10 @@ pub async fn check(current: &str) -> UpdateStatus {
     }
 }
 
-async fn fetch_latest() -> Result<Option<Release>> {
-    let url = format!("https://api.github.com/repos/{}/releases/latest", repo());
+async fn fetch_latest(betas: bool) -> Result<Option<Release>> {
+    // GitHub leaves pre-releases out of `latest`; the plain list has them.
+    let which = if betas { "?per_page=30" } else { "/latest" };
+    let url = format!("https://api.github.com/repos/{}/releases{which}", repo());
     let client = reqwest::Client::builder()
         .timeout(CHECK_TIMEOUT)
         .user_agent(format!("blazer/{}", crate::cli::version_number()))
@@ -243,6 +283,25 @@ async fn fetch_latest() -> Result<Option<Release>> {
     }
 
     let body: serde_json::Value = response.json().await.context("respuesta ilegible")?;
+    match body.as_array() {
+        Some(list) => newest_published(list).map(release_from).transpose(),
+        None => release_from(&body).map(Some),
+    }
+}
+
+/// The highest version in GitHub's list. Drafts are not published: GitHub shows
+/// them to whoever can write in the repository.
+fn newest_published(list: &[serde_json::Value]) -> Option<&serde_json::Value> {
+    let tag = |release: &serde_json::Value| {
+        release["tag_name"].as_str().unwrap_or_default().to_string()
+    };
+    list.iter()
+        .filter(|release| !release["draft"].as_bool().unwrap_or(false))
+        .filter(|release| !tag(release).is_empty())
+        .max_by(|a, b| compare_versions(&tag(a), &tag(b)))
+}
+
+fn release_from(body: &serde_json::Value) -> Result<Release> {
     let version = body
         .get("tag_name")
         .and_then(|value| value.as_str())
@@ -250,8 +309,8 @@ async fn fetch_latest() -> Result<Option<Release>> {
         .to_string();
 
     let wanted = asset_name();
-    let binary_url = asset_url(&body, &wanted);
-    let checksums_url = asset_url(&body, CHECKSUMS_ASSET);
+    let binary_url = asset_url(body, &wanted);
+    let checksums_url = asset_url(body, CHECKSUMS_ASSET);
 
     let notes_url = body
         .get("html_url")
@@ -259,12 +318,12 @@ async fn fetch_latest() -> Result<Option<Release>> {
         .unwrap_or("")
         .to_string();
 
-    Ok(Some(Release {
+    Ok(Release {
         version,
         asset_url: binary_url,
         checksums_url,
         notes_url,
-    }))
+    })
 }
 
 /// The download URL of the asset called `wanted`, if the release carries it.
@@ -575,9 +634,31 @@ mod tests {
     }
 
     #[test]
-    fn suffixes_do_not_affect_the_ordering() {
+    fn a_suffix_only_decides_between_equal_numbers() {
         assert_eq!(compare_versions("0.2.0-rc1", "0.1.0"), Ordering::Greater);
         assert_eq!(compare_versions("0.1.0+build7", "0.1.0"), Ordering::Equal);
+        assert_eq!(compare_versions("v0.1.0-beta.1", "0.1.0-beta.1"), Ordering::Equal);
+        assert_eq!(compare_versions("0.1.0-beta.2", "0.1.0-beta.1"), Ordering::Greater);
+        assert_eq!(compare_versions("0.1.0-beta.10", "0.1.0-beta.9"), Ordering::Greater);
+        assert_eq!(compare_versions("0.1.0", "0.1.0-beta.9"), Ordering::Greater);
+        assert_eq!(compare_versions("0.1.0-beta.9", "0.1.0"), Ordering::Less);
+    }
+
+    /// Without this, a beta would answer "nothing published yet" for ever:
+    /// GitHub leaves pre-releases out of the address the updater asked.
+    #[test]
+    fn a_beta_is_offered_the_newest_published_one_and_never_a_draft() {
+        assert!(is_prerelease("0.1.0-beta.1"));
+        assert!(!is_prerelease("0.1.0+a-b"));
+        let list = serde_json::json!([
+            {"tag_name": "v0.3.0-beta.1", "draft": true},
+            {"tag_name": "v0.1.0-beta.9", "draft": false},
+            {"tag_name": "v0.1.0-beta.10", "draft": false, "html_url": "x"},
+            {"draft": false}
+        ]);
+        let newest = newest_published(list.as_array().unwrap()).unwrap();
+        assert_eq!(release_from(newest).unwrap().version, "v0.1.0-beta.10");
+        assert!(newest_published(&[]).is_none());
     }
 
     #[test]

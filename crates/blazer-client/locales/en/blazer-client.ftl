@@ -789,7 +789,7 @@ sub-type-fallback = sub
 # ==============================================================================
 # Startup
 # ==============================================================================
-startup-message = Starting anti-gravity engines
+startup-message = Warming up the engines
 
 # ==============================================================================
 # Status (continued)
@@ -2755,8 +2755,8 @@ provider-removing-on-server = Removing { $label } from the server…
 # Internal failures (panic_guard.rs): a panic goes to the log, not to the
 # screen. One line in the conversation, with the place and where the rest is.
 # ==============================================================================
-panic-notice = Internal failure in { $location }: { $message }. The details, with the trace, are in ~/.blazer/tui.log
-panic-notice-no-message = Internal failure in { $location }. The details, with the trace, are in ~/.blazer/tui.log
+panic-notice = Internal failure in { $location }: { $message }. The details, with the trace, are in ~/.blazer/tui.log. To report it without private data: blazer report
+panic-notice-no-message = Internal failure in { $location }. The details, with the trace, are in ~/.blazer/tui.log. To report it without private data: blazer report
 
 # ── Dictation (lote 143) ────────────────────────────────────────────────────
 cmddesc-dictation = Dictation into the box, unsent

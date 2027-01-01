@@ -15,7 +15,8 @@
 #   BLAZER_REPO          owner/name          (default FenixMotionSystems/blazer)
 #                        the same name `blazer update` reads; BLAZER_UPDATE_REPO
 #                        is the name it used to read and still works
-#   BLAZER_VERSION       tag, e.g. v0.1.0    (default: the latest release)
+#   BLAZER_VERSION       tag, e.g. v0.1.0    (default: the latest release,
+#                        or the newest beta while there is no other)
 #   BLAZER_INSTALL_DIR   where the binary goes (default $HOME/.local/bin)
 #   BLAZER_API_BASE      release metadata base (default https://api.github.com)
 #   BLAZER_RELEASE_BASE  asset base (default https://github.com/<repo>/releases/download)
@@ -99,14 +100,20 @@ fi
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/blazer.install.XXXXXX")" || fail "I cannot create a temporary folder."
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 
-if ! download "$api" "$tmp/release.json"; then
-    fail "I could not read the releases of $REPO at $api.
-  Either there is no published release yet, or there is no network. A draft or
-  pre-release is not 'published': GitHub hides those from this endpoint."
+# GitHub leaves betas out of `latest`. While there is no finished version, the
+# newest beta is what there is, and it is in the plain list, newest first.
+if ! download "$api" "$tmp/release.json" 2>"$tmp/why"; then
+    if [ -n "$tag" ] || ! download "$API_BASE/repos/$REPO/releases?per_page=1" "$tmp/release.json" 2>>"$tmp/why" ||
+        ! grep -q '"tag_name"' "$tmp/release.json"; then
+        cat "$tmp/why" >&2
+        fail "I could not read the releases of $REPO at $api.
+  Either there is no published release yet, or there is no network."
+    fi
+    say "There is no finished version yet: installing the newest beta."
 fi
 
 if [ -z "$tag" ]; then
-    tag="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$tmp/release.json" | head -n 1)"
+    tag="$(tr ',' '\n' < "$tmp/release.json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
     [ -n "$tag" ] || fail "the release metadata has no tag_name."
 fi
 

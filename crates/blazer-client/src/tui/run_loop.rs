@@ -1875,6 +1875,8 @@ where
                     trace_window_started = Instant::now();
                 }
             }
+            // There is a screen: this start is not one of those that never end.
+            crate::problems::started();
             last_draw_time = Instant::now();
             needs_redraw = false;
             hover_dirty = false;
@@ -1933,16 +1935,17 @@ where
             }
         }
 
-        let mut timeout_duration = if !app.startup_complete {
-            Duration::from_millis(100)
-        } else {
-            match frame_need {
-                animation::FrameNeed::Animation => Duration::from_millis(animation::ANIM_FRAME_MS),
-                animation::FrameNeed::Waiting => {
-                    Duration::from_millis(animation::WAITING_FRAME_MS)
-                }
-                animation::FrameNeed::Idle => Duration::from_millis(250),
+        let mut timeout_duration = match frame_need {
+            // Until the next frame is due, counted from the last one: an event
+            // in between must not move it. The splash used to sleep 100 ms here
+            // while `should_draw_now` allowed a frame every 40, so a moving
+            // mouse, which wakes the loop, more than doubled its frame rate.
+            animation::FrameNeed::Animation => {
+                Duration::from_millis(animation::ANIM_FRAME_MS)
+                    .saturating_sub(last_draw_time.elapsed())
             }
+            animation::FrameNeed::Waiting => Duration::from_millis(animation::WAITING_FRAME_MS),
+            animation::FrameNeed::Idle => Duration::from_millis(250),
         };
         if needs_redraw
             && matches!(

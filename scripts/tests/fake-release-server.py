@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """A tiny release server that looks like GitHub, for the installer tests.
 
-It serves three things out of one folder, on 127.0.0.1 and a port the kernel
+It serves four things out of one folder, on 127.0.0.1 and a port the kernel
 picks:
 
+    GET /repos/<owner>/<name>/releases              a list with the one release
     GET /repos/<owner>/<name>/releases/latest       the release metadata
     GET /repos/<owner>/<name>/releases/tags/<tag>   the same, addressed by tag
     GET /download/<tag>/<file>                      one asset
@@ -42,7 +43,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def send_release(self):
+    def send_release(self, as_list=False):
         base = "http://127.0.0.1:%d" % self.server.server_address[1]
         assets = []
         for name in sorted(os.listdir(self.root)):
@@ -55,14 +56,13 @@ class Handler(BaseHTTPRequestHandler):
                         "browser_download_url": "%s/download/%s/%s" % (base, self.tag, name),
                     }
                 )
-        self.send_json(
-            {
-                "tag_name": self.tag,
-                "name": "Blazer " + self.tag,
-                "html_url": "%s/releases/%s" % (base, self.tag),
-                "assets": assets,
-            }
-        )
+        release = {
+            "tag_name": self.tag,
+            "name": "Blazer " + self.tag,
+            "html_url": "%s/releases/%s" % (base, self.tag),
+            "assets": assets,
+        }
+        self.send_json([release] if as_list else release)
 
     def send_asset(self, name):
         path = os.path.join(self.root, os.path.basename(name))
@@ -87,8 +87,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"message": "Not Found"}, status=404)
             return
         path = unquote(urlparse(self.path).path)
-        if path.endswith("/releases/latest"):
+        # A tag with a suffix is a beta, and GitHub leaves those out of `latest`.
+        if path.endswith("/releases/latest") and "-" in self.tag:
+            self.send_json({"message": "Not Found"}, status=404)
+        elif path.endswith("/releases/latest"):
             self.send_release()
+        elif path.endswith("/releases"):
+            self.send_release(as_list=True)
         elif "/releases/tags/" in path:
             asked = path.rsplit("/", 1)[-1]
             if asked == self.tag:

@@ -788,7 +788,7 @@ sub-type-fallback = sub
 # ==============================================================================
 # Startup
 # ==============================================================================
-startup-message = Iniciando motores de antigravedad
+startup-message = Calentando motores
 
 # ==============================================================================
 # Status (continued)
@@ -2755,8 +2755,8 @@ provider-removing-on-server = Quitando { $label } del servidor…
 # Fallos internos (panic_guard.rs): un panic va al registro, no a la pantalla.
 # Una línea en la conversación, con el sitio y dónde están los detalles.
 # ==============================================================================
-panic-notice = Fallo interno en { $location }: { $message }. Los detalles, con la traza, están en ~/.blazer/tui.log
-panic-notice-no-message = Fallo interno en { $location }. Los detalles, con la traza, están en ~/.blazer/tui.log
+panic-notice = Fallo interno en { $location }: { $message }. Los detalles, con la traza, están en ~/.blazer/tui.log. Para avisar sin datos privados: blazer report
+panic-notice-no-message = Fallo interno en { $location }. Los detalles, con la traza, están en ~/.blazer/tui.log. Para avisar sin datos privados: blazer report
 
 # ── Dictado (lote 143) ──────────────────────────────────────────────────────
 cmddesc-dictation = Dictado por voz en la caja, sin enviarse

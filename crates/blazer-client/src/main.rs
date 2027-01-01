@@ -28,6 +28,8 @@ mod dictation;
 mod doctor;
 mod log_filter;
 mod logrotate;
+mod problems;
+mod report;
 mod tui;
 mod update;
 
@@ -152,6 +154,7 @@ async fn main() -> Result<()> {
         }
         Ok(cli::Cli::Update { check_only }) => return update::run_cli(check_only).await,
         Ok(cli::Cli::Doctor) => return doctor::run().await,
+        Ok(cli::Cli::Report) => return report::run(),
         // `blazer connector check`: a person writing a connector wants to know
         // whether it is ready, and the answer is an exit code as much as a
         // report, so a script can tell.
@@ -255,9 +258,13 @@ async fn main() -> Result<()> {
                     .with_writer(log_file)
                     .with_ansi(false),
             )
+            .with(problems::ProblemLayer)
             .with(filter)
             .init();
     }
+    // What `blazer report` will count, and the marker that says this start has
+    // not finished yet.
+    problems::begin(blazer_core::blazer_dir());
 
     activate_spending_ledger();
 
@@ -319,6 +326,7 @@ async fn main() -> Result<()> {
     // Ask the terminal which picture protocol it speaks (Kitty, Sixel, iTerm2) and
     // how big a cell is. Must happen now: raw mode is on, and nothing else is
     // reading the keyboard yet.
+    problems::step(problems::Step::Keyboard);
     tui::detect_image_picker();
     let keyboard_enhancement_supported = tui::should_enable_keyboard_enhancement(
         supports_keyboard_enhancement().unwrap_or(false),
@@ -347,13 +355,19 @@ async fn main() -> Result<()> {
     let mut quit = blazer_core::tools::process_tree::QuitSignals::listen();
     tokio::spawn(async move {
         quit.received().await;
+        // Asked to leave: not a start that broke, however early it was.
+        problems::started();
+        problems::flush();
         blazer_core::tools::process_tree::stop_all().await;
         let _ = disable_raw_mode();
         std::process::exit(1);
     });
 
+    problems::step(problems::Step::Interface);
+
     // Run app
     let res = if demo_mode {
+        problems::started();
         #[cfg(feature = "demo")]
         {
             demo::run_demo(&mut terminal).await.map(|_| None)
@@ -364,14 +378,29 @@ async fn main() -> Result<()> {
             Ok(None)
         }
     } else {
-        tui::run_app(
+        // A panic in the interface's own loop unwinds through here. Its hook
+        // writes nothing on the terminal, so without this the program left the
+        // screen in raw mode and said not one word about why it was gone.
+        use futures::FutureExt;
+        std::panic::AssertUnwindSafe(tui::run_app(
             &mut terminal,
             resume_session_id,
             keyboard_enhancement_supported,
             startup_tools,
-        )
+        ))
+        .catch_unwind()
         .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "internal failure; the trace is in {}",
+                log_path.display()
+            ))
+        })
     };
+    if let Err(error) = &res {
+        problems::record_exit(error);
+    }
+    problems::flush();
 
     // Close any live swarm members / async subagents so their parked
     // spawn_blocking threads exit. A multi-thread tokio runtime waits for
@@ -412,6 +441,7 @@ async fn main() -> Result<()> {
         Err(err) => {
             print!("{}", cli::exit_text(None));
             eprintln!("Error: {:?}", err);
+            eprintln!("{}", report::hint());
         }
     }
 

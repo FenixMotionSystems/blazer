@@ -74,7 +74,11 @@ $serve = {
             }
 
             $metadata = $false
+            $isList = $path -like '*/releases'
             if ($path -like '*/releases/latest') {
+                # A tag with a suffix is a beta: GitHub leaves it out of here.
+                $metadata = -not $tag.Contains('-')
+            } elseif ($isList) {
                 $metadata = $true
             } elseif ($path -match '/releases/tags/(.+)$') {
                 $metadata = ($Matches[1] -eq $tag)
@@ -96,6 +100,7 @@ $serve = {
                     html_url = "$baseUrl/releases/$tag"
                     assets   = $assets
                 } | ConvertTo-Json -Depth 5 -Compress
+                if ($isList) { $json = "[$json]" }
                 $data = [Text.Encoding]::UTF8.GetBytes($json)
                 $response.ContentType = 'application/json'
                 $response.ContentLength64 = $data.Length
@@ -133,13 +138,13 @@ $script:runspace = $null
 $script:port = 0
 
 function Start-FakeServer {
-    param([string]$Root, [string]$Token = '')
+    param([string]$Root, [string]$Token = '', [string]$Tag = 'v0.9.9')
     $port = Get-FreePort
     $listener = New-Object Net.HttpListener
     $listener.Prefixes.Add("http://localhost:$port/")
     $listener.Start()
     $runspace = [PowerShell]::Create()
-    $runspace.AddScript($serve).AddArgument($listener).AddArgument($Root).AddArgument('v0.9.9').AddArgument($Token) | Out-Null
+    $runspace.AddScript($serve).AddArgument($listener).AddArgument($Root).AddArgument($Tag).AddArgument($Token) | Out-Null
     $runspace.BeginInvoke() | Out-Null
     $script:listener = $listener
     $script:runspace = $runspace
@@ -299,6 +304,17 @@ try {
         Ok 'con BLAZER_GITHUB_TOKEN instala desde un repositorio privado'
     } else {
         NotOk "con BLAZER_GITHUB_TOKEN instala: $($result.Output)"
+    }
+    Stop-FakeServer
+
+    # ---- only a beta published -------------------------------------------
+
+    Start-FakeServer -Root $release -Tag 'v0.9.9-beta.2'
+    $result = Invoke-Installer -ReleaseBase "http://localhost:$script:port/download" -InstallDir (Join-Path $work 'beta-bin')
+    if ($result.Code -eq 0 -and $result.Output -match 'v0\.9\.9-beta\.2') {
+        Ok 'sin versión terminada instala la beta más nueva'
+    } else {
+        NotOk "sin versión terminada instala la beta: $($result.Output)"
     }
     Stop-FakeServer
 } finally {

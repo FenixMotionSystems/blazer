@@ -128,6 +128,8 @@ windows = { version = "0.62", features = [
     # The toast identity of an app with no installer (10-12).
     "Win32_Foundation",
     "Win32_System_Registry",
+    # How much memory the machine has, for `blazer report`.
+    "Win32_System_SystemInformation",
 ] }
 
 # Desktop notices on macOS, through `NSUserNotificationCenter` (lote 169). The

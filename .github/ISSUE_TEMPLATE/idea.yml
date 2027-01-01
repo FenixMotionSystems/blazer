@@ -1,0 +1,11 @@
+name: An idea
+description: Something you would like Blazer to do.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What are you trying to do, and what gets in the way today?
+      description: You can write in English or Spanish. Puedes escribir en español.
+    validations:
+      required: true

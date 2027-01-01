@@ -36,6 +36,8 @@ pub enum Cli {
     },
     /// Report on the installation so a bug report can carry facts.
     Doctor,
+    /// `blazer report`: one file, safe to attach to a public issue.
+    Report,
     /// `blazer run "<prompt>"`: one agent, headless.
     Run(RunOptions),
     /// `blazer agents …`: the host and the controls over its agents.
@@ -204,6 +206,7 @@ pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Cli, ParseError> {
                 })
             }
             "doctor" => return Ok(Cli::Doctor),
+            "report" => return Ok(Cli::Report),
             "run" => return parse_run(&args[1..]),
             "agents" => return parse_agents(&args[1..]),
             "reply" => return parse_reply(&args[1..]),
@@ -873,6 +876,10 @@ pub fn help_text() -> String {
             "doctor",
             "Revisa instalación, configuración y credenciales.",
         ),
+        (
+            "report",
+            "Prepara un fichero para avisar de un fallo, sin datos privados.",
+        ),
     ] {
         let _ = writeln!(out, "  {:<12} {}", paint.brand(name), description);
     }
@@ -1154,6 +1161,12 @@ pub fn command_help(topic: &str) -> String {
         "doctor" => (
             "blazer doctor",
             "Revisa instalación, configuración y credenciales.",
+            "OPCIONES",
+            &[("-h, --help", "Esta ayuda.")],
+        ),
+        "report" => (
+            "blazer report",
+            "Equipo, versión y fallos contados, sin claves, rutas ni conversaciones. No envía nada.",
             "OPCIONES",
             &[("-h, --help", "Esta ayuda.")],
         ),
@@ -1634,7 +1647,7 @@ mod tests {
     fn help_lists_every_command_it_accepts() {
         let text = help_text();
         for command in [
-            "version", "help", "update", "doctor", "run", "agents", "reply", "attach", "mcp",
+            "version", "help", "update", "doctor", "report", "run", "agents", "reply", "attach", "mcp",
         ] {
             assert!(text.contains(command), "help never mentions {command}");
         }
@@ -1675,6 +1688,7 @@ mod tests {
             ("mcp", &[]),
             ("update", &["--check"]),
             ("doctor", &[]),
+            ("report", &[]),
             ("version", &[]),
         ];
 

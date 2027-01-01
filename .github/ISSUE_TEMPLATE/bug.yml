@@ -1,0 +1,43 @@
+name: Something does not work
+description: Blazer fails, does not start, or does something it should not.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        You can write in English or Spanish. Puedes escribir en español.
+
+        **Do not paste keys or private conversations.** A security problem goes in the Security tab, not here.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Report
+      description: |
+        Run `blazer report` and attach the file it saves, or paste what it prints. It says which build and which machine, and counts the failures it has seen. It carries no keys, paths or conversations.
+
+        If Blazer does not even run, write your processor, your system and the exact text the terminal shows.
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where
+      options:
+        - Terminal
+        - Web
+        - Server
+        - Installer
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Provider and model
+      description: Only if a model was involved.

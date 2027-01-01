@@ -74,6 +74,10 @@ fn record(info: &std::panic::PanicHookInfo<'_>) {
         })
         .unwrap_or_else(|| "unknown location".to_string());
     let message = payload_message(info.payload());
+    // The place and the family, without the text, for `blazer report`.
+    if let Some(place) = info.location() {
+        crate::problems::record_panic(place.file(), place.line(), &message);
+    }
     // `force_capture`, not `capture`: a panic is rare, and a backtrace that is
     // only there when RUST_BACKTRACE is set is a backtrace nobody has when it
     // matters. It goes to `tui.log` and nowhere else.

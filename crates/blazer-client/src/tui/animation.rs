@@ -241,10 +241,12 @@ impl App {
     /// which is what the rest of this module already promised at the top of the
     /// file.
     pub(crate) fn anim_frame(&self) -> u64 {
-        (Instant::now()
-            .saturating_duration_since(self.anim_epoch)
-            .as_millis() as u64)
-            / ANIM_FRAME_MS
+        self.anim_elapsed().as_millis() as u64 / ANIM_FRAME_MS
+    }
+
+    /// The same clock, for an effect that keeps its own pace.
+    pub(crate) fn anim_elapsed(&self) -> Duration {
+        Instant::now().saturating_duration_since(self.anim_epoch)
     }
 
     /// What `wants_animation_frame` used to be, decided in one place with the

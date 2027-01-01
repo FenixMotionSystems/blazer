@@ -11,10 +11,11 @@ If you want to work on Blazer itself rather than use it, the
 [README](../README.md#quickstart) and [`QUICKSTART.md`](QUICKSTART.md) build
 everything with `cargo`. This page is for installing something that runs.
 
-Releases are **draft and marked pre-release** until a person publishes them.
-GitHub hides drafts and pre-releases from the "latest release" endpoint, so an
-installer that says *there is no release yet* usually means *nothing has been
-published yet*, not that the network is broken.
+Releases are **drafts** until a person publishes them. A version with a suffix,
+like `v0.1.0-beta.1`, is a beta. The installers take the newest finished
+version; while there is none, they take the newest beta and say so. An installer
+that says *there is no release yet* usually means *nothing has been published
+yet*, not that the network is broken.
 
 Downloading a release needs no token. `BLAZER_GITHUB_TOKEN` is only for a
 private fork that publishes its own.
@@ -102,11 +103,10 @@ a test in `crates/blazer-client/src/update.rs`.
 
 ### About the Linux binary
 
-The Linux binary is built on Ubuntu 24.04 inside the runner that builds it, so
-it needs glibc 2.39 or newer. On an older distribution — Debian 12, Ubuntu
-22.04 — build from source instead: `cargo build --release -p blazer-client`.
-When the repository goes public, the release job moves to GitHub's
-`ubuntu-22.04` and that floor drops with it.
+The Linux binary is built on GitHub's Ubuntu 22.04, so it needs glibc 2.35 or
+newer and the ALSA library (`libasound2`, which desktops already have). On an
+older distribution build from source instead:
+`cargo build --release -p blazer-client`.
 
 Building on Linux needs ALSA's development headers, because the dictation
 captures the microphone in this process (`cpal`): `apt install libasound2-dev`,
@@ -152,8 +152,26 @@ one the system refuses — a program that is running cannot be renamed over — 
 close Blazer first; the old `blazer.exe` is left whole and the installer says
 how to finish.
 
-Only the newest **published** release is visible. A draft or a pre-release
-does not exist as far as `update` is concerned.
+Only what is **published** is visible: a draft does not exist as far as `update`
+is concerned. A beta is offered newer betas and the finished version when it
+comes; a finished version is never offered a beta.
+
+## When something fails
+
+```bash
+blazer report
+```
+
+It prints, and saves under `~/.blazer/reports/`, one file to attach to an issue:
+the build, the system, the processor, the terminal, and a table of the failures
+this machine has seen, each once with a counter. Starts that never reached the
+first screen are in it too, with the step where they stopped.
+
+It is built from a fixed list of facts, not by cleaning the log, so it has no
+keys, paths, names, addresses, messages or conversations. It sends nothing.
+
+It covers the terminal interface. Agents without a screen and the server are not
+counted yet.
 
 ## Uninstall
 
@@ -243,7 +261,7 @@ full production setup: volumes, provider configuration, secrets and backup.
 
 | What you see | What it means |
 |---|---|
-| a 404 from the releases API (`I could not read the releases…` in `install.sh`, `todavía no tiene releases publicadas` in `blazer update`) | nothing is published: the release is still a draft, or it is marked pre-release |
+| a 404 from the releases API (`I could not read the releases…` in `install.sh`, `todavía no tiene releases publicadas` in `blazer update`) | nothing is published: the release is still a draft |
 | `sha256 mismatch … Nothing was installed` | the download is not the published file. Try again; do not force it |
 | `the release vX has no blazer-<os>-<arch>` | that platform was not built for that release (macOS today) |
 | `blazer: command not found` after installing | the install folder is not in `PATH`; the script printed the line to add |

@@ -271,6 +271,29 @@ else
     not_ok "con BLAZER_GITHUB_TOKEN instala: $(cat "$work/err")"
 fi
 
+# ---- only a beta published ------------------------------------------------
+
+kill "$server" 2>/dev/null
+python3 "$here/fake-release-server.py" --root "$release" --tag v0.9.9-beta.2 \
+    --port-file "$work/port6" >"$work/server6.log" 2>&1 &
+server=$!
+for _ in $(seq 1 200); do
+    [ -s "$work/port6" ] && break
+    sleep 0.05
+done
+port="$(cat "$work/port6")"
+
+if run_installer "$work/beta-bin" && cmp -s "$work/beta-bin/blazer" "$release/blazer-linux-x86_64"; then
+    ok "sin versión terminada instala la beta más nueva"
+else
+    not_ok "sin versión terminada instala la beta: $(cat "$work/err")"
+fi
+if grep -q 'newest beta' "$work/out" && grep -q 'v0.9.9-beta.2' "$work/out"; then
+    ok "y dice que es una beta, y cuál"
+else
+    not_ok "y dice que es una beta: $(cat "$work/out")"
+fi
+
 echo
 if [ "$failed" -ne 0 ]; then
     echo "install.sh: hay casos en rojo"

@@ -1,4 +1,5 @@
 use crate::tr;
+use crate::tui::animation::ANIM_FRAME_MS;
 use crate::tui::theme::Theme;
 use crate::tui::utils::{BLAZER_LOGO, RAIN_CHARS};
 use crate::tui::App;
@@ -9,6 +10,7 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
     Frame,
 };
+use std::time::Duration;
 
 pub fn render_startup(f: &mut Frame, app: &App, theme: &Theme) {
     let area = f.area();
@@ -16,7 +18,7 @@ pub fn render_startup(f: &mut Frame, app: &App, theme: &Theme) {
 
     // Matrix rain background
     f.render_widget(
-        Paragraph::new(matrix_rain_lines(area, app.anim_frame(), bg)),
+        Paragraph::new(matrix_rain_lines(area, app.anim_elapsed(), bg)),
         area,
     );
 
@@ -119,15 +121,25 @@ fn splash_rain_color(b: u8, bg: Color) -> Color {
     }
 }
 
-/// Full-screen Matrix rain lines for a given frame. Shared by the startup
-/// splash and the `/matrix` easter egg.
-fn matrix_rain_lines(area: Rect, frame: u64, bg: Color) -> Vec<Line<'static>> {
+/// How long a character of the rain stays before it changes into another.
+///
+/// It has its own clock. Tied to the frame, the characters changed as often as
+/// the screen happened to be drawn: with the mouse moving there were more
+/// frames, and the whole rain looked faster although the drops were not.
+const RAIN_GLYPH_MS: u128 = 100;
+
+/// Full-screen Matrix rain lines at one moment. Shared by the startup splash
+/// and the `/matrix` easter egg. Both of its speeds, the fall and the change of
+/// characters, come from `elapsed` and nothing else.
+fn matrix_rain_lines(area: Rect, elapsed: Duration, bg: Color) -> Vec<Line<'static>> {
+    let fall = (elapsed.as_millis() / u128::from(ANIM_FRAME_MS)) as u64;
+    let glyph = (elapsed.as_millis() / RAIN_GLYPH_MS) as u64;
     let mut lines = Vec::new();
     for y in 0..area.height {
         let mut spans = Vec::new();
         for x in 0..area.width {
-            let b = splash_rain_brightness(x, y, frame, area.height);
-            let c = splash_rain_char(x, y, frame);
+            let b = splash_rain_brightness(x, y, fall, area.height);
+            let c = splash_rain_char(x, y, glyph);
             spans.push(Span::styled(
                 c.to_string(),
                 Style::default().fg(splash_rain_color(b, bg)),
@@ -142,12 +154,34 @@ fn matrix_rain_lines(area: Rect, frame: u64, bg: Color) -> Vec<Line<'static>> {
 /// driven by wall-clock time so it looks identical regardless of tick rate.
 pub fn render_matrix_rain(f: &mut Frame, app: &App, theme: &Theme) {
     let area = f.area();
-    let frame = app
-        .matrix_started
-        .map(|t| (t.elapsed().as_millis() / 100) as u64)
-        .unwrap_or(0);
+    let elapsed = app.matrix_started.map(|t| t.elapsed()).unwrap_or_default();
     f.render_widget(
-        Paragraph::new(matrix_rain_lines(area, frame, theme.bg)),
+        Paragraph::new(matrix_rain_lines(area, elapsed, theme.bg)),
         area,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the mouse did: more frames in the same second. However many are
+    /// drawn, each character may only change when its own time is up.
+    #[test]
+    fn drawing_more_often_does_not_make_the_rain_change_faster() {
+        let area = Rect::new(0, 0, 6, 4);
+        let text = |ms: u64| -> Vec<String> {
+            matrix_rain_lines(area, Duration::from_millis(ms), Color::Black)
+                .iter()
+                .map(|line| line.to_string())
+                .collect()
+        };
+        let changes = |every_ms: usize| {
+            let frames: Vec<_> = (0..1000u64).step_by(every_ms).map(text).collect();
+            frames.windows(2).filter(|pair| pair[0] != pair[1]).count()
+        };
+        assert_eq!(changes(100), 9, "ten characters a second, at rest");
+        assert_eq!(changes(40), 9, "and the same with a frame every 40 ms");
+        assert_eq!(changes(5), 9);
+    }
 }

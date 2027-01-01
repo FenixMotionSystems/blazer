@@ -205,6 +205,26 @@ jobs:
         shell: powershell
         run: cargo build --release --locked -p blazer-client
 
+      # The file that will be published, run once where it was built: a binary
+      # that cannot even say its version must not reach a release.
+      - name: The binary starts
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -eu
+          '${{ matrix.binary }}' --version
+          '${{ matrix.binary }}' report
+
+      - name: The binary starts
+        if: matrix.platform == 'windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          & '${{ matrix.binary }}' --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & '${{ matrix.binary }}' report
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       - name: Package, checksum and measure
         if: matrix.platform == 'linux'
         shell: bash
@@ -365,13 +385,14 @@ jobs:
             echo '`SHA256SUMS` travels with them: `blazer update`, `install.sh`'
             echo 'and `install.ps1` refuse a download that does not match it.'
             echo
-            echo '---'
-            echo
-            echo 'This is a **draft** and a **pre-release** on purpose. GitHub'
-            echo 'hides both from `/releases/latest`, so `blazer update` cannot'
-            echo 'see this until somebody publishes it *and* clears the'
-            echo 'pre-release flag. Publishing is the human step.'
-            echo
+            case "$TAG" in
+              *-*)
+                echo 'This is a beta: expect rough edges. If something fails, run'
+                echo '`blazer report` and attach the file it saves to an issue. It'
+                echo 'carries no keys, paths or conversations.'
+                echo
+                ;;
+            esac
             echo 'See `docs/install.md` for installing, updating and uninstalling.'
           } > dist/release-body.md
 
@@ -380,8 +401,9 @@ jobs:
             echo
             echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
             echo
-            echo 'Draft and pre-release. To make it installable, publish it'
-            echo 'with the pre-release flag cleared.'
+            echo 'A draft: nobody else sees it until a person publishes it. Leave'
+            echo 'the pre-release flag on for a beta (the installers and the betas'
+            echo 'already out still find it) and clear it for a finished version.'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Create the draft pre-release

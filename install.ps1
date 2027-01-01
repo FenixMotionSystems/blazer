@@ -104,11 +104,22 @@ $api = if ($Version) {
 try {
     $release = Invoke-RestMethod -Uri $api -Headers $headers -ErrorAction Stop
 } catch {
-    Fail @"
+    # GitHub leaves betas out of `latest`. While there is no finished version,
+    # the newest beta is what there is, and it is in the plain list.
+    $release = $null
+    if (-not $Version) {
+        try {
+            $list = Invoke-RestMethod -Uri "$ApiBase/repos/$Repo/releases?per_page=1" -Headers $headers -ErrorAction Stop
+            $release = $list | Where-Object { $_.tag_name } | Select-Object -First 1
+        } catch { }
+    }
+    if (-not $release) {
+        Fail @"
 I could not read the releases of $Repo at $api.
-  Either there is no published release yet, or there is no network. A draft or
-  pre-release is not 'published': GitHub hides those from this endpoint.
+  Either there is no published release yet, or there is no network.
 "@
+    }
+    Write-Say 'There is no finished version yet: installing the newest beta.'
 }
 
 $tag = if ($Version) { $Version } else { $release.tag_name }
