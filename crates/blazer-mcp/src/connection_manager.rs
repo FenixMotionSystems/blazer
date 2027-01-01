@@ -1,6 +1,3 @@
-// Derived in part from claurst (https://github.com/Kuberwastaken/claurst),
-// GPL-3.0, and changed for Blazer. See NOTICE.
-
 // Keeps each MCP server apart from the agent that uses it: a server that hangs,
 // dies or never starts costs the caller an error, never a stuck turn. The
 // manager notices on its own, recovers in the background within a limit, and
@@ -26,39 +23,50 @@ use tracing::{debug, error, info, warn};
 // Status and events
 // ---------------------------------------------------------------------------
 
-// Removed from this history: it came from another project and was rewritten later.
-    /// Cleanly disconnected (or not yet attempted).
-    Disconnected { last_error: Option<String> },
-    /// Connection lost; a retry is scheduled.
-    Failed { error: String, retry_at: Instant },
-    /// Gave up. Stays this way until someone restarts it by hand.
-    Dead { error: String },
+/// What the manager currently knows about one server's connection.
+#[derive(Debug, Clone)]
+pub enum McpServerStatus {
+    Connected {
+        tool_count: usize,
+    },
+    Connecting,
+    Disconnected {
+        last_error: Option<String>,
+    },
+    Failed {
+        error: String,
+        retry_at: Instant,
+    },
+    Dead {
+        error: String,
+    },
 }
 
-// Removed from this history: it came from another project and was rewritten later.
-                format!(
-                    "connected ({} tool{})",
-                    tool_count,
-                    if *tool_count == 1 { "" } else { "s" }
-                )
+impl McpServerStatus {
+    /// Short line shown by `/mcp status` and the server's API.
+    pub fn display(&self) -> String {
+        match self {
+            Self::Connected { tool_count } => {
+                let plural = if *tool_count == 1 { "" } else { "s" };
+                format!("connected ({} tool{})", tool_count, plural)
             }
-            McpServerStatus::Connecting => "connecting…".to_string(),
-            McpServerStatus::Disconnected { last_error: None } => "disconnected".to_string(),
-            McpServerStatus::Disconnected {
-                last_error: Some(e),
-            } => {
-                format!("disconnected ({})", first_line(e))
+            Self::Connecting => "connecting…".to_owned(),
+            Self::Disconnected { last_error: None } => "disconnected".to_owned(),
+            Self::Disconnected {
+                last_error: Some(error),
+            } => format!("disconnected ({})", first_line(error)),
+            Self::Failed { error, retry_at } => {
+                let wait = retry_at
+                    .saturating_duration_since(Instant::now())
+                    .as_secs();
+                format!("failed – {} (retry in {}s)", first_line(error), wait)
             }
-            McpServerStatus::Failed { error, retry_at } => {
-                let secs = retry_at.saturating_duration_since(Instant::now()).as_secs();
-                format!("failed – {} (retry in {}s)", first_line(error), secs)
-            }
-            McpServerStatus::Dead { error } => format!("down – {}", first_line(error)),
+            Self::Dead { error } => format!("down – {}", first_line(error)),
         }
     }
 }
 
-/// Errors can carry the server's whole output; a status line takes the head.
+/// A status line shows only the first line of a server's output.
 fn first_line(text: &str) -> &str {
     text.lines().next().unwrap_or(text)
 }

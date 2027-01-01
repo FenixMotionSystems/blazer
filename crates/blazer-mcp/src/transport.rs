@@ -10,7 +10,6 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{oneshot, Mutex};
 use tracing::debug;
 
-
 /// A transport can send requests and receive responses.
 #[async_trait]
 pub trait McpTransport: Send + Sync {
@@ -194,9 +193,12 @@ impl StdioTransport {
         })?;
 
         let mut cmd = Command::new(command);
-        cmd.args(&config.args)
-            .envs(&config.env)
-// Removed from this history: it came from another project and was rewritten later.
+        cmd.args(&config.args);
+        cmd.envs(&config.env);
+        cmd.stdin(std::process::Stdio::piped());
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+        cmd.kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
 
@@ -250,7 +252,7 @@ impl StdioTransport {
         let (closed_tx, closed_signal) = tokio::sync::watch::channel(false);
 
         // Background reader task — hands each answer to its call and
-        // queues the rest, with a hard per-line byte cap (see
+        // discards the rest, with a hard per-line byte cap (see
         // read_capped_lines). It holds only stdout, so dropping the
         // transport still closes stdin and lets the server exit.
         let reader_pending = Arc::clone(&pending);
@@ -355,10 +357,7 @@ impl McpTransport for StdioTransport {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (!tail.is_empty()).then(|| Vec::from_iter(tail.iter().cloned()).join("\n"))
     }
-
 }
-
-/// A remote server, reached over HTTP with the Streamable HTTP transport:    }
 
 /// A remote server, reached over HTTP with the Streamable HTTP transport:
 /// one POST per message, and the answer comes back either as JSON or as a
@@ -521,7 +520,7 @@ impl HttpTransport {
     }
 
     /// The answer to `message`, whether the server sent it as JSON or as
-    /// events. Everything else it says on the way is filed for later.
+    /// events. Messages that answer no call are discarded.
     async fn answer_to(
         &self,
         message: &JsonRpcRequest,

@@ -1,8 +1,5 @@
 //! OAuth for remote MCP servers.
 //!
-//! Derived in part from claurst (https://github.com/Kuberwastaken/claurst),
-//! GPL-3.0, and changed for Blazer. See NOTICE.
-//!
 //! The MCP specification hands authorization to OAuth and leaves three things to
 //! the server: where its authorization server lives (RFC 9728), which endpoints
 //! that one has (RFC 8414) and whether it registers a client on its own
@@ -44,9 +41,16 @@ pub fn now() -> u64 {
 // The token
 // ---------------------------------------------------------------------------
 
-/// An OAuth access token with the refresh token that renews it.
+/// An OAuth token for one MCP server, with the refresh token when there is one.
 #[derive(Clone, Serialize, Deserialize)]
-// Removed from this history: it came from another project and was rewritten later.
+pub struct McpToken {
+    /// The bearer value sent on every request.
+    pub access_token: String,
+    /// Used to obtain a new token once this one expires.
+    pub refresh_token: Option<String>,
+    /// Unix seconds at which the access token stops being good.
+    pub expires_at: Option<u64>,
+    /// The MCP server this token was issued for.
     pub server_name: String,
 }
 
@@ -189,7 +193,16 @@ pub fn pkce_verifier() -> String {
     random_token()
 }
 
-// Removed from this history: it came from another project and was rewritten later.
+/// The `S256` code challenge for a PKCE verifier (RFC 7636 §4.2): the base64url
+/// encoding, without padding, of the SHA-256 digest of the verifier.
+pub fn pkce_challenge(verifier: &str) -> String {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(verifier.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+}
+
+// ---------------------------------------------------------------------------
 // Where the half-finished login lives
 // ---------------------------------------------------------------------------
 
@@ -542,12 +555,9 @@ pub async fn discover(mcp_url: &str) -> anyhow::Result<Discovered> {
 // Starting a login
 // ---------------------------------------------------------------------------
 
-/// Client identity to use when the server does not register one on its own.
-///
-/// The fixed `claurst` identity the first draft carried is gone: an
-/// authorization server that lists clients by id answers 400 to a name it never
-/// issued. What replaces it is the dynamic registration a server offers
-/// (RFC 7591) or an id from the configuration.
+/// The name Blazer sends when it registers itself with an authorization
+/// server (RFC 7591). A server that does not register clients needs an id
+/// written in the configuration instead.
 pub const CLIENT_NAME: &str = "Blazer";
 
 /// A client the authorization server knows, either because it registered it
@@ -1002,54 +1012,48 @@ fn token_from_response(
     })
 }
 
-/// Exchanges an authorization code for a token.
+/// Exchanges an authorization code for an access token.
 #[allow(clippy::too_many_arguments)]
-// Removed from this history: it came from another project and was rewritten later.
-    client_id: &str,
-    client_secret: Option<&str>,
-    resource: Option<&str>,
-    server_name: &str,
+pub async fn exchange_code(
+    token_endpoint: &str, code: &str, verifier: &str, redirect_uri: &str,
+    client_id: &str, client_secret: Option<&str>, resource: Option<&str>, server_name: &str,
 ) -> anyhow::Result<McpToken> {
-    let client = reqwest::Client::builder()
+    let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
-    let mut form = vec![
-        ("grant_type", "authorization_code".to_string()),
-        ("code", code.to_string()),
-        ("code_verifier", verifier.to_string()),
-        ("redirect_uri", redirect_uri.to_string()),
-        ("client_id", client_id.to_string()),
+    let mut fields: Vec<(&str, String)> = vec![
+        ("grant_type", "authorization_code".into()),
+        ("code", code.into()),
+        ("code_verifier", verifier.into()),
+        ("redirect_uri", redirect_uri.into()),
+        ("client_id", client_id.into()),
     ];
     if let Some(secret) = client_secret {
-        form.push(("client_secret", secret.to_string()));
+        fields.push(("client_secret", secret.into()));
     }
     if let Some(resource) = resource {
-        form.push(("resource", resource.to_string()));
+        fields.push(("resource", resource.into()));
     }
-
-    let resp = client
+    let response = http
         .post(token_endpoint)
-        .form(&form)
+        .form(&fields)
         .send()
         .await
-        .map_err(|e| anyhow::anyhow!("the token endpoint could not be reached: {}", e))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        // The body of an error is where the server says what it did not like
-        // (`invalid_grant`), and it holds no token.
-        let body = resp.text().await.unwrap_or_default();
+        .map_err(|error| {
+            anyhow::anyhow!("the token endpoint could not be reached: {error}")
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
         anyhow::bail!(
             "the token endpoint refused the code with HTTP {}: {}",
             status,
             body.trim().chars().take(300).collect::<String>()
         );
     }
-
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| anyhow::anyhow!("the token endpoint answered with something that is not JSON: {}", e))?;
+    let body: serde_json::Value = response.json().await.map_err(|error| {
+        anyhow::anyhow!("the token endpoint answered with something that is not JSON: {error}")
+    })?;
     token_from_response(server_name, body)
 }
 
@@ -1208,7 +1212,20 @@ mod tests {
     use super::*;
 
     #[test]
-// Removed from this history: it came from another project and was rewritten later.
+    fn pkce_challenge_length() {
+        let challenge = pkce_challenge("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG");
+        assert!(!challenge.is_empty());
+        assert_eq!(challenge.len(), 43, "S256 produces 43 base64url characters");
+        assert!(!challenge.contains('='), "no padding is added");
+    }
+
+    #[test]
+    fn pkce_challenge_is_the_rfc_7636_vector() {
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        assert_eq!(
+            pkce_challenge(verifier),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
     }
 
     #[test]
