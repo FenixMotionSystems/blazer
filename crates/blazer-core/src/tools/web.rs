@@ -42,7 +42,7 @@ fn ssrf_protection_enabled() -> bool {
 }
 
 struct TextBuffer {
-    lines: Vec<(String, bool)>,
+    lines: Vec<String>,
     current: String,
     pending_space: bool,
     in_pre: bool,
@@ -88,18 +88,22 @@ impl TextBuffer {
 
     fn commit_raw_line(&mut self) {
         let line = std::mem::take(&mut self.current);
-        self.lines.push((line, true));
+        self.lines.push(line);
     }
 
     fn line_break(&mut self) {
         if self.in_pre {
+            // Highlighters put each line of code in its own block.
+            if !self.current.is_empty() {
+                self.commit_raw_line();
+            }
             return;
         }
         self.pending_space = false;
         self.cells_in_row = 0;
         let line = self.current.trim_end().to_owned();
         if !line.is_empty() {
-            self.lines.push((line, false));
+            self.lines.push(line);
         }
         self.current.clear();
     }
@@ -151,17 +155,10 @@ impl TextBuffer {
         } else {
             let line = self.current.trim_end().to_owned();
             if !line.is_empty() {
-                self.lines.push((line, false));
+                self.lines.push(line);
             }
         }
-        let mut out = String::new();
-        for (index, (line, _raw)) in self.lines.iter().enumerate() {
-            if index > 0 {
-                out.push('\n');
-            }
-            out.push_str(line);
-        }
-        out
+        self.lines.join("\n")
     }
 }
 
@@ -364,6 +361,10 @@ fn strip_html(html: &str) -> String {
                     text.leave_pre();
                 } else if !self_closing {
                     text.enter_pre();
+                    // HTML drops a line break right after the opening tag.
+                    if html[pos + close + 1..].starts_with('\n') {
+                        pos += 1;
+                    }
                 }
                 pos += close + 1;
                 continue;
@@ -378,7 +379,9 @@ fn strip_html(html: &str) -> String {
                 pos += close + 1;
                 continue;
             }
-            if is_block_tag(&name) {
+            if name == "br" && text.in_pre {
+                text.commit_raw_line();
+            } else if is_block_tag(&name) {
                 text.line_break();
             }
             pos += close + 1;
@@ -2720,6 +2723,15 @@ mod tests {
         assert_eq!(
             strip_html(html),
             "introducción\ndef greet(name):\n    print(name)\n\n    return name\nfinal"
+        );
+    }
+
+    #[test]
+    fn strip_html_breaks_preformatted_lines_at_br_and_blocks() {
+        assert_eq!(strip_html("<pre>\na<br>  b<br><br>c</pre>"), "a\n  b\n\nc");
+        assert_eq!(
+            strip_html("<pre><div>if x:</div><div>  y</div></pre>"),
+            "if x:\n  y"
         );
     }
 
