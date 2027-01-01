@@ -1533,6 +1533,17 @@ struct AnswerWithFiles {
     files: Vec<blazer_core::tools::carried_files::CarriedFile>,
 }
 
+/// The folder of one call. It goes away with the call however that ends: the
+/// person stopping the turn drops the request in the middle, and what it had
+/// saved would otherwise stay here with nobody to read it.
+struct CallFolder(std::path::PathBuf);
+
+impl Drop for CallFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 pub(crate) async fn remote_tool_execute_handler(
     State(state): State<Arc<AppState>>,
     Json(request): Json<RemoteToolExecuteRequest>,
@@ -1540,15 +1551,16 @@ pub(crate) async fn remote_tool_execute_handler(
     // A folder of this call's own, so what comes back is what this call saved
     // and nothing of anybody else's.
     let folder = (request.send_files && request.session_id.is_none()).then(|| {
-        blazer_common::machine_guard::scratch_dir("tmp")
-            .join("carried")
-            .join(uuid::Uuid::new_v4().to_string())
+        CallFolder(
+            blazer_common::machine_guard::scratch_dir("tmp")
+                .join(format!("carried-{}", uuid::Uuid::new_v4())),
+        )
     });
     let (status, axum::Json(answer)) =
-        remote_tool_execute(state, request, folder.as_deref()).await;
+        remote_tool_execute(state, request, folder.as_ref().map(|f| f.0.as_path())).await;
     let files = match folder {
-        Some(folder) if folder.is_dir() => tokio::task::spawn_blocking(move || {
-            blazer_core::tools::carried_files::take_from(&folder)
+        Some(folder) if folder.0.is_dir() => tokio::task::spawn_blocking(move || {
+            blazer_core::tools::carried_files::take_from(&folder.0)
         })
         .await
         .unwrap_or_default(),
@@ -2298,6 +2310,21 @@ pub(crate) async fn fim_handler(
 }
 
 const OCR_USER_PROMPT: &str = "Transcribe all text in this image exactly as it appears, preserving reading order and layout. Output only the transcribed text — no commentary, no markdown fences.";
+
+#[cfg(test)]
+mod call_folder_tests {
+    use super::CallFolder;
+
+    #[test]
+    fn a_call_cut_in_the_middle_leaves_nothing_on_the_server() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("carried-x");
+        std::fs::create_dir_all(path.join("frames")).unwrap();
+        std::fs::write(path.join("frames").join("a.png"), "x").unwrap();
+        drop(CallFolder(path.clone()));
+        assert!(!path.exists());
+    }
+}
 
 #[cfg(test)]
 mod tests {
